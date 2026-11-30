@@ -15,6 +15,8 @@ import { Progress } from '@/components/ui/progress';
 import { COMPATIBLE_CLI_VERSION } from '@/constants';
 import { useWindowLifecycle } from '@/lifecycle/useWindowLifecycle';
 import { useBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
+import { buildReleaseNotesUrl, openExternalUrl } from '@/lib/application-update';
+import { formatRelativeTime } from '@/utils/relative-time';
 
 import logoUrl from '@/assets/logo.png';
 
@@ -25,6 +27,7 @@ export function AboutTab() {
     status: updateStatus,
     newVersion,
     downloadProgress,
+    totalBytes,
     failedOperation,
     lastCheckTime,
     checkForUpdate,
@@ -36,8 +39,29 @@ export function AboutTab() {
 
   // 动态获取应用版本号
   useEffect(() => {
-    getVersion().then(setVersion);
+    let cancelled = false;
+    void getVersion()
+      .then((value) => {
+        if (!cancelled) setVersion(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  const releaseNotesUrl = buildReleaseNotesUrl(version || null);
+
+  const openReleaseNotes = () => {
+    void openExternalUrl(releaseNotesUrl);
+  };
+
+  const relativeLastChecked = lastCheckTime ? formatRelativeTime(lastCheckTime) : null;
+  const lastCheckedText = relativeLastChecked
+    ? t('settings.update.lastChecked', {
+      time: t(relativeLastChecked.key, relativeLastChecked.params),
+    })
+    : null;
 
   return (
     <div className="flex flex-col h-full relative py-3 sm:py-5 max-w-xl mx-auto">
@@ -63,6 +87,19 @@ export function AboutTab() {
             </span>
             <span className="opacity-40">&middot;</span>
             <span className="tracking-tight text-xs font-medium">{t('settings.aboutSections.tagline', 'Desktop Agent Manager')}</span>
+            {version ? (
+              <>
+                <span className="opacity-40">&middot;</span>
+                <button
+                  type="button"
+                  onClick={openReleaseNotes}
+                  className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  {t('settings.update.viewChangelog')}
+                  <ExternalLink className="h-2.5 w-2.5 opacity-60" aria-hidden="true" />
+                </button>
+              </>
+            ) : null}
           </div>
         </div>
       </div>
@@ -70,35 +107,43 @@ export function AboutTab() {
       {/* Bento Grid Links */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full px-2 sm:px-0">
         {/* GitHub */}
-        <a href="https://github.com/hccake/skill-deck" target="_blank" rel="noopener noreferrer" className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer h-24 sm:h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-muted/60 group-hover:bg-background transition-colors mb-2 border border-border/50">
+        <a href="https://github.com/hccake/skill-deck" target="_blank" rel="noopener noreferrer" className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer min-h-24 sm:min-h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted/60 group-hover:bg-background transition-colors mb-2 border border-border/50">
             <Github className="h-4 w-4 text-foreground/80 group-hover:text-foreground transition-colors" />
           </div>
-          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest mb-1">{t('settings.links.openSource', '开源项目')}</span>
-          <span className="text-xs font-bold text-foreground flex items-center gap-1">
-            {t('settings.links.githubTitle', 'GitHub 仓库')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5" />
+          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider whitespace-nowrap mb-1">{t('settings.links.openSource', '开源项目')}</span>
+          <span className="text-xs font-bold text-foreground flex items-center gap-1 whitespace-nowrap">
+            {t('settings.links.githubTitle', 'GitHub 仓库')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5 shrink-0" />
           </span>
         </a>
 
         {/* Issues */}
-        <a href="https://github.com/hccake/skill-deck/issues" target="_blank" rel="noopener noreferrer" className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer h-24 sm:h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-red-500/10 dark:bg-red-500/15 transition-colors mb-2 border border-red-500/10">
+        <a href="https://github.com/hccake/skill-deck/issues" target="_blank" rel="noopener noreferrer" className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer min-h-24 sm:min-h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-500/10 dark:bg-red-500/15 transition-colors mb-2 border border-red-500/10">
             <Bug className="h-4 w-4 text-red-600 dark:text-red-400" />
           </div>
-          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest mb-1">{t('settings.links.feedback', '反馈意见')}</span>
-          <span className="text-xs font-bold text-foreground flex items-center gap-1">
-            {t('settings.links.issuesTitle', '提交 Issue')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5" />
+          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider whitespace-nowrap mb-1">{t('settings.links.feedback', '反馈意见')}</span>
+          <span className="text-xs font-bold text-foreground flex items-center gap-1 whitespace-nowrap">
+            {t('settings.links.issuesTitle', '提交 Issue')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5 shrink-0" />
           </span>
         </a>
 
         {/* CLI Spec */}
-        <a href="https://github.com/vercel-labs/skills" target="_blank" rel="noopener noreferrer" className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer h-24 sm:h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-500/10 dark:bg-blue-500/15 transition-colors mb-2 border border-blue-500/10">
+        <a
+          href="https://github.com/vercel-labs/skills"
+          target="_blank"
+          rel="noopener noreferrer"
+          title={t('settings.links.cliReferenceTooltip', { version: COMPATIBLE_CLI_VERSION })}
+          className="flex flex-col items-center justify-center p-3.5 rounded-lg border border-border/60 bg-background/70 hover:bg-muted/30 shadow-xs transition-colors group cursor-pointer min-h-24 sm:min-h-[104px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-500/10 dark:bg-blue-500/15 transition-colors mb-2 border border-blue-500/10">
             <Terminal className="h-4 w-4 text-blue-600 dark:text-blue-400" />
           </div>
-          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest mb-1">{t('settings.links.cliReferenceVersion', 'skills CLI 参考版本')} v{COMPATIBLE_CLI_VERSION}</span>
-          <span className="text-xs font-bold text-foreground flex items-center gap-1">
-            {t('settings.links.vercelSkills', 'Vercel Skills')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5" />
+          <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider whitespace-nowrap mb-1">
+            {t('settings.links.cliReferenceVersion', 'CLI 参考')} v{COMPATIBLE_CLI_VERSION}
+          </span>
+          <span className="text-xs font-bold text-foreground flex items-center gap-1 whitespace-nowrap">
+            {t('settings.links.vercelSkills', 'Vercel Skills')} <ExternalLink className="h-2.5 w-2.5 opacity-40 ml-0.5 shrink-0" />
           </span>
         </a>
       </div>
@@ -128,7 +173,11 @@ export function AboutTab() {
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                 {t('settings.update.viewProgress')}
               </Button>
-              <Progress value={downloadProgress} className="h-1.5 w-48 opacity-80" />
+              <Progress
+                value={updateStatus === 'downloading' && totalBytes && totalBytes > 0 ? downloadProgress : undefined}
+                indeterminate={updateStatus === 'installing' || !totalBytes}
+                className="h-1.5 w-48 opacity-80"
+              />
             </div>
           ) : updateStatus === 'ready' ? (
             <div className="flex flex-col items-center space-y-2">
@@ -173,13 +222,19 @@ export function AboutTab() {
                 <RefreshCw className="h-3.5 w-3.5" />
                 {t('settings.update.checkForUpdates', '检测更新')}
               </Button>
-              <span className="text-[11px] text-muted-foreground flex items-center gap-1 font-medium">
+              <span className="text-[11px] text-muted-foreground flex flex-wrap items-center justify-center gap-1.5 font-medium">
                 {updateStatus === 'error' ? (
                   <span className="text-destructive">{t('settings.update.checkError')}</span>
                 ) : lastCheckTime ? (
                   <>
                     <Check className="h-3 w-3 text-emerald-500" />
-                    {t('settings.update.upToDate', '已是最新版')}
+                    <span>{t('settings.update.upToDate', '已是最新版')}</span>
+                    {lastCheckedText ? (
+                      <>
+                        <span className="opacity-40">&middot;</span>
+                        <span>{lastCheckedText}</span>
+                      </>
+                    ) : null}
                   </>
                 ) : (
                   t('settings.update.neverChecked', '检查以获取最新版本')

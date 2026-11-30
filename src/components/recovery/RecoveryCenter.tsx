@@ -42,12 +42,19 @@ export function RecoveryCenter() {
           type="button"
           variant="ghost"
           size="icon"
-          className="relative h-8 w-8 shrink-0 text-warning hover:text-warning sm:h-9 sm:w-9"
+          className="relative h-7 w-7 shrink-0 cursor-pointer rounded-md text-zinc-600 transition-colors hover:text-foreground dark:text-muted-foreground sm:h-7.5 sm:w-7.5"
           aria-label={t('recovery.center.open')}
           title={t('recovery.center.open')}
         >
-          <AlertTriangle className="h-4 w-4 sm:h-5 sm:w-5" />
-          <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-destructive" aria-hidden="true" />
+          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+          <span
+            className={
+              resources.length > 0
+                ? 'absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-amber-500'
+                : 'absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-destructive'
+            }
+            aria-hidden="true"
+          />
         </Button>
       </DialogTrigger>
       <DialogContent

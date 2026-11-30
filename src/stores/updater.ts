@@ -24,19 +24,26 @@ type UpdateStatus =
   | 'ready'
   | 'error';
 type FailedOperation = 'check' | 'install';
+type CheckOrigin = 'auto' | 'manual';
+
+interface CheckForUpdateOptions {
+  silent?: boolean;
+}
 
 interface UpdaterState {
   status: UpdateStatus;
   newVersion: string | null;
   releaseNotes: string | null;
+  publishedAtEpochMs: number | null;
   downloadProgress: number;
   downloadedBytes: number;
   totalBytes: number | null;
   error: AppError | null;
   lastCheckTime: number | null;
+  lastCheckOrigin: CheckOrigin | null;
   dialogVisible: boolean;
   failedOperation: FailedOperation | null;
-  checkForUpdate: () => Promise<void>;
+  checkForUpdate: (options?: CheckForUpdateOptions) => Promise<void>;
   downloadAndInstall: () => Promise<void>;
   cancelDownload: () => Promise<void>;
   retry: () => Promise<void>;
@@ -58,11 +65,13 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   status: 'idle',
   newVersion: null,
   releaseNotes: null,
+  publishedAtEpochMs: null,
   downloadProgress: 0,
   downloadedBytes: 0,
   totalBytes: null,
   error: null,
   lastCheckTime: readLastCheckTime(),
+  lastCheckOrigin: null,
   dialogVisible: false,
   failedOperation: null,
 
@@ -78,14 +87,16 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
     }
   },
 
-  checkForUpdate: async () => {
+  checkForUpdate: async (options) => {
+    const silent = options?.silent ?? false;
+    const origin: CheckOrigin = silent ? 'auto' : 'manual';
     if (!['idle', 'error'].includes(get().status)) {
-      if (['available', 'downloading', 'cancelling', 'installing', 'ready'].includes(get().status)) {
+      if (['available', 'downloading', 'cancelling', 'installing', 'ready'].includes(get().status) && !silent) {
         set({ dialogVisible: true });
       }
       return;
     }
-    set({ status: 'checking', error: null, failedOperation: null });
+    set({ status: 'checking', error: null, failedOperation: null, lastCheckOrigin: origin });
     try {
       const update = await checkApplicationUpdate();
       const now = Date.now();
@@ -93,14 +104,26 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       localStorage.removeItem(LAST_CHECK_ERROR_KEY);
       if (!update) {
         set({
-          status: 'idle', newVersion: null, releaseNotes: null, lastCheckTime: now,
-          dialogVisible: false, failedOperation: null,
+          status: 'idle',
+          newVersion: null,
+          releaseNotes: null,
+          publishedAtEpochMs: null,
+          lastCheckTime: now,
+          lastCheckOrigin: origin,
+          dialogVisible: false,
+          failedOperation: null,
         });
         return;
       }
       set({
-        status: 'available', newVersion: update.version, releaseNotes: update.body,
-        lastCheckTime: now, dialogVisible: true, failedOperation: null,
+        status: 'available',
+        newVersion: update.version,
+        releaseNotes: update.body,
+        publishedAtEpochMs: update.publishedAtEpochMs ?? null,
+        lastCheckTime: now,
+        lastCheckOrigin: origin,
+        dialogVisible: !silent,
+        failedOperation: null,
       });
     } catch (error) {
       const now = Date.now();
@@ -109,6 +132,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       set({
         status: 'error',
         lastCheckTime: now,
+        lastCheckOrigin: origin,
         error: toAppError(error),
         dialogVisible: get().dialogVisible,
         failedOperation: 'check',

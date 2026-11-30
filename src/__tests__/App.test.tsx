@@ -15,6 +15,16 @@ const mocks = vi.hoisted(() => ({
   checkForUpdate: vi.fn(),
   shouldAutoCheck: vi.fn(() => false),
   projectWorkspaceExecute: vi.fn().mockResolvedValue({ status: 'succeeded' }),
+  toastError: vi.fn(),
+  toastInfo: vi.fn(),
+  updaterState: {
+    status: 'idle',
+    newVersion: null as string | null,
+    lastCheckOrigin: null as 'auto' | 'manual' | null,
+    dialogVisible: false,
+    error: null as { kind: string; data: { message: string } } | null,
+    failedOperation: null as 'check' | 'install' | null,
+  },
   wizardResultHandler: null as null | ((event: {
     payload: { context: { environment: { kind: 'wsl'; distro_name: string }; scope: { scope: 'project'; project_id: string } }; mutatedSkillNames?: string[] };
   }) => void),
@@ -62,6 +72,12 @@ vi.mock('@/pages/DiscoverPage', () => ({ DiscoverPage: () => null }));
 vi.mock('@/pages/SettingsPage', () => ({ SettingsPage: () => null }));
 vi.mock('@/pages/WizardPage', () => ({ WizardPage: () => null }));
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => <div>window-toaster</div> }));
+vi.mock('sonner', () => ({
+  toast: {
+    error: (...args: unknown[]) => mocks.toastError(...args),
+    info: (...args: unknown[]) => mocks.toastInfo(...args),
+  },
+}));
 vi.mock('@/components/ui/tooltip', () => ({ TooltipProvider: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock('@/components/update-dialog', () => ({ UpdateDialog: () => null }));
 vi.mock('@/stores/skills-data', () => ({
@@ -84,11 +100,14 @@ vi.mock('@/stores/environment', () => ({
 }));
 vi.mock('@/stores/updater', () => ({
   useUpdaterStore: Object.assign((selector: (state: unknown) => unknown) => selector({
-    status: 'idle',
-    dialogVisible: false,
+    status: mocks.updaterState.status,
+    newVersion: mocks.updaterState.newVersion,
+    lastCheckOrigin: mocks.updaterState.lastCheckOrigin,
+    dialogVisible: mocks.updaterState.dialogVisible,
     checkForUpdate: mocks.checkForUpdate,
+    showDialog: vi.fn(),
     shouldAutoCheck: mocks.shouldAutoCheck,
-  }), { getState: () => ({ error: null }) }),
+  }), { getState: () => mocks.updaterState }),
 }));
 vi.mock('@/stores/workspace-context', () => {
   const state = {
@@ -119,6 +138,16 @@ describe('App', () => {
     mocks.projectWorkspaceExecute.mockClear();
     mocks.shouldAutoCheck.mockReset();
     mocks.shouldAutoCheck.mockReturnValue(false);
+    mocks.toastError.mockClear();
+    mocks.toastInfo.mockClear();
+    mocks.updaterState = {
+      status: 'idle',
+      newVersion: null,
+      lastCheckOrigin: null,
+      dialogVisible: false,
+      error: null,
+      failedOperation: null,
+    };
     mocks.wizardResultHandler = null;
     useInstallWizardSessionStore.setState({
       revision: 0,
@@ -219,5 +248,33 @@ describe('App', () => {
     render(<App />);
 
     expect(mocks.checkForUpdate).not.toHaveBeenCalled();
+  });
+
+  it('skips duplicate error toast when the update dialog is already visible', () => {
+    mocks.updaterState = {
+      status: 'error',
+      newVersion: '2.0.0',
+      lastCheckOrigin: 'manual',
+      dialogVisible: true,
+      error: { kind: 'custom', data: { message: 'install failed' } },
+      failedOperation: 'install',
+    };
+
+    render(<App />);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it('shows an error toast when a background update install fails', () => {
+    mocks.updaterState = {
+      status: 'error',
+      newVersion: '2.0.0',
+      lastCheckOrigin: 'manual',
+      dialogVisible: false,
+      error: { kind: 'custom', data: { message: 'install failed' } },
+      failedOperation: 'install',
+    };
+
+    render(<App />);
+    expect(mocks.toastError).toHaveBeenCalledWith('settings.update.installError');
   });
 });

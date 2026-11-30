@@ -33,6 +33,7 @@ impl Default for ApplicationUpdateLimits {
 pub struct ApplicationUpdateInfo {
     pub version: String,
     pub body: Option<String>,
+    pub published_at_epoch_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -161,6 +162,7 @@ mod tests {
                 Ok(Some(ApplicationUpdateInfo {
                     version: self.version.clone(),
                     body: None,
+                    published_at_epoch_ms: None,
                 }))
             })
         }
@@ -209,6 +211,7 @@ mod tests {
                 Ok(ApplicationUpdateInfo {
                     version: self.version.clone(),
                     body: None,
+                    published_at_epoch_ms: None,
                 })
             })
         }

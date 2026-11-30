@@ -20,6 +20,7 @@ import logoUrl from '@/assets/logo.png';
 import { useOptionalUnsavedChanges } from '@/lifecycle/unsaved-changes-context';
 import { GlobalEnvironmentSwitcher } from './GlobalEnvironmentSwitcher';
 import { InstallWizardStatusControl } from './InstallWizardStatusControl';
+import { UpdateStatusControl } from './UpdateStatusControl';
 import { WindowControls } from './WindowControls';
 
 // Hoisted outside component to avoid recreation on each render
@@ -158,6 +159,7 @@ export function Header() {
         data-tauri-drag-region
       >
         <InstallWizardStatusControl />
+        <UpdateStatusControl />
         <RecoveryCenter />
         {/* Language Selector */}
         <DropdownMenu>

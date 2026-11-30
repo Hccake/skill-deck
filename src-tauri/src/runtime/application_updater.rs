@@ -122,6 +122,9 @@ impl<R: Runtime> ApplicationUpdater for TauriApplicationUpdater<R> {
                 .map(|update| ApplicationUpdateInfo {
                     version: update.version,
                     body: update.body,
+                    published_at_epoch_ms: update
+                        .date
+                        .map(|date| date.unix_timestamp().saturating_mul(1000)),
                 }))
         })
     }
@@ -147,6 +150,9 @@ impl<R: Runtime> ApplicationUpdater for TauriApplicationUpdater<R> {
             let installed_update = ApplicationUpdateInfo {
                 version: update.version.clone(),
                 body: update.body.clone(),
+                published_at_epoch_ms: update
+                    .date
+                    .map(|date| date.unix_timestamp().saturating_mul(1000)),
             };
             let started_at = Instant::now();
             log::debug!("Updater download started: operation_id={}", operation_id,);
@@ -285,6 +291,7 @@ mod tests {
         server_thread.join().expect("manifest server thread");
         assert_eq!(update.version, "99.0.0");
         assert_eq!(update.body.as_deref(), Some("test release"));
+        assert_eq!(update.published_at_epoch_ms, Some(1_786_320_000_000));
     }
 
     #[tokio::test]

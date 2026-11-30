@@ -70,9 +70,24 @@ describe('AboutTab updater actions', () => {
     expect(showDialog).not.toHaveBeenCalled();
   });
 
-  it('shows the third-party skills CLI reference version', () => {
+  it('shows the third-party skills CLI reference version without squeezing card icons', () => {
     render(<AboutTab />);
 
     expect(screen.getByText(/settings\.links\.cliReferenceVersion v1\.5\.23/)).toBeTruthy();
+    const cliLink = screen.getByRole('link', { name: /settings\.links\.vercelSkills/ });
+    expect(cliLink.className).toContain('min-h-24');
+    expect(cliLink.className).not.toContain(' sm:h-[104px]');
+    expect(cliLink.querySelector('div')?.className).toContain('shrink-0');
+  });
+
+  it('displays relative last checked time when up to date', () => {
+    useUpdaterStore.setState({
+      status: 'idle',
+      lastCheckTime: Date.now() - 120_000,
+    });
+
+    render(<AboutTab />);
+
+    expect(screen.getByText(/settings\.update\.lastChecked/)).toBeTruthy();
   });
 });

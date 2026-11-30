@@ -384,11 +384,66 @@
     transform: translateX(-100%);
   }
   50% {
-    transform: translateX(200%);
+    transform: translateX(250%);
   }
   100% {
     transform: translateX(-100%);
   }
+}
+
+/* Application update release notes markdown */
+.release-notes-prose {
+  @apply text-[13px] leading-[1.65] text-foreground/80;
+}
+.release-notes-prose h1,
+.release-notes-prose h2 {
+  @apply text-sm font-semibold text-foreground mt-4 mb-2 first:mt-0;
+  font-family: var(--font-heading);
+}
+.release-notes-prose h3 {
+  @apply text-xs font-semibold text-foreground mt-4 mb-2 first:mt-0;
+}
+.release-notes-prose p {
+  @apply mb-2.5 last:mb-0;
+}
+.release-notes-prose ul {
+  @apply mb-3.5 last:mb-0 list-disc pl-4 space-y-1.5;
+}
+.release-notes-prose ol {
+  @apply mb-3.5 last:mb-0 list-decimal pl-4 space-y-1.5;
+}
+.release-notes-prose li {
+  @apply leading-[1.6] text-foreground/75 marker:text-muted-foreground/60;
+}
+.release-notes-prose li > strong {
+  @apply font-semibold text-foreground;
+}
+.release-notes-prose li > p {
+  @apply mb-1 last:mb-0;
+}
+.release-notes-prose code:not(pre code) {
+  @apply rounded bg-muted/80 border border-border/50 px-1.5 py-0.5 font-mono text-[11.5px] text-foreground;
+}
+.release-notes-prose pre {
+  @apply rounded-md bg-card border border-border p-3 my-2.5 overflow-x-auto text-xs;
+}
+.release-notes-prose a {
+  @apply text-primary hover:underline underline-offset-2;
+}
+.release-notes-prose blockquote {
+  @apply border-l-2 border-border pl-3 text-muted-foreground my-2.5;
+}
+.release-notes-prose hr {
+  @apply border-border/60 my-3.5;
+}
+.release-notes-prose table {
+  @apply w-full border-collapse text-xs my-2.5;
+}
+.release-notes-prose th {
+  @apply text-left font-semibold text-foreground border-b border-border pb-1.5 pr-3;
+}
+.release-notes-prose td {
+  @apply border-b border-border/40 py-1.5 pr-3;
 }
 
 /* Skill detail markdown prose */

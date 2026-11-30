@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useRef } from 'react';
 import {
   createBrowserRouter,
   Route,
@@ -39,24 +39,53 @@ function ApplicationShell() {
   const { pathname } = useLocation();
   const isInstallWizard = pathname === '/wizard';
   const status = useUpdaterStore((state) => state.status);
+  const newVersion = useUpdaterStore((state) => state.newVersion);
+  const lastCheckOrigin = useUpdaterStore((state) => state.lastCheckOrigin);
   const dialogVisible = useUpdaterStore((state) => state.dialogVisible);
   const checkForUpdate = useUpdaterStore((state) => state.checkForUpdate);
+  const showDialog = useUpdaterStore((state) => state.showDialog);
   const shouldAutoCheck = useUpdaterStore((state) => state.shouldAutoCheck);
+  const notifiedVersionRef = useRef<string | null>(null);
 
-  // advanced-init-once: 启动时自动检查更新，guard 防止 Strict Mode 双调用
+  // advanced-init-once: 启动时静默检查更新，guard 防止 Strict Mode 双调用
   useEffect(() => {
     if (didInit || isInstallWizard) return;
     didInit = true;
     if (shouldAutoCheck()) {
-      checkForUpdate();
+      void checkForUpdate({ silent: true });
     }
   }, [isInstallWizard]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 错误时弹 toast — rerender-defer-reads: 用 getState() 按需读取 error
+  // 启动静默检查发现新版本时，发一条非阻塞通知（主入口保留在标题栏）
+  useEffect(() => {
+    if (
+      isInstallWizard
+      || status !== 'available'
+      || lastCheckOrigin !== 'auto'
+      || dialogVisible
+      || !newVersion
+      || notifiedVersionRef.current === newVersion
+    ) {
+      return;
+    }
+    notifiedVersionRef.current = newVersion;
+    toast.info(t('settings.update.availableBannerTitle', { version: newVersion }), {
+      action: {
+        label: t('settings.update.viewUpdate'),
+        onClick: () => showDialog(),
+      },
+    });
+  }, [dialogVisible, isInstallWizard, lastCheckOrigin, newVersion, showDialog, status, t]);
+
+  // 仅在弹窗未展开且为手动检查或后台安装失败时弹 error toast，避免重复报错或打扰离线启动
   useEffect(() => {
     if (status === 'error') {
       const updater = useUpdaterStore.getState();
-      if (updater.error) {
+      if (
+        updater.error
+        && !updater.dialogVisible
+        && (updater.failedOperation === 'install' || updater.lastCheckOrigin === 'manual')
+      ) {
         toast.error(t(
           updater.failedOperation === 'install'
             ? 'settings.update.installError'

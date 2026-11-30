@@ -23,9 +23,9 @@ describe('useUpdaterStore', () => {
     vi.clearAllMocks();
     localStorage.clear();
     useUpdaterStore.setState({
-      status: 'idle', newVersion: null, releaseNotes: null, downloadProgress: 0,
-      downloadedBytes: 0, totalBytes: null, error: null, lastCheckTime: null,
-      dialogVisible: false, failedOperation: null,
+      status: 'idle', newVersion: null, releaseNotes: null, publishedAtEpochMs: null,
+      downloadProgress: 0, downloadedBytes: 0, totalBytes: null, error: null,
+      lastCheckTime: null, lastCheckOrigin: null, dialogVisible: false, failedOperation: null,
     });
     useInstallWizardSessionStore.setState({
       revision: 0, active: false, loading: false, hasConfirmedSnapshot: false,
@@ -35,10 +35,36 @@ describe('useUpdaterStore', () => {
   });
 
   it('checks through the Backend and opens the dialog when an update exists', async () => {
-    mocks.check.mockResolvedValue({ version: '2.0.0', body: 'notes' });
+    mocks.check.mockResolvedValue({
+      version: '2.0.0',
+      body: 'notes',
+      publishedAtEpochMs: 1_786_320_000_000,
+    });
     await useUpdaterStore.getState().checkForUpdate();
     expect(useUpdaterStore.getState()).toMatchObject({
-      status: 'available', newVersion: '2.0.0', releaseNotes: 'notes', dialogVisible: true,
+      status: 'available',
+      newVersion: '2.0.0',
+      releaseNotes: 'notes',
+      publishedAtEpochMs: 1_786_320_000_000,
+      lastCheckOrigin: 'manual',
+      dialogVisible: true,
+    });
+  });
+
+  it('records available update without forcing the modal open during silent startup checks', async () => {
+    mocks.check.mockResolvedValue({
+      version: '2.0.0',
+      body: 'notes',
+      publishedAtEpochMs: 1_786_320_000_000,
+    });
+    await useUpdaterStore.getState().checkForUpdate({ silent: true });
+    expect(useUpdaterStore.getState()).toMatchObject({
+      status: 'available',
+      newVersion: '2.0.0',
+      releaseNotes: 'notes',
+      publishedAtEpochMs: 1_786_320_000_000,
+      lastCheckOrigin: 'auto',
+      dialogVisible: false,
     });
   });
 

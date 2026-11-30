@@ -28,6 +28,7 @@ vi.mock('@/lifecycle/unsaved-changes-context', () => ({
 
 vi.mock('../GlobalEnvironmentSwitcher', () => ({ GlobalEnvironmentSwitcher: () => null }));
 vi.mock('../InstallWizardStatusControl', () => ({ InstallWizardStatusControl: () => null }));
+vi.mock('../UpdateStatusControl', () => ({ UpdateStatusControl: () => null }));
 vi.mock('../WindowControls', () => ({ WindowControls: () => <div data-testid="window-controls" /> }));
 vi.mock('@/components/recovery/RecoveryCenter', () => ({ RecoveryCenter: () => null }));
 vi.mock('@/assets/logo.png', () => ({ default: 'logo.png' }));
