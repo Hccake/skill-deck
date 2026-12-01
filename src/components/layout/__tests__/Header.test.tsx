@@ -66,6 +66,19 @@ describe('Header', () => {
     render(<MemoryRouter><Header /></MemoryRouter>);
 
     expect(screen.queryByTestId('window-controls') !== null).toBe(customControls);
+    expect(screen.queryByTestId('header-window-divider') !== null).toBe(customControls);
+  });
+
+  it('aligns language switcher typography and surface tone with tool buttons', () => {
+    render(<MemoryRouter><Header /></MemoryRouter>);
+
+    const localeButton = screen.getByRole('button', { name: 'EN' });
+    const themeButton = screen.getByRole('button', { name: 'theme.switchToDark' });
+
+    expect(localeButton.className).toContain('text-muted-foreground');
+    expect(themeButton.className).toContain('text-muted-foreground');
+    expect(localeButton.className).not.toContain('font-bold');
+    expect(localeButton.className).not.toContain('text-zinc-600');
   });
 
   it('keeps navigation gaps draggable and excludes interactive controls', () => {

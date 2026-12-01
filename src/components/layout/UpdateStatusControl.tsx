@@ -62,17 +62,17 @@ export function UpdateStatusControl() {
               ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
               : isBusy
                 ? 'border border-border/70 bg-muted/50 text-foreground/85 hover:bg-muted'
-                : 'text-zinc-600 hover:text-foreground dark:text-muted-foreground',
+                : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-foreground/[0.08]',
           )}
         >
           {isBusy ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-primary motion-reduce:animate-none" aria-hidden="true" />
+            <Loader2 className="h-4 w-4 animate-spin text-primary motion-reduce:animate-none" aria-hidden="true" />
           ) : isReady ? (
-            <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <RotateCw className="h-4 w-4" aria-hidden="true" />
           ) : isError ? (
-            <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+            <TriangleAlert className="h-4 w-4" aria-hidden="true" />
           ) : (
-            <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden="true" />
+            <ArrowDownToLine className="h-4 w-4" aria-hidden="true" />
           )}
           {compactLabel ? (
             <span className={cn('tabular-nums', isReady && 'hidden xl:inline')}>{compactLabel}</span>

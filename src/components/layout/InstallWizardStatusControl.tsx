@@ -59,19 +59,19 @@ export function InstallWizardStatusControl() {
           variant="ghost"
           size="sm"
           className={cn(
-            'h-8 min-w-8 shrink-0 gap-1.5 px-2 sm:h-9',
+            'h-7 min-w-7 shrink-0 cursor-pointer gap-1.5 rounded-md px-2 transition-colors sm:h-7.5 sm:min-w-7.5',
             unavailable
-              ? 'text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200'
-              : 'text-muted-foreground hover:text-foreground',
+              ? 'text-amber-700 hover:bg-amber-500/10 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200'
+              : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-foreground/[0.08]',
           )}
           aria-label={t(labelKey)}
           disabled={busy}
           onClick={() => void activate()}
         >
           {busy ? (
-            <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           ) : (
-            <StatusIcon aria-hidden="true" />
+            <StatusIcon className="h-4 w-4" aria-hidden="true" />
           )}
           <span className="hidden max-w-36 truncate text-xs xl:inline">
             {t(labelKey)}

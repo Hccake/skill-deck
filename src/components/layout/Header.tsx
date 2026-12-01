@@ -167,7 +167,7 @@ export function Header() {
             <Button
               variant="ghost"
               size="icon"
-              className="cursor-pointer text-xs font-bold font-mono text-zinc-600 dark:text-muted-foreground hover:text-foreground transition-colors shrink-0 h-7 w-7 sm:h-7.5 sm:w-7.5"
+              className="h-7 w-7 shrink-0 cursor-pointer rounded-md text-xs font-medium tracking-tight text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-foreground/[0.08] sm:h-7.5 sm:w-7.5"
             >
               {LOCALE_OPTIONS.find((o) => o.value === locale)?.code}
             </Button>
@@ -195,18 +195,27 @@ export function Header() {
             <Button
               variant="ghost"
               size="icon"
-              className="cursor-pointer text-muted-foreground hover:text-foreground shrink-0 h-7 w-7 sm:h-7.5 sm:w-7.5"
+              className="h-7 w-7 shrink-0 cursor-pointer rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-foreground/[0.08] sm:h-7.5 sm:w-7.5"
               onClick={toggleTheme}
               aria-label={t(theme === 'light' ? 'theme.switchToDark' : 'theme.switchToLight')}
             >
-              {theme === 'light' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              {theme === 'light' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
           </TooltipTrigger>
           <TooltipContent>{t(theme === 'light' ? 'theme.switchToDark' : 'theme.switchToLight')}</TooltipContent>
         </Tooltip>
 
         {/* Window Controls (Windows only: macOS uses native traffic lights, Linux uses native window frame) */}
-        {windows && <WindowControls className="ml-1" />}
+        {windows && (
+          <>
+            <div
+              data-testid="header-window-divider"
+              aria-hidden="true"
+              className="pointer-events-none mx-1.5 h-4 w-px shrink-0 bg-border/70"
+            />
+            <WindowControls />
+          </>
+        )}
       </div>
     </header>
   );
