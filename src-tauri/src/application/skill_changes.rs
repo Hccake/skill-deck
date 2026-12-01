@@ -200,6 +200,9 @@ fn normalized_source(metadata: &PayloadPlanningMetadata) -> NormalizedSkillSourc
         });
     NormalizedSkillSource {
         update: NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: metadata.source.clone(),
             source_type: metadata.source_type.clone(),
             source_url: metadata.source_url.clone(),
@@ -262,6 +265,7 @@ mod tests {
             skill_path: "skills/demo".to_string(),
             plugin_name: Some("tools".to_string()),
             computed_hash: "computed-v1".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: None,
             well_known: Some(WellKnownPlanningMetadata {
                 artifact_url: "https://cdn.example.com/demo.tar.gz".to_string(),
@@ -420,7 +424,10 @@ mod tests {
                 content_revision:
                     crate::application::skill_paths::ContentRevision::missing_for_test(),
                 projection: crate::application::collection_records::RecordProjection::Available(
-                    NormalizedUpdateMetadata {
+                    Box::new(NormalizedUpdateMetadata {
+                        record_context: crate::core::InstallationRecordContext::new(
+                            crate::core::ContentBaselineFormat::LibraryLegacy,
+                        ),
                         source: "skills.example.com".to_string(),
                         source_type: "well-known".to_string(),
                         source_url: Some(
@@ -432,7 +439,7 @@ mod tests {
                         remote_hash: None,
                         computed_hash: Some("computed-v1".to_string()),
                         well_known_digest: Some("sha256:demo-v1".to_string()),
-                    },
+                    }),
                 ),
             }],
         }

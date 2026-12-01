@@ -291,6 +291,16 @@ describe('skills data store', () => {
     expect(snapshot().skills.map((skill) => [skill.name, skill.hasUpdate])).toEqual([['alpha', true], ['beta', false]]);
   });
 
+  it('keeps a confirmed inconsistent baseline after a network failure', async () => {
+    setSkills([skill()]);
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', { status: 'cannotCheck', reason: 'inconsistentContentBaseline' })]));
+    await force();
+    const error = { kind: 'io' as const, data: { message: 'offline' } };
+    mocks.checkUpdates.mockResolvedValueOnce({ ...response([updateInfo('toolkit', { status: 'cannotCheck', freshness: 'unavailable', reason: 'upstreamUnavailable', error })]), outcome: 'notCompleted' });
+    await force();
+    expect(snapshot().skills[0]).toMatchObject({ updateReason: 'inconsistentContentBaseline', updateError: error });
+  });
+
   it('keeps a confirmed comparison with the current structured failure', async () => {
     setSkills([skill()]);
     await force();

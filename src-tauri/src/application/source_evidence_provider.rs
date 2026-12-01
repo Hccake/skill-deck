@@ -10,8 +10,8 @@ use crate::application::source_acquisition::{
 };
 use crate::application::source_evidence::{
     EvidenceDetectionFailure, EvidenceDetectionOutcome, EvidenceDetectionRequest,
-    EvidenceFailureReason, EvidenceFuture, RemoteEvidenceEntry, RemoteEvidenceObservation,
-    RemoteSnapshotId, SkillRevision, SourceEvidenceDetector,
+    EvidenceFailureReason, EvidenceFuture, EvidenceMember, RemoteEvidenceEntry,
+    RemoteEvidenceObservation, RemoteSnapshotId, SkillRevision, SourceEvidenceDetector,
 };
 use crate::application::source_snapshot_reuse::{PayloadAcquisitionKey, SourceSnapshotReuseIndex};
 use crate::application::wellknown_access::WellKnownAccess;
@@ -172,13 +172,16 @@ impl RuntimeSourceEvidenceDetector {
                 if request
                     .requested_skill_paths
                     .iter()
-                    .any(|path| !catalog.contains(path))
+                    .any(|member| !catalog.contains(&member.path))
                 {
                     return self
                         .detect_github_by_clone(request, previous, cancellation)
                         .await;
                 }
-                let requested = request.requested_skill_paths;
+                let requested = request
+                    .requested_skill_paths
+                    .into_iter()
+                    .map(|member| member.path);
                 let tree_revisions = snapshot
                     .entries
                     .iter()
@@ -191,7 +194,6 @@ impl RuntimeSourceEvidenceDetector {
                     })
                     .collect::<BTreeMap<_, _>>();
                 let skill_revisions = requested
-                    .into_iter()
                     .filter_map(|path| {
                         (if path.is_empty() {
                             Some(snapshot.root_tree_revision.clone())
@@ -284,33 +286,62 @@ impl RuntimeSourceEvidenceDetector {
             request.key.normalized_ref.clone(),
             &environment,
         );
-        let generation = self.snapshots.generation(&acquisition_key);
-        let reusable = if provider != SourceProvider::Download
-            && previous.is_some()
-            && matches!(&environment, EnvironmentRef::Native)
-        {
+        let generation = self.snapshots.begin_acquisition();
+        let retained = previous
+            .as_ref()
+            .filter(|_| provider != SourceProvider::Download)
+            .and_then(|_| {
+                self.snapshots
+                    .candidate(&acquisition_key, self.payloads.as_ref())
+            });
+        let reusable = if let Some(candidate) = retained {
             let probe_source = source.clone();
             let probe_ref = request.acquisition.git_ref().map(ToString::to_string);
             let probe_cancellation = cancellation.clone();
-            let git_transport = Arc::clone(&self.git_transport);
-            let probed = tokio::task::spawn_blocking(move || {
-                git_transport.probe_ref_revision(
-                    &probe_source,
-                    probe_ref.as_deref(),
-                    probe_cancellation,
-                )
-            })
-            .await
-            .map_err(|error| AppError::ExecutionFailed {
-                message: format!("Git ref probe task failed: {error}"),
-            })?;
+            let probed = match &environment {
+                EnvironmentRef::Native => {
+                    let git_transport = Arc::clone(&self.git_transport);
+                    tokio::task::spawn_blocking(move || {
+                        git_transport.probe_ref_revision(
+                            &probe_source,
+                            probe_ref.as_deref(),
+                            probe_cancellation,
+                        )
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: format!("Git ref probe task failed: {error}"),
+                    })?
+                }
+                EnvironmentRef::Wsl { distro_name } => {
+                    self.wsl_source
+                        .probe_ref(
+                            distro_name,
+                            &probe_source,
+                            probe_ref.as_deref(),
+                            probe_cancellation,
+                        )
+                        .await
+                }
+            };
             match probed {
-                Ok(ref_revision) => self
-                    .snapshots
-                    .find(&acquisition_key, &ref_revision, self.payloads.as_ref())
-                    .map(|discovery| (discovery, ref_revision)),
+                Ok(ref_revision) => {
+                    if candidate.ref_revision != ref_revision {
+                        self.snapshots.invalidate_candidate(
+                            &acquisition_key,
+                            &candidate,
+                            generation,
+                        );
+                    }
+                    self.snapshots
+                        .find(&acquisition_key, &ref_revision, self.payloads.as_ref())
+                        .map(|discovery| (discovery, ref_revision))
+                }
                 Err(
-                    error @ (AppError::MutationCancelled | AppError::InvalidProxySettings { .. }),
+                    error @ (AppError::MutationCancelled
+                    | AppError::InvalidProxySettings { .. }
+                    | AppError::StaleEnvironment
+                    | AppError::EnvironmentUnavailable { .. }),
                 ) => return Err(error),
                 Err(error) => return Ok(git_failure(error)),
             }
@@ -385,7 +416,8 @@ impl RuntimeSourceEvidenceDetector {
         let result = async {
             let selected = SelectedPayloadAcquisitionService::new(self.payloads.clone());
             let mut member_failures = BTreeMap::new();
-            for path in &request.requested_skill_paths {
+            let paths: BTreeSet<_> = request.requested_skill_paths.iter().map(|member| member.path.clone()).collect();
+            for path in &paths {
                 if let Err(error) = selected
                     .ensure_saved_path(&discovery_session, path, cancellation.clone())
                     .await
@@ -434,8 +466,7 @@ impl RuntimeSourceEvidenceDetector {
                 .skills()
                 .map(|skill| normalize_skill_folder_path(&skill.relative_path))
                 .collect::<BTreeSet<_>>();
-            let selected_paths = request
-                .requested_skill_paths
+            let selected_paths = paths
                 .iter()
                 .filter(|path| !member_failures.contains_key(*path))
                 .filter_map(|requested_path| {
@@ -474,26 +505,22 @@ impl RuntimeSourceEvidenceDetector {
                     }
                 };
                 let metadata = lease.planning_metadata();
-                if let Some(revision) = source_content_revision(
-                    provider.clone(),
-                    metadata.computed_hash.clone(),
-                    metadata.upstream_revision.clone(),
-                ) {
-                    skill_revisions.insert(skill_path, revision);
-                }
+                let revision = if request.key.uses_content() {
+                    Some(SkillRevision::original_content(&metadata.skill_name, &metadata.computed_hash, &metadata.portable_hash))
+                } else {
+                    metadata.upstream_revision.clone().map(SkillRevision::GitTreeOid)
+                };
+                if let Some(revision) = revision { skill_revisions.insert(skill_path, revision); }
             }
 
             let requested_ref = request.key.normalized_ref;
             drop(snapshot);
             let resolved_ref = resolved_ref(&requested_ref);
             let snapshot_id = RemoteSnapshotId::new(requested_ref, resolved_ref, ref_revision);
-            if provider == SourceProvider::Download {
-                self.snapshots.remember_if_current(
-                    acquisition_key, generation, snapshot_id.commit_revision.clone(), discovery_session.clone(), Some(cancellation.clone()),
-                );
-            } else {
-                self.snapshots.remember(acquisition_key, snapshot_id.commit_revision.clone(), discovery_session.clone());
-            }
+            self.snapshots.remember_if_current(
+                acquisition_key, generation, snapshot_id.commit_revision.clone(),
+                discovery_session.clone(), Some(cancellation.clone()),
+            );
             Ok(EvidenceDetectionOutcome::Modified(
                 RemoteEvidenceObservation {
                 location_catalog,
@@ -521,7 +548,7 @@ impl RuntimeSourceEvidenceDetector {
         let skill_names = request
             .requested_skill_paths
             .iter()
-            .cloned()
+            .map(|member| member.path.clone())
             .collect::<Vec<_>>();
         let evidence = match self
             .wellknown
@@ -605,30 +632,17 @@ fn discovery_ref_revision(location: &DiscoverySourceLocation) -> Option<String> 
     }
 }
 
-fn source_content_revision(
-    provider: SourceProvider,
-    computed_hash: String,
-    upstream_revision: Option<String>,
-) -> Option<SkillRevision> {
-    match provider {
-        SourceProvider::Github => upstream_revision.map(SkillRevision::GitTreeOid),
-        SourceProvider::Gitlab | SourceProvider::Git | SourceProvider::Download => {
-            Some(SkillRevision::CliContentHash(computed_hash))
-        }
-        SourceProvider::WellKnown => None,
-    }
-}
-
 impl SourceEvidenceDetector for RuntimeSourceEvidenceDetector {
     fn check_started(&self, request: &crate::application::source_evidence::EvidenceCheckRequest) {
         if request.key.remote.provider() == &SourceProvider::Download
             && request.mode == crate::application::source_evidence::EvidenceCheckMode::Force
         {
-            self.snapshots.invalidate(&PayloadAcquisitionKey::new(
-                request.acquisition_transport_identity.clone(),
-                request.key.normalized_ref.clone(),
-                &request.environment,
-            ));
+            self.snapshots
+                .revoke_for_download_check(&PayloadAcquisitionKey::new(
+                    request.acquisition_transport_identity.clone(),
+                    request.key.normalized_ref.clone(),
+                    &request.environment,
+                ));
         }
     }
 
@@ -640,7 +654,7 @@ impl SourceEvidenceDetector for RuntimeSourceEvidenceDetector {
     ) -> EvidenceFuture<'a> {
         Box::pin(async move {
             match (&request.environment, request.key.remote.provider()) {
-                (EnvironmentRef::Native, SourceProvider::Github) => {
+                (EnvironmentRef::Native, SourceProvider::Github) if !request.key.uses_content() => {
                     self.detect_github(request, _previous, cancellation).await
                 }
                 (_, SourceProvider::Download) => {
@@ -729,11 +743,11 @@ fn resolved_ref(normalized_ref: &NormalizedRef) -> String {
 
 fn evidence_covers_requested_paths(
     evidence: &RemoteEvidenceEntry,
-    requested_skill_paths: &BTreeSet<String>,
+    requested_skill_paths: &BTreeSet<EvidenceMember>,
 ) -> bool {
     requested_skill_paths.iter().all(|path| {
-        !evidence.complete_skill_path_catalog.contains(path)
-            || evidence.skill_revisions.contains_key(path)
+        !evidence.complete_skill_path_catalog.contains(&path.path)
+            || evidence.skill_revisions.contains_key(&path.path)
     })
 }
 
@@ -773,6 +787,9 @@ mod tests {
             || 1_000,
         );
         let metadata = crate::core::NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: url.clone(),
             source_url: Some(url),
             source_type: "download".into(),
@@ -789,7 +806,13 @@ mod tests {
             key: RemoteEvidenceKey::from_identity(&identity),
             throttle_key: ProviderThrottleKey::from_identity(&identity),
             mode: EvidenceCheckMode::Automatic,
-            requested_skill_paths: BTreeSet::from([String::new()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember {
+                path: String::new(),
+                content: Some((
+                    "demo".into(),
+                    crate::application::source_evidence::ContentAlgorithm::LegacyV1EnUs,
+                )),
+            }]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         };
@@ -872,6 +895,9 @@ mod tests {
         ));
         let coordinator = SourceEvidenceCoordinator::new(detector);
         let metadata = crate::core::NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: url.clone(),
             source_type: "download".into(),
             source_url: Some(url),
@@ -888,7 +914,13 @@ mod tests {
             key: RemoteEvidenceKey::from_identity(&identity),
             throttle_key: ProviderThrottleKey::from_identity(&identity),
             mode: EvidenceCheckMode::Force,
-            requested_skill_paths: BTreeSet::from([String::new()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember {
+                path: String::new(),
+                content: Some((
+                    "demo".into(),
+                    crate::application::source_evidence::ContentAlgorithm::LegacyV1EnUs,
+                )),
+            }]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         };
@@ -898,8 +930,16 @@ mod tests {
             .unwrap();
         let expected = format!("{:x}", Sha256::digest(format!("SKILL.md{body}").as_bytes()));
         assert_eq!(
-            evidence.evidence.unwrap().skill_revisions.get(""),
-            Some(&SkillRevision::CliContentHash(expected.clone()))
+            evidence
+                .evidence
+                .unwrap()
+                .skill_revisions
+                .get("")
+                .and_then(|r| r.content_hash(
+                    "demo",
+                    crate::application::source_evidence::ContentAlgorithm::LegacyV1EnUs
+                )),
+            Some(expected.as_str())
         );
         let source = crate::runtime::update_service::RuntimeSkillSourceModule::with_git_transport(
             payloads.clone(),
@@ -1135,7 +1175,9 @@ mod tests {
         EvidenceDetectionRequest {
             environment: EnvironmentRef::Native,
             key: RemoteEvidenceKey::from_identity(&identity),
-            requested_skill_paths: BTreeSet::from([skill_path.to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                skill_path.to_string(),
+            )]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         }
@@ -1196,7 +1238,9 @@ mod tests {
             key: RemoteEvidenceKey::from_identity(&identity),
             throttle_key: ProviderThrottleKey::from_identity(&identity),
             mode,
-            requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                "skills/alpha".to_string(),
+            )]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         }
@@ -1400,7 +1444,9 @@ mod tests {
                 EvidenceDetectionRequest {
                     environment: EnvironmentRef::Native,
                     key: RemoteEvidenceKey::from_identity(&identity),
-                    requested_skill_paths: BTreeSet::from(["alpha".to_string()]),
+                    requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                        "alpha".to_string(),
+                    )]),
                     acquisition: Arc::new(identity.acquisition().clone()),
                     acquisition_transport_identity: identity.acquisition_transport().clone(),
                 },
@@ -1649,26 +1695,6 @@ mod tests {
             .unwrap();
 
         assert!(fixture.requests.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn clone_revision_keeps_github_tree_oid_and_generic_git_content_hash_distinct() {
-        assert_eq!(
-            source_content_revision(
-                SourceProvider::Github,
-                "content-hash".to_string(),
-                Some("tree-oid".to_string()),
-            ),
-            Some(SkillRevision::GitTreeOid("tree-oid".to_string()))
-        );
-        assert_eq!(
-            source_content_revision(
-                SourceProvider::Git,
-                "content-hash".to_string(),
-                Some("tree-oid".to_string()),
-            ),
-            Some(SkillRevision::CliContentHash("content-hash".to_string()))
-        );
     }
 
     fn previous_github_evidence() -> RemoteEvidenceEntry {
@@ -2029,7 +2055,9 @@ mod tests {
                 EvidenceDetectionRequest {
                     environment: EnvironmentRef::Native,
                     key: RemoteEvidenceKey::from_identity(&identity),
-                    requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+                    requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                        "skills/alpha".to_string(),
+                    )]),
                     acquisition: Arc::new(identity.acquisition().clone()),
                     acquisition_transport_identity: identity.acquisition_transport().clone(),
                 },
@@ -2051,7 +2079,7 @@ mod tests {
         assert_eq!(evidence.complete_skill_path_catalog.len(), 2);
         assert!(matches!(
             evidence.skill_revisions.get("skills/alpha"),
-            Some(SkillRevision::CliContentHash(_))
+            Some(SkillRevision::Content(_))
         ));
         assert!(!evidence.skill_revisions.contains_key("skills/beta"));
         assert_eq!(
@@ -2090,7 +2118,9 @@ mod tests {
                 EvidenceDetectionRequest {
                     environment: EnvironmentRef::Native,
                     key: RemoteEvidenceKey::from_identity(&identity),
-                    requested_skill_paths: BTreeSet::from([locked_path.to_string()]),
+                    requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                        locked_path.to_string(),
+                    )]),
                     acquisition: Arc::new(identity.acquisition().clone()),
                     acquisition_transport_identity: identity.acquisition_transport().clone(),
                 },
@@ -2106,7 +2136,7 @@ mod tests {
         assert!(evidence.complete_skill_path_catalog.contains(locked_path));
         assert!(matches!(
             evidence.skill_revisions.get(locked_path),
-            Some(SkillRevision::CliContentHash(_))
+            Some(SkillRevision::Content(_))
         ));
     }
 
@@ -2137,7 +2167,9 @@ mod tests {
                         distro_name: "Ubuntu".to_string(),
                     },
                     key: RemoteEvidenceKey::from_identity(&identity),
-                    requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+                    requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                        "skills/alpha".to_string(),
+                    )]),
                     acquisition: Arc::new(identity.acquisition().clone()),
                     acquisition_transport_identity: identity.acquisition_transport().clone(),
                 },
@@ -2165,8 +2197,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clone_detector_enriches_a_retained_snapshot_without_recloning() {
-        let remote = SkillTreeFixture::new(&["skills/alpha", "skills/beta"]);
+    async fn wsl_checks_reuse_a_retained_git_snapshot_after_probing_its_ref() {
+        use crate::application::payload_session::{
+            DiscoverySourceDescriptor, RetainedDiscoverySource,
+        };
+        use crate::application::source_acquisition::FetchResult;
+        use crate::application::wsl_source_access::WslSourceFuture;
+        struct Worker {
+            fetch: FetchResult,
+            clones: AtomicUsize,
+            probes: AtomicUsize,
+        }
+        impl WslSourceAccess for Worker {
+            fn probe_ref<'a>(
+                &'a self,
+                distro: &'a str,
+                _: &'a str,
+                _: Option<&'a str>,
+                _: CancellationSignal,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<String, AppError>> + Send + 'a>,
+            > {
+                assert_eq!(distro, "Ubuntu");
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok("commit-A".into()) })
+            }
+            fn discover<'a>(
+                &'a self,
+                _: &'a str,
+                _: ParsedSource,
+                _: String,
+                _: SourceDiscoveryPolicy,
+                _: CancellationSignal,
+            ) -> WslSourceFuture<'a> {
+                self.clones.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(self.fetch.clone()) })
+            }
+        }
+        let sessions = payloads();
+        let env = EnvironmentRef::Wsl {
+            distro_name: "Ubuntu".into(),
+        };
+        let mut request = github_request("skills/alpha");
+        request.environment = env.clone();
+        request.key = request.key.for_content();
+        request.requested_skill_paths.clear();
+        let source = request.acquisition.source().to_owned();
+        let snapshot = RetainedDiscoverySource::new(
+            DiscoverySourceLocation::WslNative {
+                distro_name: "Ubuntu".into(),
+                linux_root: "/source".into(),
+                ref_revision: Some("commit-A".into()),
+            },
+            DiscoverySourceDescriptor {
+                source: source.clone(),
+                source_type: "github".into(),
+                source_url: Some(source.clone()),
+                ref_name: None,
+                ref_kind: None,
+                redirected_download_host: None,
+            },
+            BTreeMap::new(),
+            (),
+        );
+        let handle = sessions
+            .discover_with_retained_source(env, "snapshot", snapshot)
+            .await
+            .unwrap();
+        let worker = Arc::new(Worker {
+            fetch: FetchResult {
+                discovery_session: handle,
+                source_type: "github".into(),
+                source_url: source,
+                redirected_download_host: None,
+                git_ref: None,
+                ref_kind: None,
+                skill_filter: None,
+                skills: Vec::new(),
+                selection_result: None,
+            },
+            clones: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
+        });
+        let mut detector = RuntimeSourceEvidenceDetector::with_git_transport(
+            sessions,
+            Arc::default(),
+            Arc::new(crate::application::git_transport::UnavailableGitSourceTransport),
+        );
+        detector.wsl_source = worker.clone();
+        let first = detector
+            .detect(request.clone(), None, CancellationSignal::default())
+            .await
+            .unwrap();
+        let EvidenceDetectionOutcome::Modified(facts) = first else {
+            panic!("expected snapshot")
+        };
+        let second = detector
+            .detect(request, Some(entry(facts)), CancellationSignal::default())
+            .await
+            .unwrap();
+        assert!(matches!(second, EvidenceDetectionOutcome::Modified(_)));
+        assert_eq!(worker.clones.load(Ordering::SeqCst), 1);
+        assert_eq!(worker.probes.load(Ordering::SeqCst), 1);
+    }
+
+    fn retained_git_fixture(
+        remote: &SkillTreeFixture,
+    ) -> (
+        SourceEvidenceCoordinator,
+        Arc<DeterministicGitTransport>,
+        SourceIdentity,
+    ) {
         let parsed = ParsedSource {
             source_type: SourceType::Git,
             url: remote.source(),
@@ -2179,38 +2320,93 @@ mod tests {
         let identity = SourceIdentity::from_parsed(&parsed).unwrap();
         let payloads = payloads();
         let snapshots = Arc::new(SourceSnapshotReuseIndex::default());
-        let git_transport = Arc::new(DeterministicGitTransport::for_fixture(&remote));
+        let git_transport = Arc::new(DeterministicGitTransport::for_fixture(remote));
         let detector = Arc::new(RuntimeSourceEvidenceDetector::with_git_transport(
             payloads,
             snapshots.clone(),
             git_transport.clone(),
         ));
         let coordinator = SourceEvidenceCoordinator::new(detector);
-        let request = |path: &str| EvidenceCheckRequest {
+        (coordinator, git_transport, identity)
+    }
+
+    fn content_check(identity: &SourceIdentity, path: &str) -> EvidenceCheckRequest {
+        EvidenceCheckRequest {
             environment: EnvironmentRef::Native,
-            key: RemoteEvidenceKey::from_identity(&identity),
-            throttle_key: ProviderThrottleKey::from_identity(&identity),
+            key: RemoteEvidenceKey::from_identity(identity),
+            throttle_key: ProviderThrottleKey::from_identity(identity),
             mode: EvidenceCheckMode::Force,
-            requested_skill_paths: BTreeSet::from([path.to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember {
+                path: path.into(),
+                content: Some((
+                    path.rsplit('/').next().unwrap().into(),
+                    crate::application::source_evidence::ContentAlgorithm::LegacyV1EnUs,
+                )),
+            }]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn a_mismatched_name_does_not_hide_the_verified_member_at_the_same_path() {
+        let remote = SkillTreeFixture::new(&["skills/alpha"]);
+        let (coordinator, _, identity) = retained_git_fixture(&remote);
+        let mut mixed = content_check(&identity, "skills/alpha");
+        let mut wrong = mixed.requested_skill_paths.first().unwrap().clone();
+        wrong.content.as_mut().unwrap().0 = "old-name".into();
+        mixed.requested_skill_paths.insert(wrong.clone());
+        let result = coordinator
+            .check(mixed.clone(), CancellationSignal::default())
+            .await
+            .unwrap()
+            .evidence
+            .unwrap();
+        assert!(result.member_failures.is_empty());
+        assert!(matches!(
+            result.skill_revisions.get("skills/alpha"),
+            Some(SkillRevision::Content(_))
+        ));
+        mixed.mode = EvidenceCheckMode::Automatic;
+        for member in mixed.requested_skill_paths.clone() {
+            let mut single = mixed.clone();
+            single.requested_skill_paths = BTreeSet::from([member]);
+            let result = coordinator
+                .check(single, CancellationSignal::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                result.freshness,
+                crate::application::source_evidence::EvidenceFreshness::Cached
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clone_detector_enriches_a_retained_snapshot_without_recloning() {
+        let remote = SkillTreeFixture::new(&["skills/alpha", "skills/beta"]);
+        let (coordinator, git_transport, identity) = retained_git_fixture(&remote);
         let first = coordinator
-            .check(request("skills/alpha"), CancellationSignal::default())
+            .check(
+                content_check(&identity, "skills/alpha"),
+                CancellationSignal::default(),
+            )
             .await
             .unwrap();
         assert!(first.evidence.is_some());
 
         let second = coordinator
-            .check(request("skills/beta"), CancellationSignal::default())
+            .check(
+                content_check(&identity, "skills/beta"),
+                CancellationSignal::default(),
+            )
             .await
             .unwrap();
         let second = second.evidence.expect("enriched evidence");
 
         assert!(matches!(
             second.skill_revisions.get("skills/beta"),
-            Some(SkillRevision::CliContentHash(_))
+            Some(SkillRevision::Content(_))
         ));
         assert_eq!(git_transport.clone_count(), 1);
     }
@@ -2237,7 +2433,9 @@ mod tests {
         let request = || EvidenceDetectionRequest {
             environment: EnvironmentRef::Native,
             key: RemoteEvidenceKey::from_identity(&identity),
-            requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                "skills/alpha".to_string(),
+            )]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         };
@@ -2286,7 +2484,9 @@ mod tests {
         let request = || EvidenceDetectionRequest {
             environment: EnvironmentRef::Native,
             key: RemoteEvidenceKey::from_identity(&identity),
-            requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                "skills/alpha".to_string(),
+            )]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         };

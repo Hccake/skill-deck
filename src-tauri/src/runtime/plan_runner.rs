@@ -64,6 +64,25 @@ where
                     AppError::StaleEnvironment,
                 ));
             }
+            if mutation.schema == environment_engine::lock::LockSchema::Project
+                && mutation
+                    .expected
+                    .root_snapshots
+                    .get("version")
+                    .and_then(|snapshot| snapshot.value())
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(2)
+            {
+                environment_engine::lock::ensure_regular_target(std::path::Path::new(
+                    &mutation.target.native_path,
+                ))
+                .map_err(|error| {
+                    DocumentWriteFailure::not_published(AppError::UnsafePath {
+                        path: mutation.target.native_path.clone(),
+                        reason: error.to_string(),
+                    })
+                })?;
+            }
             LockPlanCommitter::new(Arc::clone(&self.io))
                 .commit(mutation.clone())
                 .await
@@ -553,6 +572,38 @@ mod tests {
             }]
         );
         assert_eq!(fs::read(destination.join("SKILL.md")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_link_to_a_v2_lock_is_preserved_at_commit() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("skills-lock.json");
+        let external = temp.path().join("store.json");
+        let bytes = br#"{"version":2,"skills":{}}"#;
+        fs::write(&external, bytes).unwrap();
+        std::os::unix::fs::symlink(&external, &target).unwrap();
+        let mutation = PreparedLockMutation {
+            target: ResourceLocator {
+                environment: EnvironmentRef::Native,
+                native_path: target.to_string_lossy().into_owned(),
+            },
+            legacy_target: None,
+            schema: LockSchema::Project,
+            entry: crate::storage::lock_plan::LockEntryMutation::Replace {
+                key: "demo".into(),
+                replacement: serde_json::json!({"computedHash":"new"}),
+            },
+            root_replacements: BTreeMap::new(),
+            expected: LockExpectedState::capture(
+                &LosslessLockDocument::parse(bytes).unwrap(),
+                ["demo"],
+                std::iter::empty::<&str>(),
+            ),
+        };
+        assert!(RuntimeLockCommitter::new().commit(&mutation).await.is_err());
+        assert_eq!(fs::read_link(target).unwrap(), external);
+        assert_eq!(fs::read(external).unwrap(), bytes);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use crate::environment::native::recovery::NativeRecoveryMarkerStore;
 use crate::environment::native::tree::inspect_entry_no_follow;
 use crate::environment::recovery::{
     RecoveryEntryPhase, RecoveryExpectedEntryState, RecoveryFuture, RecoveryMarker,
-    RecoveryMarkerEntry, RecoveryMarkerStore,
+    RecoveryMarkerEntry, RecoveryMarkerKind, RecoveryMarkerStore,
 };
 use crate::environment::types::EnvironmentRef;
 use crate::environment::wsl::operations::entry::{inspect_entries, PosixEntryKind};
@@ -33,25 +33,58 @@ impl RuntimeRecoveryConsistencyChecker {
         &self,
         marker: &RecoveryMarker,
     ) -> Result<RecoveryConsistency, AppError> {
+        let mut require_original_directories = false;
+        if let Some(conversion) = marker
+            .lock_conversion
+            .as_ref()
+            .filter(|_| marker.kind != RecoveryMarkerKind::CleanupOnly)
+        {
+            let io: Box<dyn crate::storage::atomic_document::AtomicDocumentIo> =
+                match &marker.environment {
+                    EnvironmentRef::Native => {
+                        Box::new(crate::environment::native::atomic_file::NativeAtomicDocumentIo)
+                    }
+                    EnvironmentRef::Wsl { distro_name } => Box::new(
+                        crate::environment::wsl::operations::atomic_file::WslAtomicDocumentIo::new(
+                            self.environments.workspace(distro_name)?,
+                        ),
+                    ),
+                };
+            let current = match crate::storage::lock_plan::load_lock_document(
+                io.as_ref(),
+                &conversion.target,
+                conversion.legacy_target.as_ref(),
+                crate::core::lossless_lock::LockSchema::Project,
+            )
+            .await
+            {
+                Ok(document) => document,
+                Err(AppError::Json { .. } | AppError::ConfigurationCorrupted { .. }) => {
+                    return Ok(RecoveryConsistency::Inconsistent);
+                }
+                Err(error) => return Err(error),
+            };
+            let value = current.into_value();
+            require_original_directories = value == conversion.before;
+            if !require_original_directories && value != conversion.after {
+                return Ok(RecoveryConsistency::Inconsistent);
+            }
+        }
         match &marker.environment {
             EnvironmentRef::Native => {
                 let marker = marker.clone();
-                tokio::task::spawn_blocking(move || check_native_marker(&marker))
-                    .await
-                    .map_err(|error| AppError::ExecutionFailed {
-                        message: format!("native recovery consistency task failed: {error}"),
-                    })?
+                tokio::task::spawn_blocking(move || {
+                    check_native_marker(&marker, require_original_directories)
+                })
+                .await
+                .map_err(|error| AppError::ExecutionFailed {
+                    message: format!("native recovery consistency task failed: {error}"),
+                })?
             }
             EnvironmentRef::Wsl { distro_name } => {
                 let marker = marker.clone();
                 let workspace = self.environments.workspace(distro_name)?;
-                match check_wsl_marker(&workspace, &marker).await {
-                    Ok(consistency) => Ok(consistency),
-                    Err(error) if environment_unavailable(&error) => {
-                        Ok(RecoveryConsistency::EnvironmentUnavailable)
-                    }
-                    Err(error) => Err(error),
-                }
+                check_wsl_marker(&workspace, &marker, require_original_directories).await
             }
         }
     }
@@ -62,11 +95,21 @@ impl RecoveryConsistencyChecker for RuntimeRecoveryConsistencyChecker {
         &'a self,
         marker: &'a RecoveryMarker,
     ) -> RecoveryFuture<'a, Result<RecoveryConsistency, AppError>> {
-        Box::pin(async move { self.check_runtime(marker).await })
+        Box::pin(async move {
+            match self.check_runtime(marker).await {
+                Err(error) if environment_unavailable(&error) => {
+                    Ok(RecoveryConsistency::EnvironmentUnavailable)
+                }
+                result => result,
+            }
+        })
     }
 }
 
-fn check_native_marker(marker: &RecoveryMarker) -> Result<RecoveryConsistency, AppError> {
+fn check_native_marker(
+    marker: &RecoveryMarker,
+    require_original_directories: bool,
+) -> Result<RecoveryConsistency, AppError> {
     for entry in &marker.entries {
         let destination = inspect_entry_no_follow(Path::new(&entry.destination.native_path))?;
         let backup_exists = entry
@@ -78,7 +121,12 @@ fn check_native_marker(marker: &RecoveryMarker) -> Result<RecoveryConsistency, A
             })
             .transpose()?
             .unwrap_or(false);
-        if !entry_is_consistent(entry, &destination.fingerprint.0, backup_exists) {
+        let consistent = if require_original_directories {
+            destination.fingerprint.0 == entry.original_fingerprint && !backup_exists
+        } else {
+            entry_is_consistent(entry, &destination.fingerprint.0, backup_exists)
+        };
+        if !consistent {
             return Ok(RecoveryConsistency::Inconsistent);
         }
     }
@@ -88,6 +136,7 @@ fn check_native_marker(marker: &RecoveryMarker) -> Result<RecoveryConsistency, A
 async fn check_wsl_marker(
     workspace: &WslWorkspace,
     marker: &RecoveryMarker,
+    require_original_directories: bool,
 ) -> Result<RecoveryConsistency, AppError> {
     for entry in &marker.entries {
         let mut paths = vec![entry.destination.native_path.clone()];
@@ -99,7 +148,12 @@ async fn check_wsl_marker(
         let backup_exists = states
             .get(1)
             .is_some_and(|state| state.kind != PosixEntryKind::Missing);
-        if !entry_is_consistent(entry, destination, backup_exists) {
+        let consistent = if require_original_directories {
+            destination == &entry.original_fingerprint && !backup_exists
+        } else {
+            entry_is_consistent(entry, destination, backup_exists)
+        };
+        if !consistent {
             return Ok(RecoveryConsistency::Inconsistent);
         }
     }
@@ -231,8 +285,214 @@ impl RuntimeRecoveryGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::recovery::RecoveryResourceState;
+    use crate::environment::recovery::{
+        RecoveryLockConversion, RecoveryMarkerKind, RecoverySubject, RECOVERY_MARKER_SCHEMA_VERSION,
+    };
     use crate::environment::types::ResourceLocator;
     use crate::error::RecoveryResourceId;
+
+    fn conversion_marker(root: &Path, name: &str) -> RecoveryMarker {
+        let project = root.join(name);
+        let destination = project.join(".agents").join("skills").join("demo");
+        let backup = destination.with_file_name(".skill-deck-backup-demo");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(destination.join("SKILL.md"), b"current content").unwrap();
+        std::fs::write(backup.join("SKILL.md"), b"previous content").unwrap();
+        let locator = |path: &Path| ResourceLocator {
+            environment: EnvironmentRef::Native,
+            native_path: path.to_string_lossy().into_owned(),
+        };
+        let before =
+            serde_json::json!({"version":1,"skills":{"demo":{"computedHash":"a".repeat(64)}}});
+        let after =
+            serde_json::json!({"version":2,"skills":{"demo":{"computedHash":"b".repeat(64)}}});
+        std::fs::write(
+            project.join("skills-lock.json"),
+            serde_json::to_vec(&after).unwrap(),
+        )
+        .unwrap();
+        RecoveryMarker {
+            lock_conversion: Some(Box::new(RecoveryLockConversion {
+                target: locator(&project.join("skills-lock.json")),
+                legacy_target: None,
+                before,
+                after,
+            })),
+            schema_version: RECOVERY_MARKER_SCHEMA_VERSION,
+            resource_id: RecoveryResourceId::parse(format!("recovery-{name}")).unwrap(),
+            kind: RecoveryMarkerKind::CleanupOnly,
+            environment: EnvironmentRef::Native,
+            operation_id: format!("operation-{name}"),
+            unit_id: "update:demo".into(),
+            subject: Some(RecoverySubject {
+                operation_kind: crate::core::mutation::MutationKind::Update,
+                skill_name: "demo".into(),
+                context: crate::environment::types::SkillLocationRef {
+                    environment: EnvironmentRef::Native,
+                    scope: crate::environment::types::SkillLocation::Project {
+                        project_id: name.into(),
+                    },
+                },
+            }),
+            created_at_epoch_ms: 1_000,
+            entries: vec![RecoveryMarkerEntry {
+                physical_target_digest: "target-demo".into(),
+                destination: locator(&destination),
+                backup: Some(locator(&backup)),
+                expected_state: RecoveryExpectedEntryState::Present,
+                original_fingerprint: inspect_entry_no_follow(&backup).unwrap().fingerprint.0,
+                phase: RecoveryEntryPhase::LockCommitted,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn conversion_cleanup_allows_later_project_writes() {
+        use crate::application::mutation::coordinator::PreparedLockCommitter;
+        use crate::core::lossless_lock::{LockSchema, LosslessLockDocument};
+        use crate::storage::lock_plan::{
+            LockEntryMutation, LockExpectedState, PreparedLockMutation,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let marker = conversion_marker(&root, "project");
+        let conversion = marker.lock_conversion.as_ref().unwrap();
+        let document =
+            LosslessLockDocument::parse(&serde_json::to_vec(&conversion.after).unwrap()).unwrap();
+        crate::runtime::plan_runner::RuntimeLockCommitter::new()
+            .commit(&PreparedLockMutation {
+                target: conversion.target.clone(),
+                legacy_target: None,
+                schema: LockSchema::Project,
+                entry: LockEntryMutation::Replace {
+                    key: "other".into(),
+                    replacement: serde_json::json!({"computedHash":"c".repeat(64)}),
+                },
+                root_replacements: Default::default(),
+                expected: LockExpectedState::capture(
+                    &document,
+                    ["other"],
+                    std::iter::empty::<&str>(),
+                ),
+            })
+            .await
+            .unwrap();
+        let current_lock = std::fs::read(&conversion.target.native_path).unwrap();
+        let store = NativeRecoveryMarkerStore::new(root.join("recovery")).unwrap();
+        store.create(&marker).await.unwrap();
+        let graph =
+            RuntimeRecoveryGraph::new(Arc::new(WslRuntime::default()), root.join("recovery"))
+                .unwrap();
+        graph.reindex_native().await.unwrap();
+        let service = graph.service();
+        let status = service.status(&marker.resource_id).await.unwrap();
+        assert_eq!(status.state, RecoveryResourceState::ConsistentCanCleanup);
+
+        let checker = RuntimeRecoveryConsistencyChecker::new(Arc::new(WslRuntime::default()));
+        for kind in [
+            RecoveryMarkerKind::InProgress,
+            RecoveryMarkerKind::RecoveryRequired,
+        ] {
+            let mut unconfirmed = marker.clone();
+            unconfirmed.kind = kind;
+            assert_eq!(
+                checker.check(&unconfirmed).await.unwrap(),
+                RecoveryConsistency::Inconsistent
+            );
+        }
+        let destination = Path::new(&marker.entries[0].destination.native_path);
+        let moved = destination.with_file_name("temporarily-moved");
+        std::fs::rename(destination, &moved).unwrap();
+        assert_eq!(
+            checker.check(&marker).await.unwrap(),
+            RecoveryConsistency::Inconsistent
+        );
+        std::fs::rename(&moved, destination).unwrap();
+        service
+            .confirm_resolved(&marker.resource_id, &status.revision)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&conversion.target.native_path).unwrap(),
+            current_lock
+        );
+        assert_eq!(
+            std::fs::read(Path::new(&marker.entries[0].destination.native_path).join("SKILL.md"))
+                .unwrap(),
+            b"current content"
+        );
+        assert!(!Path::new(&marker.entries[0].backup.as_ref().unwrap().native_path).exists());
+        assert!(service.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_conversion_lock_does_not_hide_other_recoveries() {
+        for kind in [
+            RecoveryMarkerKind::InProgress,
+            RecoveryMarkerKind::RecoveryRequired,
+        ] {
+            for bytes in [
+                b"<<<<<<< unresolved merge".as_slice(),
+                br#"{"version":2,"skills":[]}"#,
+                br#"{"version":3,"skills":{}}"#,
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = std::fs::canonicalize(temp.path()).unwrap();
+                let mut invalid = conversion_marker(&root, "invalid");
+                invalid.kind = kind;
+                let invalid_lock = &invalid.lock_conversion.as_ref().unwrap().target.native_path;
+                std::fs::write(invalid_lock, bytes).unwrap();
+                let healthy = conversion_marker(&root, "healthy");
+                let store = NativeRecoveryMarkerStore::new(root.join("recovery")).unwrap();
+                store.create(&invalid).await.unwrap();
+                store.create(&healthy).await.unwrap();
+                let graph = RuntimeRecoveryGraph::new(
+                    Arc::new(WslRuntime::default()),
+                    root.join("recovery"),
+                )
+                .unwrap();
+                graph.reindex_native().await.unwrap();
+                let service = graph.service();
+                let statuses = service.list().await.unwrap();
+                assert_eq!(statuses.len(), 2);
+                let invalid_status = statuses
+                    .iter()
+                    .find(|status| status.resource_id == invalid.resource_id)
+                    .unwrap();
+                assert_eq!(invalid_status.state, RecoveryResourceState::NeedsAttention);
+                assert!(matches!(
+                    service
+                        .confirm_resolved(&invalid.resource_id, &invalid_status.revision)
+                        .await,
+                    Err(AppError::StaleTarget)
+                ));
+                let healthy_status = statuses
+                    .iter()
+                    .find(|status| status.resource_id == healthy.resource_id)
+                    .unwrap();
+                assert_eq!(
+                    healthy_status.state,
+                    RecoveryResourceState::ConsistentCanCleanup
+                );
+                service
+                    .confirm_resolved(&healthy.resource_id, &healthy_status.revision)
+                    .await
+                    .unwrap();
+                assert_eq!(service.list().await.unwrap().len(), 1);
+                assert_eq!(std::fs::read(invalid_lock).unwrap(), bytes);
+                assert_eq!(
+                    std::fs::read(
+                        Path::new(&invalid.entries[0].backup.as_ref().unwrap().native_path)
+                            .join("SKILL.md")
+                    )
+                    .unwrap(),
+                    b"previous content"
+                );
+            }
+        }
+    }
 
     fn entry(
         phase: RecoveryEntryPhase,

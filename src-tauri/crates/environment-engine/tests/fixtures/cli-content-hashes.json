@@ -4,7 +4,8 @@
     "node": "v24.18.0",
     "icu": "78.3",
     "cldr": "48.0",
-    "locale": "en-US"
+    "locale": "en-US",
+    "portableCommit": "264925dcddcbb32e38a1f159556ff50d377d2915"
   },
   "vectors": [
     {
@@ -19,7 +20,8 @@
         "a_b.txt",
         "a-b.txt",
         "SKILL.md"
-      ]
+      ],
+      "expectedPortable": "238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8"
     },
     {
       "name": "unicode-and-numbers",
@@ -43,7 +45,8 @@
         "scripts/Zeta.txt",
         "scripts/中.txt",
         "SKILL.md"
-      ]
+      ],
+      "expectedPortable": "91013a2ac19962f94885df999f036a0af9a3dd4af7c62b45f397ae964a4b5c35"
     },
     {
       "name": "source-files-before-install-filter",
@@ -63,7 +66,8 @@
         "metadata.json",
         "scripts/run.sh",
         "SKILL.md"
-      ]
+      ],
+      "expectedPortable": "766ca6c001ed516917c82f46572ebf5cee5d15e70628090ec932cdf685a8e689"
     },
     {
       "name": "directory-name-as-regular-file",
@@ -77,7 +81,8 @@
         ".git",
         "node_modules",
         "SKILL.md"
-      ]
+      ],
+      "expectedPortable": "6bcf945a81792407b4d9e8cca44afa62a1b818ce253d7635c9d5fccfea4c2e85"
     }
   ]
 }

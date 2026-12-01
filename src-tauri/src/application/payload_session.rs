@@ -199,6 +199,7 @@ pub struct CopySourceSnapshot {
     pub source_context: SkillLocationRef,
     pub skill_name: String,
     pub revisions: RuntimeRevisions,
+    pub lock_version: u64,
     pub lock_entry: Option<Value>,
     pub project_identity: ResolvedTargetFact,
     /// 本次复制选定的实际直接安装目录。
@@ -218,6 +219,7 @@ pub struct PayloadPlanningMetadata {
     pub skill_path: String,
     pub plugin_name: Option<String>,
     pub computed_hash: String,
+    pub portable_hash: String,
     /// Provider 可比较的上游版本，例如 Git tree object ID。
     pub upstream_revision: Option<String>,
     pub well_known: Option<WellKnownPlanningMetadata>,
@@ -249,18 +251,26 @@ impl PayloadPlanningMetadata {
             skill_path: skill_path.to_string(),
             plugin_name: None,
             computed_hash: String::new(),
+            portable_hash: String::new(),
             upstream_revision: None,
             well_known: None,
         }
     }
 
+    pub fn project_hash(&self) -> Result<&str, AppError> {
+        if self.portable_hash.is_empty() {
+            return Err(AppError::Validation {
+                field: Some("computedHash".into()),
+                message: "missing current project content hash".into(),
+            });
+        }
+        Ok(&self.portable_hash)
+    }
+
     pub fn global_skill_folder_hash(&self) -> String {
         match self.source_type.as_str() {
             "well-known" | "github" => self.upstream_revision.clone().unwrap_or_default(),
-            _ => self
-                .upstream_revision
-                .clone()
-                .unwrap_or_else(|| self.computed_hash.clone()),
+            _ => self.portable_hash.clone(),
         }
     }
 
@@ -364,6 +374,7 @@ pub struct BackendAcquiredPayload {
     pub manifest: SkillPayloadManifest,
     pub total_bytes: u64,
     pub computed_hash: String,
+    pub portable_hash: String,
 }
 
 pub(crate) struct StoredPayload {
@@ -1996,6 +2007,7 @@ mod tests {
                 environment: "environment-1".to_string(),
                 context: ContextSnapshotRevision::parse("context-source-1").unwrap(),
             },
+            lock_version: 1,
             lock_entry: Some(serde_json::json!({
                 "source": "owner/repo",
                 "sourceType": "github"
@@ -2964,6 +2976,7 @@ mod tests {
             skill_path: "skills/demo".to_string(),
             plugin_name: None,
             computed_hash: "computed-v1".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: Some("tree-v1".to_string()),
             well_known: None,
         };
@@ -3022,6 +3035,7 @@ mod tests {
             skill_path: "skills/demo".to_string(),
             plugin_name: None,
             computed_hash: "canonical-computed-hash".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: Some("canonical-tree-hash".to_string()),
             well_known: None,
         };
@@ -3478,14 +3492,21 @@ mod tests {
                 skill_path: "skills/demo".to_string(),
                 plugin_name: None,
                 computed_hash: "computed-sha256".to_string(),
+                portable_hash: "portable-content".into(),
                 upstream_revision: upstream_revision.map(str::to_string),
                 well_known: None,
             };
 
         assert_eq!(
             metadata("local", None).global_skill_folder_hash(),
-            "computed-sha256"
+            "portable-content"
         );
+        for source in ["git", "gitlab", "download"] {
+            assert_eq!(
+                metadata(source, Some("historical-content")).global_skill_folder_hash(),
+                "portable-content"
+            );
+        }
         assert_eq!(metadata("well-known", None).global_skill_folder_hash(), "");
         assert_eq!(metadata("github", None).global_skill_folder_hash(), "");
         assert_eq!(

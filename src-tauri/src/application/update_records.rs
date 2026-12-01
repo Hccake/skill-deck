@@ -271,7 +271,7 @@ fn project_record(
         comparison_fingerprint: record
             .projection
             .metadata()
-            .map(|metadata| metadata.comparison_fingerprint()),
+            .map(|metadata| metadata.comparison_fingerprint(&record.skill_name)),
         revision: stable_digest(&(
             "update-record-v1",
             &record.source_record_revision,

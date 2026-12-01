@@ -2,11 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{AppError, LockConflictTarget};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockSchema {
-    Global,
-    Project,
-}
+pub use environment_engine::lock::LockSchema;
 
 const GLOBAL_ENTRY_FIELDS: &[&str] = &[
     "installMode",
@@ -70,6 +66,7 @@ impl LockRootSnapshot {
 #[derive(Debug, Clone)]
 pub struct LosslessLockDocument {
     root: Value,
+    project_conversion: Option<environment_engine::lock::ProjectLockConversion>,
 }
 
 impl LosslessLockDocument {
@@ -83,17 +80,69 @@ impl LosslessLockDocument {
                 message: "lock skills must be a JSON object".to_string(),
             });
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            project_conversion: None,
+        })
     }
 
     pub fn empty(schema: LockSchema) -> Self {
-        let version = match schema {
-            LockSchema::Global => 3,
-            LockSchema::Project => 1,
-        };
+        let version = schema.current_version();
         Self {
             root: serde_json::json!({ "version": version, "skills": {} }),
+            project_conversion: None,
         }
+    }
+
+    pub fn convert_project_hashes(
+        &mut self,
+        computed_hashes: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), AppError> {
+        let conversion = environment_engine::lock::ProjectLockConversion {
+            original: self.root.clone(),
+            computed_hashes,
+        };
+        self.root =
+            conversion
+                .current_document()
+                .map_err(|error| AppError::ConfigurationCorrupted {
+                    message: error.to_string(),
+                })?;
+        self.project_conversion = Some(conversion);
+        Ok(())
+    }
+
+    pub fn project_conversion(&self) -> Option<&environment_engine::lock::ProjectLockConversion> {
+        self.project_conversion.as_ref()
+    }
+
+    pub fn original_value(&self) -> &Value {
+        self.project_conversion
+            .as_ref()
+            .map_or(&self.root, |conversion| &conversion.original)
+    }
+
+    pub fn version(&self) -> Result<u64, AppError> {
+        self.root
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AppError::ConfigurationCorrupted {
+                message: "lock version is missing".into(),
+            })
+    }
+
+    pub fn require_content_writable(&self, key: &str) -> Result<(), AppError> {
+        if self
+            .skills()
+            .get(key)
+            .is_some_and(|record| environment_engine::lock::protects_content(key, record))
+        {
+            return Err(AppError::CapabilityUnavailable {
+                capability: "installedSkillContentWrite".into(),
+                path: None,
+            });
+        }
+        Ok(())
     }
 
     pub fn entry_snapshot(&self, skill_name: &str) -> LockEntrySnapshot {
@@ -189,6 +238,13 @@ fn merge_entry_fields(schema: LockSchema, current: Option<&Value>, replacement: 
 pub fn convert_legacy_project_document(
     document: LosslessLockDocument,
 ) -> Result<LosslessLockDocument, AppError> {
+    let version = document.version()?;
+    let supported = LockSchema::Global.current_version();
+    if version > supported {
+        return Err(AppError::ConfigurationCorrupted {
+            message: format!("lock schema version {version} is newer than {supported}"),
+        });
+    }
     let mut root = document
         .root
         .as_object()
@@ -241,6 +297,7 @@ pub fn convert_legacy_project_document(
     }
     Ok(LosslessLockDocument {
         root: Value::Object(root),
+        project_conversion: None,
     })
 }
 
@@ -249,6 +306,20 @@ mod tests {
     use serde_json::json;
 
     use super::{convert_legacy_project_document, LockSchema, LosslessLockDocument};
+
+    #[test]
+    fn protected_content_reports_a_stable_operation_restriction() {
+        for extension in [
+            json!({"commit":"recorded"}),
+            json!({"skillName":"original"}),
+        ] {
+            let bytes =
+                serde_json::to_vec(&json!({"version":2,"skills":{"demo":extension}})).unwrap();
+            let document = LosslessLockDocument::parse(&bytes).unwrap();
+            assert!(matches!(document.require_content_writable("demo"),
+                Err(crate::error::AppError::CapabilityUnavailable {capability, path: None}) if capability == "installedSkillContentWrite"));
+        }
+    }
 
     #[test]
     fn global_replacement_clears_known_optional_fields_and_keeps_future_data() {

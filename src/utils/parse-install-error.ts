@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { AppError, AvailableSkill } from '@/bindings';
 import type { InstallError } from '@/components/skills/add-skill/types';
+import { formatAppError } from './format-app-error';
 
 interface ErrorContext {
   selectedSkills?: string[];
@@ -335,6 +336,9 @@ export function parseInstallError(
         suggestions: [t('addSkill.error.suggestion.chooseAccessiblePath')],
       };
     case 'capabilityUnavailable':
+      if (error.data.capability === 'installedSkillContentWrite' || error.data.capability === 'installedSkillCopy') {
+        return { message: formatAppError(error, t) };
+      }
       if (error.kind === 'capabilityUnavailable'
         && (error.data.capability === 'runtimeMaintenancePending'
           || error.data.capability === 'runtimeMaintenanceFailed')) {

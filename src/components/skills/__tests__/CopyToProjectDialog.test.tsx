@@ -716,7 +716,25 @@ describe('CopyToProjectDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'skills.copyToProject.copy' }));
 
     expect((await screen.findByRole('alert')).textContent)
-      .toContain('skills.copyToProject.copyError');
+      .toContain('addSkill.error.staleState');
+  });
+
+  it('explains a source copy restriction returned before a project task is created', async () => {
+    render(
+      <CopyToProjectDialog
+        skill={skill()}
+        {...defaultCopyProps}
+        onClose={vi.fn()}
+        onCopy={vi.fn(async () => ({
+          status: 'failed' as const,
+          error: { kind: 'capabilityUnavailable' as const, data: { capability: 'installedSkillCopy', path: null } },
+        }))}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'skills.copyToProject.copy' }));
+    expect((await screen.findByRole('alert')).textContent)
+      .toContain('mutation.result.errors.installedSkillCopy');
   });
 
   it('shows the structured reason and clears automatic retry for a non-retryable project failure', async () => {

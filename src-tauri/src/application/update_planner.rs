@@ -60,6 +60,7 @@ const UPDATE_PLANNER_CONTRACT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedUpdateSkill {
+    pub record_context: crate::core::InstallationRecordContext,
     pub name: String,
     pub lock_key: String,
     pub source: String,
@@ -109,6 +110,7 @@ pub(crate) struct UpdateLocationDisplay {
 impl LockedUpdateSkill {
     pub(crate) fn metadata(&self) -> crate::core::NormalizedUpdateMetadata {
         crate::core::NormalizedUpdateMetadata {
+            record_context: self.record_context.clone(),
             source: self.source.clone(),
             source_type: self.source_type.clone(),
             source_url: self.source_url.clone(),
@@ -743,7 +745,16 @@ fn locked_skills(
                 .ok_or_else(|| AppError::InvalidSource {
                     value: format!("Skill '{name}' not found in lock file"),
                 })?;
-            locked_skill(name, &resolved.lock_key, facts.lock_schema, &raw)
+            facts
+                .lock_document
+                .require_content_writable(&resolved.lock_key)?;
+            let mut skill = locked_skill(name, &resolved.lock_key, facts.lock_schema, &raw)?;
+            skill.record_context = crate::core::InstallationRecordContext::from_lock(
+                facts.lock_schema,
+                &resolved.lock_key,
+                &raw,
+            );
+            Ok(skill)
         })
         .collect()
 }
@@ -799,6 +810,7 @@ fn locked_skill(
         }
     };
     let skill = LockedUpdateSkill {
+        record_context: crate::core::InstallationRecordContext::from_lock(schema, lock_key, raw),
         name: name.to_string(),
         lock_key: lock_key.to_string(),
         source,
@@ -1170,7 +1182,7 @@ fn lock_mutation(
             entry.insert("ref".to_string(), json!(metadata.ref_name));
             entry.insert("refKind".to_string(), json!(metadata.ref_kind));
             entry.insert("skillPath".to_string(), json!(metadata.skill_path));
-            entry.insert("computedHash".to_string(), json!(metadata.computed_hash));
+            entry.insert("computedHash".to_string(), json!(metadata.project_hash()?));
             entry.insert("pluginName".to_string(), json!(metadata.plugin_name));
             if let Some(subagents) = &locked.subagents {
                 entry.insert("subagents".to_string(), json!(subagents));
@@ -1200,7 +1212,7 @@ fn lock_mutation(
     }
     Ok(PreparedLockMutation {
         target: facts.resolved_context.lock.clone(),
-        legacy_target: None,
+        legacy_target: facts.resolved_context.legacy_project_lock(),
         schema: facts.lock_schema,
         entry: if locked.lock_key != locked.name {
             LockEntryMutation::MoveAndReplace {
@@ -1311,6 +1323,7 @@ fn observed_digest(
             .iter()
             .map(|fact| (&fact.key, &fact.fingerprint, fact.entry_kind as u8))
             .collect::<Vec<_>>(),
+        facts.lock_document.version()?,
         manifest_digest_entries(target_facts, manifests),
         locked
             .iter()
@@ -1497,6 +1510,7 @@ mod tests {
                         skill_path: "skills/demo".to_string(),
                         plugin_name: None,
                         computed_hash: "new-computed".to_string(),
+                        portable_hash: "portable-content".into(),
                         upstream_revision: Some("new-remote".to_string()),
                         well_known: None,
                     },
@@ -1983,6 +1997,9 @@ mod tests {
         let project = temp.path().join("project");
         let runtime = eve_runtime(project.to_string_lossy().as_ref());
         let mut skill = LockedUpdateSkill {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
             source: "owner/repo".to_string(),
@@ -2059,6 +2076,9 @@ mod tests {
         let mut runtime = eve_runtime(project.to_string_lossy().as_ref());
         runtime.agents.values_mut().next().unwrap().detection = DetectionState::NotDetected;
         let skill = LockedUpdateSkill {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
             source: "owner/repo".to_string(),
@@ -2137,6 +2157,9 @@ mod tests {
     #[test]
     fn gitlab_lock_uses_computed_hash_for_remote_precheck() {
         let skill = LockedUpdateSkill {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
             source: "https://gitlab.com/owner/repo".to_string(),
@@ -2146,7 +2169,9 @@ mod tests {
             ref_kind: None,
             skill_path: "skills/demo".to_string(),
             remote_hash: Some("tree".to_string()),
-            computed_hash: Some("content-v1".to_string()),
+            computed_hash: Some(
+                "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7".to_string(),
+            ),
             installed_at: None,
             subagents: None,
             well_known_digest: None,
@@ -2170,7 +2195,7 @@ mod tests {
                 "sourceUrl": "https://example.com/owner/repo.git",
                 "ref": "main",
                 "skillPath": "skills/demo",
-                "computedHash": "content-v1"
+                "computedHash": "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7"
             }),
         )
         .unwrap();

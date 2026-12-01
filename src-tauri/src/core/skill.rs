@@ -229,16 +229,21 @@ pub struct InstalledSkill {
 
 impl InstalledSkill {
     /// 从 global lock entry 填充元数据
-    pub fn with_lock_entry(mut self, entry: Option<&SkillLockEntry>) -> Self {
+    pub fn with_lock_entry(
+        mut self,
+        entry: Option<&SkillLockEntry>,
+        context: crate::core::InstallationRecordContext,
+    ) -> Self {
         if let Some(e) = entry {
+            let mut metadata = normalize_global_lock_entry(e);
+            metadata.record_context = context;
             self.source_type = Some(e.source_type.clone());
             self.source_filter = Some(crate::core::source_filter::SourceFilterInfo::from_metadata(
-                &normalize_global_lock_entry(e),
+                &metadata,
             ));
-            self.comparison_fingerprint =
-                Some(normalize_global_lock_entry(e).comparison_fingerprint());
+            self.comparison_fingerprint = Some(metadata.comparison_fingerprint(&self.name));
             self.source = Some(e.source.clone());
-            self.source_url = normalize_global_lock_entry(e).source_url;
+            self.source_url = metadata.source_url.clone();
             self.installed_at = Some(e.installed_at.clone());
             self.updated_at = Some(e.updated_at.clone());
             self.plugin_name = e.plugin_name.clone();
@@ -253,7 +258,7 @@ impl InstalledSkill {
             }
             self.skill_path = e.skill_path.clone();
 
-            let capability = derive_update_capability(&normalize_global_lock_entry(e));
+            let capability = derive_update_capability(&metadata);
             self.can_run_update = Some(capability.can_run_update);
             self.can_check_for_updates = Some(capability.can_check_for_updates);
             self.can_check_automatically = Some(capability.can_check_automatically);
@@ -273,14 +278,19 @@ impl InstalledSkill {
     }
 
     /// 从 local lock entry 填充元数据（项目级）
-    pub fn with_local_lock_entry(mut self, entry: Option<&LocalSkillLockEntry>) -> Self {
+    pub fn with_local_lock_entry(
+        mut self,
+        entry: Option<&LocalSkillLockEntry>,
+        context: crate::core::InstallationRecordContext,
+    ) -> Self {
         if let Some(e) = entry {
             self.source_type = Some(e.source_type.clone());
-            let metadata = normalize_local_lock_entry(e);
+            let mut metadata = normalize_local_lock_entry(e);
+            metadata.record_context = context;
             self.source_filter = Some(crate::core::source_filter::SourceFilterInfo::from_metadata(
                 &metadata,
             ));
-            self.comparison_fingerprint = Some(metadata.comparison_fingerprint());
+            self.comparison_fingerprint = Some(metadata.comparison_fingerprint(&self.name));
             self.source = Some(e.source.clone());
             self.source_url = metadata.source_url.clone();
             let package_source = e.source_type == "node_modules";
@@ -502,7 +512,12 @@ Content.
             private_only_agents: None,
             private_copy_agents: None,
         }
-        .with_local_lock_entry(Some(&entry));
+        .with_local_lock_entry(
+            Some(&entry),
+            crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
+        );
 
         assert_eq!(
             skill.source_url.as_deref(),
@@ -510,9 +525,14 @@ Content.
         );
         let previous = serde_json::to_value(&skill).unwrap();
         let mut updated_entry = entry.clone();
-        updated_entry.remote_hash = Some("new-upstream-revision".to_string());
-        let updated =
-            serde_json::to_value(skill.with_local_lock_entry(Some(&updated_entry))).unwrap();
+        updated_entry.remote_hash = Some("46f615e41015f565eddfa2846e7b32c13f4cc5a1".to_string());
+        let updated = serde_json::to_value(skill.with_local_lock_entry(
+            Some(&updated_entry),
+            crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
+        ))
+        .unwrap();
         assert!(previous["comparisonFingerprint"].is_string());
         assert_ne!(
             previous["comparisonFingerprint"],
@@ -574,7 +594,12 @@ Content.
             private_only_agents: None,
             private_copy_agents: None,
         }
-        .with_local_lock_entry(Some(&entry));
+        .with_local_lock_entry(
+            Some(&entry),
+            crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
+        );
 
         assert_eq!(skill.source_url, None);
         assert_eq!(skill.skill_path.as_deref(), Some("skills/demo/SKILL.md"));

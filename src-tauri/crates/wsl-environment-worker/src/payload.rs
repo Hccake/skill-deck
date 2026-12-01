@@ -22,6 +22,7 @@ pub struct ManagedPayload {
     pub manifest: PayloadManifest,
     pub total_bytes: u64,
     pub computed_hash: Option<String>,
+    pub portable_hash: Option<String>,
 }
 
 impl ManagedPayload {
@@ -31,6 +32,7 @@ impl ManagedPayload {
             manifest: self.manifest,
             total_bytes: self.total_bytes,
             computed_hash: self.computed_hash,
+            portable_hash: self.portable_hash,
         }
     }
 }
@@ -183,6 +185,7 @@ impl PayloadManager {
             manifest: map_manifest(manifest),
             total_bytes,
             computed_hash: None,
+            portable_hash: None,
         }))
     }
 
@@ -279,6 +282,7 @@ impl PayloadManager {
                 manifest: map_manifest(manifest),
                 total_bytes,
                 computed_hash: None,
+                portable_hash: None,
             })
         });
         if result.is_err() {
@@ -462,6 +466,7 @@ impl PayloadManager {
             manifest: map_manifest(built.manifest),
             total_bytes: built.total_bytes,
             computed_hash: Some(built.computed_hash),
+            portable_hash: Some(built.portable_hash),
         }
     }
 }

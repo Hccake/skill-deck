@@ -91,6 +91,16 @@ describe('library update workflow', () => {
     } });
   });
 
+  it('keeps a confirmed inconsistent baseline after a network failure', async () => {
+    const error = { kind: 'io' as const, data: { message: 'offline' } };
+    mocks.checkLibrarySkillUpdates
+      .mockResolvedValueOnce(checkResponse({ ...updateInfo('cannotCheck'), reason: 'inconsistentContentBaseline' }, 'completed'))
+      .mockResolvedValueOnce(checkResponse({ ...updateInfo('cannotCheck'), error }, 'notCompleted'));
+    await useLibraryUpdateWorkflow.getState().check();
+    await useLibraryUpdateWorkflow.getState().check();
+    expect(useLibraryUpdateWorkflow.getState().checks.demo).toMatchObject({ reason: 'inconsistentContentBaseline', error });
+  });
+
   it('keeps the confirmed comparison and the latest error on the same baseline', async () => {
     const error = { kind: 'io' as const, data: { message: 'offline' } };
     mocks.checkLibrarySkillUpdates

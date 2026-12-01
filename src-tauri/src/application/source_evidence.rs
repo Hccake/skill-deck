@@ -30,7 +30,7 @@ const TRANSIENT_BACKOFF_DELAYS_MS: [u64; 6] = [
 const PROVIDER_COOLDOWN_FALLBACK_MS: u64 = 5 * 60_000;
 const DIAGNOSTIC_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const SOURCE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
-const PERSISTED_STATE_SCHEMA_VERSION: u32 = 2;
+const PERSISTED_STATE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,7 @@ pub enum SourceSuppressionWarningCode {
 pub struct RemoteEvidenceKey {
     pub remote: RemoteSourceIdentity,
     pub normalized_ref: NormalizedRef,
+    github_content: bool,
     content_environment: Option<EnvironmentKey>,
 }
 
@@ -52,6 +53,7 @@ impl RemoteEvidenceKey {
         Self {
             remote,
             normalized_ref,
+            github_content: false,
             content_environment: None,
         }
     }
@@ -60,8 +62,22 @@ impl RemoteEvidenceKey {
         Self {
             remote: identity.remote().clone(),
             normalized_ref: identity.normalized_ref().clone(),
+            github_content: false,
             content_environment: None,
         }
+    }
+
+    pub fn for_content(mut self) -> Self {
+        self.github_content = self.remote.provider() == &SourceProvider::Github;
+        self
+    }
+
+    pub fn uses_content(&self) -> bool {
+        self.github_content
+            || matches!(
+                self.remote.provider(),
+                SourceProvider::Git | SourceProvider::Gitlab | SourceProvider::Download
+            )
     }
 
     fn in_environment(&self, environment: &EnvironmentKey) -> Self {
@@ -70,6 +86,7 @@ impl RemoteEvidenceKey {
             SourceProvider::Git | SourceProvider::Gitlab | SourceProvider::Download => {
                 Some(environment.clone())
             }
+            SourceProvider::Github if self.uses_content() => Some(environment.clone()),
             SourceProvider::Github | SourceProvider::WellKnown => None,
         };
         key
@@ -99,11 +116,73 @@ impl ProviderThrottleKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContentAlgorithm {
+    LegacyV1EnUs,
+    PortableV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EvidenceMember {
+    pub path: String,
+    pub content: Option<(String, ContentAlgorithm)>,
+}
+
+impl EvidenceMember {
+    pub fn protocol(path: String) -> Self {
+        Self {
+            path,
+            content: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentRevision {
+    pub source_name: String,
+    pub hashes: BTreeMap<ContentAlgorithm, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SkillRevision {
     GitTreeOid(String),
-    CliContentHash(String),
+    Content(ContentRevision),
     WellKnownDigest(String),
+}
+
+impl SkillRevision {
+    pub fn original_content(name: &str, legacy: &str, portable: &str) -> Self {
+        Self::Content(ContentRevision {
+            source_name: name.into(),
+            hashes: BTreeMap::from([
+                (ContentAlgorithm::LegacyV1EnUs, legacy.into()),
+                (ContentAlgorithm::PortableV2, portable.into()),
+            ]),
+        })
+    }
+
+    pub fn content_hash(&self, source_name: &str, algorithm: ContentAlgorithm) -> Option<&str> {
+        let Self::Content(content) = self else {
+            return None;
+        };
+        if content.source_name != source_name {
+            return None;
+        }
+        content.hashes.get(&algorithm).map(String::as_str)
+    }
+
+    fn merge(&mut self, latest: Self) {
+        match (self, latest) {
+            (Self::Content(existing), Self::Content(incoming))
+                if existing.source_name == incoming.source_name =>
+            {
+                existing.hashes.extend(incoming.hashes);
+            }
+            (previous, latest) => *previous = latest,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +294,7 @@ pub struct EvidenceCheckRequest {
     pub key: RemoteEvidenceKey,
     pub throttle_key: ProviderThrottleKey,
     pub mode: EvidenceCheckMode,
-    pub requested_skill_paths: BTreeSet<String>,
+    pub requested_skill_paths: BTreeSet<EvidenceMember>,
     pub acquisition: Arc<AcquisitionDescriptor>,
     pub acquisition_transport_identity: AcquisitionTransportIdentity,
 }
@@ -224,7 +303,7 @@ pub struct EvidenceCheckRequest {
 pub struct EvidenceDetectionRequest {
     pub environment: EnvironmentRef,
     pub key: RemoteEvidenceKey,
-    pub requested_skill_paths: BTreeSet<String>,
+    pub requested_skill_paths: BTreeSet<EvidenceMember>,
     pub acquisition: Arc<AcquisitionDescriptor>,
     pub acquisition_transport_identity: AcquisitionTransportIdentity,
 }
@@ -285,7 +364,7 @@ struct SourceEvidenceCoordinatorInner {
 }
 
 type DetectionCompletion = Result<(), AppError>;
-type SealedDetectionBatch = (BTreeSet<String>, Option<RemoteEvidenceEntry>);
+type SealedDetectionBatch = (BTreeSet<EvidenceMember>, Option<RemoteEvidenceEntry>);
 
 #[derive(Clone, Default)]
 struct CoordinatorState {
@@ -297,6 +376,7 @@ struct CoordinatorState {
     network_failure_counts: HashMap<EnvironmentEvidenceKey, u32>,
     provider_cooldowns: HashMap<EnvironmentThrottleKey, u64>,
     next_batch_id: u64,
+    published_order: HashMap<RemoteEvidenceKey, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -308,6 +388,15 @@ struct EnvironmentEvidenceKey {
 impl EnvironmentEvidenceKey {
     fn new(environment: &EnvironmentRef, evidence: &RemoteEvidenceKey) -> Self {
         Self::from_environment_key(EnvironmentKey::from_ref(environment), evidence.clone())
+    }
+
+    fn source(&self) -> Self {
+        let mut source = self.clone();
+        if source.evidence.remote.provider() == &SourceProvider::Github {
+            source.evidence.github_content = false;
+            source.evidence.content_environment = None;
+        }
+        source
     }
 
     fn from_environment_key(environment: EnvironmentKey, evidence: RemoteEvidenceKey) -> Self {
@@ -451,6 +540,8 @@ impl From<&RemoteEvidenceKey> for PersistedRemoteEvidenceKey {
 impl PersistedRemoteEvidenceKey {
     fn into_runtime(self) -> Result<RemoteEvidenceKey, AppError> {
         Ok(RemoteEvidenceKey {
+            github_content: self.provider == PersistedSourceProvider::Github
+                && self.content_environment.is_some(),
             remote: RemoteSourceIdentity::from_parts(
                 self.provider.into(),
                 self.authority,
@@ -542,10 +633,31 @@ impl PersistedEnvironmentThrottleKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PersistedContentRevision {
+    Current(ContentRevision),
+    Legacy(Vec<LegacyContentRevision>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyContentRevision {
+    projection: LegacyContentProjection,
+    hashes: BTreeMap<ContentAlgorithm, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyContentProjection {
+    source_name: String,
+    rename_v1: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 enum PersistedSkillRevision {
     GitTreeOid(String),
     CliContentHash(String),
+    Content(PersistedContentRevision),
     WellKnownDigest(String),
 }
 
@@ -553,18 +665,36 @@ impl From<&SkillRevision> for PersistedSkillRevision {
     fn from(value: &SkillRevision) -> Self {
         match value {
             SkillRevision::GitTreeOid(value) => Self::GitTreeOid(value.clone()),
-            SkillRevision::CliContentHash(value) => Self::CliContentHash(value.clone()),
+            SkillRevision::Content(value) => {
+                Self::Content(PersistedContentRevision::Current(value.clone()))
+            }
             SkillRevision::WellKnownDigest(value) => Self::WellKnownDigest(value.clone()),
         }
     }
 }
 
-impl From<PersistedSkillRevision> for SkillRevision {
-    fn from(value: PersistedSkillRevision) -> Self {
-        match value {
-            PersistedSkillRevision::GitTreeOid(value) => Self::GitTreeOid(value),
-            PersistedSkillRevision::CliContentHash(value) => Self::CliContentHash(value),
-            PersistedSkillRevision::WellKnownDigest(value) => Self::WellKnownDigest(value),
+impl PersistedSkillRevision {
+    fn into_current(self) -> Option<SkillRevision> {
+        match self {
+            Self::GitTreeOid(value) => Some(SkillRevision::GitTreeOid(value)),
+            Self::CliContentHash(_) => None,
+            Self::Content(PersistedContentRevision::Current(value)) => {
+                Some(SkillRevision::Content(value))
+            }
+            Self::Content(PersistedContentRevision::Legacy(values)) => {
+                let mut originals = values
+                    .into_iter()
+                    .filter(|value| value.projection.rename_v1.is_none());
+                let first = originals.next()?;
+                if originals.next().is_some() {
+                    return None;
+                }
+                Some(SkillRevision::Content(ContentRevision {
+                    source_name: first.projection.source_name,
+                    hashes: first.hashes,
+                }))
+            }
+            Self::WellKnownDigest(value) => Some(SkillRevision::WellKnownDigest(value)),
         }
     }
 }
@@ -634,7 +764,7 @@ impl From<PersistedRemoteEvidenceEntry> for RemoteEvidenceEntry {
             skill_revisions: value
                 .skill_revisions
                 .into_iter()
-                .map(|(path, revision)| (path, revision.into()))
+                .filter_map(|(path, revision)| Some((path, revision.into_current()?)))
                 .collect(),
         }
     }
@@ -711,12 +841,20 @@ impl PersistedCoordinatorState {
     }
 
     fn into_coordinator(self) -> Result<CoordinatorState, AppError> {
-        if self.schema_version != PERSISTED_STATE_SCHEMA_VERSION {
+        if !matches!(self.schema_version, 2 | 3 | PERSISTED_STATE_SCHEMA_VERSION) {
             return Err(invalid_persisted_state("unsupported schema version"));
         }
         let mut state = CoordinatorState::default();
         for entry in self.evidence {
             let key = entry.key.into_runtime()?;
+            if self.schema_version == 2
+                && matches!(
+                    key.remote.provider(),
+                    SourceProvider::Download | SourceProvider::Git | SourceProvider::Gitlab
+                )
+            {
+                continue;
+            }
             let mut value: RemoteEvidenceEntry = entry.value.into();
             // 旧缓存没有迁移候选证明，保留正向版本信息及失败等待，重新核实缺失路径。
             if key.remote.provider() != &crate::core::SourceProvider::WellKnown
@@ -868,9 +1006,9 @@ struct InFlightDetection {
     batch_id: u64,
     receiver: watch::Receiver<Option<DetectionCompletion>>,
     waiters: Arc<DetectionWaiters>,
-    collecting_skill_paths: BTreeSet<String>,
-    running_skill_paths: Option<BTreeSet<String>>,
-    pending_skill_paths: BTreeSet<String>,
+    collecting_skill_paths: BTreeSet<EvidenceMember>,
+    running_skill_paths: Option<BTreeSet<EvidenceMember>>,
+    pending_skill_paths: BTreeSet<EvidenceMember>,
     acquisition: Arc<AcquisitionDescriptor>,
     acquisition_transport_identity: AcquisitionTransportIdentity,
 }
@@ -1083,14 +1221,19 @@ impl SourceEvidenceCoordinator {
     ) -> Result<(), AppError> {
         let operation_key = EnvironmentEvidenceKey::new(environment, key);
         update_persisted_state(&self.inner, |state| {
-            state.attempts.remove(&operation_key);
-            state.network_backoff.remove(&operation_key);
-            state.network_failure_counts.remove(&operation_key);
+            state.attempts.remove(&operation_key.source());
+            state.network_backoff.remove(&operation_key.source());
+            state.network_failure_counts.remove(&operation_key.source());
         })
+    }
+
+    pub fn begin_acquisition(&self) -> Result<u64, AppError> {
+        Ok(state(&self.inner)?.reserve_order())
     }
 
     pub fn record_acquisition(
         &self,
+        order: u64,
         key: RemoteEvidenceKey,
         environment: EnvironmentKey,
         snapshot_id: RemoteSnapshotId,
@@ -1103,10 +1246,20 @@ impl SourceEvidenceCoordinator {
         let checked_at = (self.inner.now)();
         let mut state = state(&self.inner)?;
         let operation_key = EnvironmentEvidenceKey::from_environment_key(environment, key.clone());
+        if state
+            .published_order
+            .get(&key)
+            .is_some_and(|published| *published > order)
+        {
+            return Ok(());
+        }
+        state.published_order.insert(key.clone(), order);
         let skill_revisions = match state.evidence.get(&key) {
             Some(previous) if previous.snapshot_id == snapshot_id => {
                 let mut merged = previous.skill_revisions.clone();
-                merged.extend(skill_revisions);
+                for (path, revision) in skill_revisions {
+                    merge_revision(&mut merged, path, revision);
+                }
                 merged
             }
             _ => skill_revisions,
@@ -1132,14 +1285,14 @@ impl SourceEvidenceCoordinator {
         );
         state.last_referenced.insert(key.clone(), checked_at);
         state.attempts.insert(
-            operation_key.clone(),
+            operation_key.source(),
             EvidenceAttempt {
                 checked_at_epoch_ms: checked_at,
                 failure: None,
             },
         );
-        state.network_backoff.remove(&operation_key);
-        state.network_failure_counts.remove(&operation_key);
+        state.network_backoff.remove(&operation_key.source());
+        state.network_failure_counts.remove(&operation_key.source());
         drop(state);
         self.persist_current_state()?;
         Ok(())
@@ -1195,7 +1348,7 @@ impl SourceEvidenceCoordinator {
                 if request.mode == EvidenceCheckMode::Automatic {
                     if state
                         .attempts
-                        .get(&operation_key)
+                        .get(&operation_key.source())
                         .and_then(|attempt| attempt.failure.as_ref())
                         .is_some_and(|failure| is_user_action_required(failure.reason))
                     {
@@ -1222,7 +1375,7 @@ impl SourceEvidenceCoordinator {
                     }
                 }
                 if request.mode == EvidenceCheckMode::Automatic
-                    && state.network_backoff.contains_key(&operation_key)
+                    && state.network_backoff.contains_key(&operation_key.source())
                 {
                     return Ok(result_from_state(
                         &state,
@@ -1346,19 +1499,39 @@ impl SourceEvidenceCoordinator {
     }
 }
 
+fn merge_revision(
+    revisions: &mut BTreeMap<String, SkillRevision>,
+    path: String,
+    revision: SkillRevision,
+) {
+    match revisions.entry(path) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().merge(revision),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(revision);
+        }
+    }
+}
+
+impl CoordinatorState {
+    fn reserve_order(&mut self) -> u64 {
+        let order = self.next_batch_id;
+        self.next_batch_id = order.wrapping_add(1);
+        order
+    }
+}
+
 fn register_detection_batch(
     state: &mut CoordinatorState,
     operation_key: &EnvironmentEvidenceKey,
     request: &EvidenceCheckRequest,
-    requested_skill_paths: BTreeSet<String>,
+    requested_skill_paths: BTreeSet<EvidenceMember>,
 ) -> (
     u64,
     watch::Sender<Option<DetectionCompletion>>,
     watch::Receiver<Option<DetectionCompletion>>,
     DetectionWaiter,
 ) {
-    let batch_id = state.next_batch_id;
-    state.next_batch_id = state.next_batch_id.wrapping_add(1);
+    let batch_id = state.reserve_order();
     let (sender, receiver) = watch::channel(None);
     let waiters = DetectionWaiters::new();
     let waiter = waiters
@@ -1382,15 +1555,29 @@ fn register_detection_batch(
 
 fn evidence_covers_requested_paths(
     evidence: &RemoteEvidenceEntry,
-    requested_skill_paths: &BTreeSet<String>,
+    requested_skill_paths: &BTreeSet<EvidenceMember>,
 ) -> bool {
     requested_skill_paths
         .iter()
         .all(|path| evidence_covers_path(evidence, path))
 }
 
-fn evidence_covers_path(evidence: &RemoteEvidenceEntry, path: &str) -> bool {
-    evidence.skill_revisions.contains_key(path)
+fn evidence_covers_path(evidence: &RemoteEvidenceEntry, member: &EvidenceMember) -> bool {
+    let path = &member.path;
+    evidence
+        .skill_revisions
+        .get(path)
+        .is_some_and(|revision| match &member.content {
+            Some((projection, algorithm)) => {
+                // 同一快照的路径只有一个实际来源名。已核实的原名可以排除其他来源名。
+                revision.content_hash(projection, *algorithm).is_some()
+                    || matches!(revision, SkillRevision::Content(content) if content.source_name != *projection)
+            }
+            None => matches!(
+                revision,
+                SkillRevision::GitTreeOid(_) | SkillRevision::WellKnownDigest(_)
+            ),
+        })
         || evidence.member_failures.contains_key(path)
         || (evidence.catalog_complete && !evidence.complete_skill_path_catalog.contains(path))
 }
@@ -1456,7 +1643,14 @@ async fn run_detection(
                     cancellation.cancel();
                     Err(AppError::MutationCancelled)
                 };
-                finish_detection(&inner, &throttle_key, &key, &operation_key, outcome)
+                finish_detection(
+                    &inner,
+                    &throttle_key,
+                    &key,
+                    &operation_key,
+                    batch_id,
+                    outcome,
+                )
             }
             Ok(None) => return,
             Err(error) => Err(error),
@@ -1505,11 +1699,24 @@ fn finish_detection(
     throttle_key: &EnvironmentThrottleKey,
     key: &RemoteEvidenceKey,
     operation_key: &EnvironmentEvidenceKey,
+    order: u64,
     outcome: Result<EvidenceDetectionOutcome, AppError>,
 ) -> DetectionCompletion {
     let checked_at = (inner.now)();
     let result = (|| {
         let mut state = state(inner)?;
+        if state
+            .published_order
+            .get(key)
+            .is_some_and(|published| *published > order)
+        {
+            if let Ok(EvidenceDetectionOutcome::Failed(failure)) = &outcome {
+                if failure.provider_cooldown {
+                    merge_provider_limit(&mut state, throttle_key, failure, checked_at);
+                }
+            }
+            return Ok(());
+        }
         state.last_referenced.insert(key.clone(), checked_at);
         match outcome {
             Ok(EvidenceDetectionOutcome::Modified(observation)) => {
@@ -1548,7 +1755,7 @@ fn finish_detection(
                 }
                 for (path, revision) in observation.skill_revisions {
                     member_failures.remove(&path);
-                    skill_revisions.insert(path, revision);
+                    merge_revision(&mut skill_revisions, path, revision);
                 }
                 for (path, failure) in observation.member_failures {
                     skill_revisions.remove(&path);
@@ -1568,10 +1775,11 @@ fn finish_detection(
                         skill_revisions,
                     },
                 );
-                state.network_backoff.remove(operation_key);
-                state.network_failure_counts.remove(operation_key);
+                state.published_order.insert(key.clone(), order);
+                state.network_backoff.remove(&operation_key.source());
+                state.network_failure_counts.remove(&operation_key.source());
                 state.attempts.insert(
-                    operation_key.clone(),
+                    operation_key.source(),
                     EvidenceAttempt {
                         checked_at_epoch_ms: checked_at,
                         failure: None,
@@ -1582,10 +1790,11 @@ fn finish_detection(
                 if let Some(evidence) = state.evidence.get_mut(key) {
                     evidence.checked_at_epoch_ms = checked_at;
                     evidence.expires_at_epoch_ms = checked_at.saturating_add(EVIDENCE_TTL_MS);
-                    state.network_backoff.remove(operation_key);
-                    state.network_failure_counts.remove(operation_key);
+                    state.published_order.insert(key.clone(), order);
+                    state.network_backoff.remove(&operation_key.source());
+                    state.network_failure_counts.remove(&operation_key.source());
                     state.attempts.insert(
-                        operation_key.clone(),
+                        operation_key.source(),
                         EvidenceAttempt {
                             checked_at_epoch_ms: checked_at,
                             failure: None,
@@ -1641,6 +1850,22 @@ fn discard_pending_paths(state: &mut CoordinatorState, key: &EnvironmentEvidence
     }
 }
 
+fn merge_provider_limit(
+    state: &mut CoordinatorState,
+    key: &EnvironmentThrottleKey,
+    failure: &EvidenceDetectionFailure,
+    checked_at: u64,
+) -> u64 {
+    let deadline = failure
+        .retry_at_epoch_ms
+        .unwrap_or_else(|| checked_at.saturating_add(PROVIDER_COOLDOWN_FALLBACK_MS));
+    *state
+        .provider_cooldowns
+        .entry(key.clone())
+        .and_modify(|existing| *existing = (*existing).max(deadline))
+        .or_insert(deadline)
+}
+
 fn record_failure(
     state: &mut CoordinatorState,
     throttle_key: &EnvironmentThrottleKey,
@@ -1648,6 +1873,7 @@ fn record_failure(
     checked_at: u64,
     mut failure: EvidenceDetectionFailure,
 ) {
+    let key = &key.source();
     if is_transient_failure(failure.reason) {
         let failures = state
             .network_failure_counts
@@ -1661,15 +1887,12 @@ fn record_failure(
         failure.retry_at_epoch_ms = Some(deadline);
         state.network_backoff.insert(key.clone(), deadline);
     } else if failure.provider_cooldown {
-        let deadline = failure
-            .retry_at_epoch_ms
-            .unwrap_or_else(|| checked_at.saturating_add(PROVIDER_COOLDOWN_FALLBACK_MS));
-        failure.retry_at_epoch_ms = Some(deadline);
-        state
-            .provider_cooldowns
-            .entry(throttle_key.clone())
-            .and_modify(|existing| *existing = (*existing).max(deadline))
-            .or_insert(deadline);
+        failure.retry_at_epoch_ms = Some(merge_provider_limit(
+            state,
+            throttle_key,
+            &failure,
+            checked_at,
+        ));
     }
     state.attempts.insert(
         key.clone(),
@@ -1702,7 +1925,7 @@ fn result_from_state(
             .is_some_and(|entry| entry.expires_at_epoch_ms >= now),
         evidence,
         freshness,
-        last_attempt: state.attempts.get(operation_key).cloned(),
+        last_attempt: state.attempts.get(&operation_key.source()).cloned(),
     }
 }
 
@@ -1748,7 +1971,7 @@ fn freshness_after_attempt(
     operation_key: &EnvironmentEvidenceKey,
     now: u64,
 ) -> EvidenceFreshness {
-    match state.attempts.get(operation_key) {
+    match state.attempts.get(&operation_key.source()) {
         Some(attempt) if attempt.failure.is_none() => EvidenceFreshness::Fresh,
         _ => match state.evidence.get(evidence_key) {
             Some(evidence) if evidence.expires_at_epoch_ms >= now => EvidenceFreshness::Cached,
@@ -1871,6 +2094,9 @@ fn prune_persisted_state(state: &mut CoordinatorState, now: u64) {
     });
     state
         .last_referenced
+        .retain(|key, _| state.evidence.contains_key(key));
+    state
+        .published_order
         .retain(|key, _| state.evidence.contains_key(key));
 }
 
@@ -2024,7 +2250,9 @@ mod tests {
             key: key(repository),
             throttle_key: throttle_key(),
             mode,
-            requested_skill_paths: BTreeSet::from([skill_path.to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember::protocol(
+                skill_path.to_string(),
+            )]),
             acquisition: Arc::new(
                 SourceIdentity::from_parsed(
                     &parse_source(&format!("https://github.com/{repository}#main")).unwrap(),
@@ -2205,6 +2433,190 @@ mod tests {
             "revision-2"
         );
         assert_eq!(detector.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn earlier_preparation_cannot_replace_or_extend_a_later_publication() {
+        let now = Arc::new(AtomicU64::new(1000));
+        let coordinator = coordinator(Arc::new(ScriptedDetector::new([])), now.clone());
+        let key = key("acme/tools");
+        let first = coordinator.begin_acquisition().unwrap();
+        let second = coordinator.begin_acquisition().unwrap();
+        for (order, time, commit) in [(second, 2000, "B"), (first, 3000, "A")] {
+            now.store(time, Ordering::SeqCst);
+            coordinator
+                .record_acquisition(
+                    order,
+                    key.clone(),
+                    EnvironmentKey::Native,
+                    RemoteSnapshotId::new(
+                        NormalizedRef::Named("main".into()),
+                        "refs/heads/main",
+                        commit,
+                    ),
+                    BTreeMap::from([(
+                        "skills/alpha".to_string(),
+                        SkillRevision::GitTreeOid(format!("tree-{commit}")),
+                    )]),
+                )
+                .unwrap();
+        }
+        let result = coordinator
+            .check(
+                request("acme/tools", EvidenceCheckMode::Automatic),
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap()
+            .evidence
+            .unwrap();
+        assert_eq!(result.snapshot_id.commit_revision, "B");
+        assert_eq!(result.checked_at_epoch_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn superseded_check_keeps_provider_limit_without_replacing_prepared_evidence() {
+        struct DelayedLimit {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        impl SourceEvidenceDetector for DelayedLimit {
+            fn detect<'a>(
+                &'a self,
+                _: EvidenceDetectionRequest,
+                _: Option<RemoteEvidenceEntry>,
+                _: CancellationSignal,
+            ) -> EvidenceFuture<'a> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(EvidenceDetectionOutcome::Failed(EvidenceDetectionFailure {
+                        reason: EvidenceFailureReason::RateLimited,
+                        message: "429".into(),
+                        retry_at_epoch_ms: Some(5000),
+                        provider_cooldown: true,
+                    }))
+                })
+            }
+        }
+        for existing_deadline in [None, Some(6000)] {
+            let detector = Arc::new(DelayedLimit {
+                started: Default::default(),
+                release: Default::default(),
+            });
+            let now = Arc::new(AtomicU64::new(1000));
+            let coordinator = coordinator(detector.clone(), now.clone());
+            let check = request("acme/tools", EvidenceCheckMode::Force);
+            let pending = tokio::spawn({
+                let coordinator = coordinator.clone();
+                let check = check.clone();
+                async move {
+                    coordinator
+                        .check(check, CancellationSignal::default())
+                        .await
+                }
+            });
+            detector.started.notified().await;
+            now.store(2000, Ordering::SeqCst);
+            coordinator
+                .record_acquisition(
+                    coordinator.begin_acquisition().unwrap(),
+                    check.key,
+                    EnvironmentKey::Native,
+                    RemoteSnapshotId::new(
+                        NormalizedRef::Named("main".into()),
+                        "refs/heads/main",
+                        "B",
+                    ),
+                    BTreeMap::from([(
+                        "skills/alpha".into(),
+                        SkillRevision::GitTreeOid("tree-B".into()),
+                    )]),
+                )
+                .unwrap();
+            if let Some(deadline) = existing_deadline {
+                coordinator.record_provider_cooldown(
+                    &EnvironmentRef::Native,
+                    check.throttle_key.clone(),
+                    deadline,
+                );
+            }
+            now.store(3000, Ordering::SeqCst);
+            detector.release.notify_one();
+            let result = pending.await.unwrap().unwrap();
+            let evidence = result.evidence.unwrap();
+            assert_eq!(evidence.snapshot_id.commit_revision, "B");
+            assert_eq!(evidence.expires_at_epoch_ms, 2000 + EVIDENCE_TTL_MS);
+            assert!(result.last_attempt.unwrap().failure.is_none());
+            let deadline = existing_deadline.unwrap_or(5000);
+            assert_eq!(
+                coordinator
+                    .provider_cooldown_deadline(&EnvironmentRef::Native, &check.throttle_key),
+                Some(deadline)
+            );
+            let other = coordinator
+                .check(
+                    request("acme/other", EvidenceCheckMode::Force),
+                    CancellationSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(other.freshness, EvidenceFreshness::CoolingDown);
+            assert_eq!(
+                other
+                    .last_attempt
+                    .unwrap()
+                    .failure
+                    .unwrap()
+                    .retry_at_epoch_ms,
+                Some(deadline)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_snapshot_survives_completion_of_an_earlier_check() {
+        let (detector, mut started) = ControlledBatchDetector::new(BTreeSet::new());
+        let coordinator = coordinator(detector.clone(), Arc::new(AtomicU64::new(1000)));
+        let check = request("acme/tools", EvidenceCheckMode::Force);
+        let pending = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let check = check.clone();
+            async move {
+                coordinator
+                    .check(check, CancellationSignal::default())
+                    .await
+            }
+        });
+        started.recv().await.unwrap();
+        coordinator
+            .record_acquisition(
+                coordinator.begin_acquisition().unwrap(),
+                check.key,
+                EnvironmentKey::Native,
+                RemoteSnapshotId::new(
+                    NormalizedRef::Named("main".into()),
+                    "refs/heads/main",
+                    "prepared-B",
+                ),
+                BTreeMap::from([(
+                    "skills/alpha".into(),
+                    SkillRevision::GitTreeOid("tree-B".into()),
+                )]),
+            )
+            .unwrap();
+        detector.release_one();
+        assert_eq!(
+            pending
+                .await
+                .unwrap()
+                .unwrap()
+                .evidence
+                .unwrap()
+                .snapshot_id
+                .commit_revision,
+            "prepared-B"
+        );
     }
 
     #[tokio::test]
@@ -3836,7 +4248,11 @@ mod tests {
         ) -> EvidenceFuture<'a> {
             Box::pin(async move {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                let paths = request.requested_skill_paths;
+                let paths: BTreeSet<String> = request
+                    .requested_skill_paths
+                    .into_iter()
+                    .map(|member| member.path)
+                    .collect();
                 self.started
                     .send((call, paths.clone()))
                     .expect("controlled detector receiver");
@@ -3939,7 +4355,9 @@ mod tests {
             })
         };
         wait_for_batch_state(&coordinator, |batch| {
-            batch.collecting_skill_paths.contains("skills/alpha")
+            batch
+                .collecting_skill_paths
+                .contains(&EvidenceMember::protocol("skills/alpha".into()))
         })
         .await;
         let beta = {
@@ -3954,7 +4372,11 @@ mod tests {
             })
         };
         wait_for_batch_state(&coordinator, |batch| {
-            batch.collecting_skill_paths
+            batch
+                .collecting_skill_paths
+                .iter()
+                .map(|member| member.path.clone())
+                .collect::<BTreeSet<_>>()
                 == BTreeSet::from(["skills/alpha".to_string(), "skills/beta".to_string()])
         })
         .await;
@@ -4004,7 +4426,9 @@ mod tests {
             })
         };
         wait_for_batch_state(&coordinator, |batch| {
-            batch.pending_skill_paths.contains("skills/beta")
+            batch
+                .pending_skill_paths
+                .contains(&EvidenceMember::protocol("skills/beta".into()))
         })
         .await;
         detector.release_one();
@@ -4023,7 +4447,9 @@ mod tests {
             })
         };
         wait_for_batch_state(&coordinator, |batch| {
-            batch.pending_skill_paths.contains("skills/gamma")
+            batch
+                .pending_skill_paths
+                .contains(&EvidenceMember::protocol("skills/gamma".into()))
         })
         .await;
         detector.release_one();
@@ -4114,7 +4540,10 @@ mod tests {
             member_failures: BTreeMap::new(),
             skill_revisions: BTreeMap::new(),
         };
-        assert!(!evidence_covers_path(&evidence, "skills/unknown"));
+        assert!(!evidence_covers_path(
+            &evidence,
+            &EvidenceMember::protocol("skills/unknown".into())
+        ));
     }
 
     #[tokio::test]
@@ -4184,7 +4613,9 @@ mod tests {
             })
         };
         wait_for_batch_state(&coordinator, |batch| {
-            batch.pending_skill_paths.contains("skills/beta")
+            batch
+                .pending_skill_paths
+                .contains(&EvidenceMember::protocol("skills/beta".into()))
         })
         .await;
         detector.release_one();
@@ -4234,6 +4665,7 @@ mod tests {
         .unwrap();
         coordinator
             .record_acquisition(
+                coordinator.begin_acquisition().unwrap(),
                 RemoteEvidenceKey::from_identity(&identity),
                 EnvironmentKey::Native,
                 RemoteSnapshotId::new(
@@ -4243,7 +4675,7 @@ mod tests {
                 ),
                 BTreeMap::from([(
                     "skills/alpha".to_string(),
-                    SkillRevision::CliContentHash("hash-a".to_string()),
+                    SkillRevision::GitTreeOid("hash-a".into()),
                 )]),
             )
             .unwrap();
@@ -4280,23 +4712,25 @@ mod tests {
 
         coordinator
             .record_acquisition(
+                coordinator.begin_acquisition().unwrap(),
                 evidence_key.clone(),
                 acquisition_key.clone(),
                 snapshot("revision-1"),
                 BTreeMap::from([(
                     "skills/alpha".to_string(),
-                    SkillRevision::CliContentHash("hash-a".to_string()),
+                    SkillRevision::GitTreeOid("hash-a".into()),
                 )]),
             )
             .unwrap();
         coordinator
             .record_acquisition(
+                coordinator.begin_acquisition().unwrap(),
                 evidence_key.clone(),
                 acquisition_key.clone(),
                 snapshot("revision-1"),
                 BTreeMap::from([(
                     "skills/beta".to_string(),
-                    SkillRevision::CliContentHash("hash-b".to_string()),
+                    SkillRevision::GitTreeOid("hash-b".into()),
                 )]),
             )
             .unwrap();
@@ -4313,12 +4747,13 @@ mod tests {
 
         coordinator
             .record_acquisition(
+                coordinator.begin_acquisition().unwrap(),
                 evidence_key,
                 acquisition_key,
                 snapshot("revision-2"),
                 BTreeMap::from([(
                     "skills/beta".to_string(),
-                    SkillRevision::CliContentHash("hash-b2".to_string()),
+                    SkillRevision::GitTreeOid("hash-b2".into()),
                 )]),
             )
             .unwrap();
@@ -4335,8 +4770,139 @@ mod tests {
             pruned.skill_revisions,
             BTreeMap::from([(
                 "skills/beta".to_string(),
-                SkillRevision::CliContentHash("hash-b2".to_string()),
+                SkillRevision::GitTreeOid("hash-b2".into()),
             )])
+        );
+        assert_eq!(detector.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn both_content_request_orders_share_one_source_member() {
+        use ContentAlgorithm::*;
+        for (first, second) in [(LegacyV1EnUs, PortableV2), (PortableV2, LegacyV1EnUs)] {
+            let algorithms = [first, second];
+            let detector = Arc::new(ScriptedDetector::new(algorithms.iter().enumerate().map(
+                |(index, algorithm)| {
+                    modified(
+                        "revision-1",
+                        [(
+                            "skills/alpha",
+                            SkillRevision::Content(ContentRevision {
+                                source_name: "alpha".into(),
+                                hashes: BTreeMap::from([(*algorithm, format!("{index:064x}"))]),
+                            }),
+                        )],
+                    )
+                },
+            )));
+            let coordinator = coordinator(detector.clone(), Arc::new(AtomicU64::new(1000)));
+            for index in [0, 1, 1, 0] {
+                let mut check = request("acme/tools", EvidenceCheckMode::Automatic);
+                check.key = check.key.for_content();
+                check.requested_skill_paths = BTreeSet::from([EvidenceMember {
+                    path: "skills/alpha".into(),
+                    content: Some(("alpha".into(), algorithms[index])),
+                }]);
+                let result = coordinator
+                    .check(check, CancellationSignal::default())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result.evidence.unwrap().skill_revisions["skills/alpha"]
+                        .content_hash("alpha", algorithms[index]),
+                    Some(format!("{index:064x}").as_str())
+                );
+            }
+            assert_eq!(detector.calls(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_cache_migration_retains_tree_evidence_and_cooldown_and_drops_untagged_content() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("checks.json");
+        let now = Arc::new(AtomicU64::new(1000));
+        let first = persistent_coordinator(Arc::new(ScriptedDetector::new([])), now.clone(), &path);
+        let check = request("acme/tools", EvidenceCheckMode::Force);
+        first
+            .check(check.clone(), CancellationSignal::default())
+            .await
+            .unwrap();
+        first.record_provider_cooldown(&EnvironmentRef::Native, check.throttle_key.clone(), 12345);
+        drop(first);
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["schemaVersion"] = 2.into();
+        let mut old = saved["evidence"][0].clone();
+        old["key"]["provider"] = "git".into();
+        old["key"]["contentEnvironment"] = serde_json::json!({"kind":"native"});
+        old["value"]["skillRevisions"]["skills/alpha"] =
+            serde_json::json!({"kind":"cliContentHash","value":"old"});
+        saved["evidence"].as_array_mut().unwrap().push(old);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        now.store(2000, Ordering::SeqCst);
+        let second = persistent_coordinator(Arc::new(ScriptedDetector::new([])), now, &path);
+        assert_eq!(
+            second.provider_cooldown_deadline(&EnvironmentRef::Native, &check.throttle_key),
+            Some(12345)
+        );
+        let result = second
+            .check(check, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(result.evidence.unwrap().checked_at_epoch_ms, 1000);
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(migrated["schemaVersion"], 4);
+        assert_eq!(migrated["evidence"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn v3_cache_keeps_original_content_and_existing_cooldown() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("checks.json");
+        let clock = Arc::new(AtomicU64::new(1000));
+        let mut check = request("acme/tools", EvidenceCheckMode::Automatic);
+        check.key = check.key.for_content();
+        check.requested_skill_paths = BTreeSet::from([EvidenceMember {
+            path: "skills/alpha".into(),
+            content: Some(("alpha".into(), ContentAlgorithm::PortableV2)),
+        }]);
+        let detector = Arc::new(ScriptedDetector::new([modified(
+            "revision-1",
+            [(
+                "skills/alpha",
+                SkillRevision::original_content("alpha", "legacy", "portable"),
+            )],
+        )]));
+        let first = persistent_coordinator(detector, clock.clone(), &path);
+        first
+            .check(check.clone(), CancellationSignal::default())
+            .await
+            .unwrap();
+        first.record_provider_cooldown(&EnvironmentRef::Native, check.throttle_key.clone(), 12345);
+        drop(first);
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["schemaVersion"] = 3.into();
+        saved["evidence"][0]["value"]["skillRevisions"]["skills/alpha"]["value"] = serde_json::json!([
+            {"projection":{"sourceName":"alpha","renameV1":null}, "hashes":{"legacyV1EnUs":"legacy","portableV2":"portable"}},
+            {"projection":{"sourceName":"alpha","renameV1":"unused-alias"}, "hashes":{"portableV2":"renamed"}}
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let detector = Arc::new(ScriptedDetector::new([]));
+        let second = persistent_coordinator(detector.clone(), clock, &path);
+        let result = second
+            .check(check.clone(), CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.evidence.unwrap().skill_revisions["skills/alpha"],
+            SkillRevision::original_content("alpha", "legacy", "portable")
+        );
+        assert_eq!(
+            second.provider_cooldown_deadline(&EnvironmentRef::Native, &check.throttle_key),
+            Some(12345)
         );
         assert_eq!(detector.calls(), 0);
     }
@@ -4348,28 +4914,31 @@ mod tests {
                 "revision-1",
                 [(
                     "skills/alpha",
-                    SkillRevision::CliContentHash("native-hash".to_string()),
+                    SkillRevision::original_content("alpha", "native-hash", "portable"),
                 )],
             ),
             modified(
                 "revision-1",
                 [(
                     "skills/alpha",
-                    SkillRevision::CliContentHash("wsl-hash".to_string()),
+                    SkillRevision::original_content("alpha", "wsl-hash", "portable"),
                 )],
             ),
         ]));
         let coordinator = coordinator(detector.clone(), Arc::new(AtomicU64::new(1_000)));
         let identity = SourceIdentity::from_parsed(
-            &parse_source("https://example.com/acme/tools.git#main").unwrap(),
+            &parse_source("https://github.com/acme/tools.git#main").unwrap(),
         )
         .unwrap();
         let request = |environment| EvidenceCheckRequest {
             environment,
-            key: RemoteEvidenceKey::from_identity(&identity),
+            key: RemoteEvidenceKey::from_identity(&identity).for_content(),
             throttle_key: ProviderThrottleKey::from_identity(&identity),
             mode: EvidenceCheckMode::Automatic,
-            requested_skill_paths: BTreeSet::from(["skills/alpha".to_string()]),
+            requested_skill_paths: BTreeSet::from([EvidenceMember {
+                path: "skills/alpha".into(),
+                content: Some(("alpha".into(), ContentAlgorithm::LegacyV1EnUs)),
+            }]),
             acquisition: Arc::new(identity.acquisition().clone()),
             acquisition_transport_identity: identity.acquisition_transport().clone(),
         };
@@ -4392,7 +4961,7 @@ mod tests {
         assert_eq!(detector.calls(), 2);
         assert_eq!(
             wsl.evidence.unwrap().skill_revisions["skills/alpha"],
-            SkillRevision::CliContentHash("wsl-hash".to_string())
+            SkillRevision::original_content("alpha", "wsl-hash", "portable")
         );
     }
 

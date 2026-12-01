@@ -213,6 +213,9 @@ fn source_evidence_key(source: &str) -> Result<Option<RemoteEvidenceKey>, AppErr
         return Ok(None);
     }
     let metadata = NormalizedUpdateMetadata {
+        record_context: crate::core::InstallationRecordContext::new(
+            crate::core::ContentBaselineFormat::LibraryLegacy,
+        ),
         source: parsed.url.clone(),
         source_type: parsed.source_type.to_string(),
         source_url: Some(parsed.url),

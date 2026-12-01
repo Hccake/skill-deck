@@ -91,12 +91,14 @@ export const SkillsSection = memo(function SkillsSection({
   let isAnyUpdating = false;
   let completedCount = 0;
   let totalUpdating = 0;
+  let updatesCount = 0;
   let updateCheckFailureCount = 0;
   let incompleteCheckCount = 0;
   let maintenanceCount = 0;
   let hasVisibleCommittedComparison = false;
   let latestFailureSkill: SkillListItem | null = null;
   for (const skill of skills) {
+    if (skill.hasUpdate && (skill.canRunUpdate !== false || skill.updateStatus === 'updateAvailable')) updatesCount++;
     const updatingStatus = updatingSkills.get(
       getSkillIdentityKey({ name: skill.name, scope: skill.scope, projectPath })
     );
@@ -139,7 +141,6 @@ export const SkillsSection = memo(function SkillsSection({
       .map((skill) => skill.name),
     [skills],
   );
-  const updatesCount = updatableSkillNames.length;
   const incompleteTotal = incompleteCheckCount + updateCheckFailureCount;
   const checkableCount = skills.filter((skill) => skill.canCheckForUpdates === true).length;
   const latestFailure = latestFailureSkill?.updateEvidence?.lastAttempt?.failure ?? null;
@@ -327,11 +328,11 @@ export const SkillsSection = memo(function SkillsSection({
         {/* Right Actions: Secondary maintenance actions + primary add action */}
         <div data-testid="skills-section-actions" className="flex shrink-0 items-center gap-2">
           {pathExists && (
-            (!isAnyUpdating && (updatesCount > 0 || (onCheckUpdates && skills.length > 0 && checkableCount > 0)))
+            (!isAnyUpdating && (updatableSkillNames.length > 0 || (onCheckUpdates && skills.length > 0 && checkableCount > 0)))
             || onManageLibraries
           ) ? (
             <div data-testid="skills-section-secondary-actions" className="flex items-center gap-0.5">
-              {updatesCount > 0 && (
+              {updatableSkillNames.length > 0 && (
                 <Button
                   variant="ghost"
                   size="sm"

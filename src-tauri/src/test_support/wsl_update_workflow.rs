@@ -114,6 +114,7 @@ impl SkillLibraryRepository for EmptyLibraries {
 struct FixtureFacts {
     initial: ScopePlanningSnapshot,
     workspace: WslWorkspace,
+    runtime: Arc<WslRuntime>,
 }
 
 #[derive(Clone)]
@@ -203,6 +204,16 @@ impl ScopePlanningSnapshotSource for FixtureFacts {
                 .await?
                 .install_targets(&project.native_path);
             }
+            crate::application::project_lock_conversion::convert_project_lock(
+                &mut snapshot.lock_document,
+                &snapshot.resolved_context,
+                &snapshot.agent_runtime,
+                &snapshot.eve_targets,
+                &RuntimeTargetFactResolver::new(self.runtime.clone()),
+                &EmptyLibraries,
+                &self.runtime,
+            )
+            .await?;
             Ok(snapshot)
         })
     }
@@ -324,6 +335,11 @@ impl SkillSourceModule for FixtureSource {
                         crate::core::skill_paths::normalize_skill_folder_path(skill.skill_path());
                     let payload = build_skill_payload(&self.root.join(&path))?;
                     let computed_hash = compute_cli_project_hash_from_payload(&payload)?;
+                    let portable_hash =
+                        crate::core::skill_payload::compute_profile_hash_from_payload(
+                            &payload,
+                            environment_engine::source_hash::ContentHashProfile::PortableV2,
+                        )?;
                     let handle = self.payloads.acquire_payload_with_metadata(
                         &discovery, path.clone(), payload,
                         PayloadPlanningMetadata {
@@ -337,6 +353,7 @@ impl SkillSourceModule for FixtureSource {
                             skill_path: path,
                             plugin_name: None,
                             computed_hash,
+                            portable_hash,
                             upstream_revision: None,
                             well_known: None,
                         },
@@ -488,6 +505,7 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
     .resolve_registry(&registry, Some(&project))
     .await?;
     let facts = FixtureFacts {
+        runtime: runtime.clone(),
         initial: ScopePlanningSnapshot {
             resolved_context: ResolvedContext {
                 context: context.clone(),
@@ -1001,6 +1019,7 @@ async fn real_wsl2_reasonix_session_override_isolated_from_legacy() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WslWorkflow {
+    ProjectConversion,
     PrivateUpdate,
     ScopeBoundary,
     EveUpdate,
@@ -1014,13 +1033,19 @@ enum WslWorkflow {
     PinnedCommit,
 }
 
+#[tokio::test]
+#[ignore = "requires Windows, a matching Worker, and skills@1.9.1 in the target WSL distribution"]
+async fn real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit() {
+    run_wsl_update(WslWorkflow::ProjectConversion).await;
+}
+
 async fn run_wsl_update(workflow: WslWorkflow) {
     let eve = workflow == WslWorkflow::EveUpdate;
     let distro = std::env::var("SKILL_DECK_TEST_WSL_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
     let node = std::env::var("SKILL_DECK_TEST_WSL_NODE")
         .expect("set the target distribution Node executable");
     let cli = std::env::var("SKILL_DECK_TEST_WSL_CLI")
-        .expect("set the target distribution skills@1.5.23 cli.mjs");
+        .expect("set the target distribution skills@1.9.1 cli.mjs");
     let runtime = Arc::new(WslRuntime::for_wsl_test());
     let session = runtime
         .connect(&distro)
@@ -1045,6 +1070,13 @@ async fn run_wsl_update(workflow: WslWorkflow) {
         .map_host_path(native_remote.to_string_lossy().into_owned(), None)
         .await
         .unwrap();
+    let historical: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/project-lock-v1-installations.json")).unwrap();
+    let historical = if workflow == WslWorkflow::ProjectConversion {
+        String::new()
+    } else {
+        historical["installations"][if eve { "eve" } else { "private" }].to_string()
+    };
     run_fixture(&distro, r#"set -eu
 root=$1
 node=$2
@@ -1055,6 +1087,10 @@ mkdir -p "$root/project/.codebuddy" "$root/home"
 git config --file "$root/home/gitconfig" "url.file://$remote.insteadOf" "$public"
 git config --file "$root/home/gitconfig" protocol.file.allow always
 cd "$root/project"
+if [ -n "$7" ]; then
+  "$node" -e 'const fs=require("fs"),path=require("path"),fixture=JSON.parse(process.argv[1]); for(const [p,body] of Object.entries(fixture.files)){ fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,body); } fs.writeFileSync("skills-lock.json",JSON.stringify(fixture.lock)); if(process.argv[2]==="eve")fs.writeFileSync("package.json",JSON.stringify({dependencies:{eve:"*"}}));' "$7" "$6"
+  exit 0
+fi
 if [ "$6" = eve ]; then
   mkdir -p agent/subagents/research agent/subagents/writer
   printf '%s\n' '{"dependencies":{"eve":"*"}}' > package.json
@@ -1062,7 +1098,7 @@ if [ "$6" = eve ]; then
 else
   HOME="$root/home" USERPROFILE="$root/home" GIT_CONFIG_GLOBAL="$root/home/gitconfig" GIT_CONFIG_NOSYSTEM=1 DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 "$node" "$cli" add "$public" --skill alpha --agent codebuddy --yes
 fi
-"#, &[root.clone(), node, cli, mapped.clone(), remote.source(), if eve { "eve".into() } else { "private".into() }]).await.unwrap();
+"#, &[root.clone(), node, cli, mapped.clone(), remote.source(), if eve { "eve".into() } else { "private".into() }, historical]).await.unwrap();
 
     if workflow == WslWorkflow::PinnedCommit {
         run_fixture(&distro, r#"set -eu
@@ -1101,6 +1137,7 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
     .await
     .unwrap();
     let facts = FixtureFacts {
+        runtime: runtime.clone(),
         initial: ScopePlanningSnapshot {
             resolved_context: ResolvedContext {
                 context: context.clone(),
@@ -1139,6 +1176,178 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
     }
     let libraries: Arc<dyn SkillLibraryRepository> = Arc::new(EmptyLibraries);
     let targets = RuntimeTargetFactResolver::new(runtime.clone());
+    if workflow == WslWorkflow::ProjectConversion {
+        use crate::application::remove::{RemoveIntent, RemoveRequest, RemoveService};
+        use crate::environment::recovery::{
+            RecoveryEntryPhase, RecoveryExpectedEntryState, RecoveryLockConversion, RecoveryMarker,
+            RecoveryMarkerEntry, RecoveryMarkerKind, RecoverySubject,
+            RECOVERY_MARKER_SCHEMA_VERSION,
+        };
+        use crate::environment::wsl::operations::entry::inspect_entries;
+        use crate::storage::atomic_document::AtomicDocumentIo;
+        use crate::storage::recovery_repository::{
+            RecoveryConsistency, RecoveryConsistencyChecker,
+        };
+        let io = WslAtomicDocumentIo::new(workspace.clone());
+        let target = &facts.initial.resolved_context.lock;
+        let removed_path = format!("{project}/.codebuddy/skills/alpha");
+        let original_fingerprint =
+            inspect_entries(&workspace, std::slice::from_ref(&removed_path), None)
+                .await
+                .unwrap()[0]
+                .fingerprint
+                .0
+                .clone();
+        let original = io
+            .observe(target, u64::from(environment_protocol::MAX_DOCUMENT_BYTES))
+            .await
+            .unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(original.bytes.as_ref().unwrap()).unwrap();
+        assert_eq!(legacy["version"], 2, "real current CLI installation");
+        let cli_hash = legacy["skills"]["alpha"]["computedHash"].clone();
+        legacy["version"] = serde_json::json!(1);
+        legacy["skills"]["alpha"]["computedHash"] =
+            serde_json::json!(remote.computed_hash("alpha"));
+        legacy["skills"]["missing"] = serde_json::json!({"source":"kept","sourceType":"git","computedHash":"a".repeat(64),"commit":"recorded","future":true});
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        io.replace(target, original, bytes.clone()).await.unwrap();
+        let converted = ScopePlanningSnapshotSource::snapshot(&facts, &context)
+            .await
+            .unwrap();
+        assert_eq!(converted.lock_document.version().unwrap(), 2);
+        assert_eq!(
+            converted
+                .lock_document
+                .entry_snapshot("alpha")
+                .value()
+                .unwrap()["computedHash"],
+            cli_hash
+        );
+        assert_eq!(
+            io.observe(target, u64::from(environment_protocol::MAX_DOCUMENT_BYTES))
+                .await
+                .unwrap()
+                .bytes
+                .unwrap(),
+            bytes
+        );
+        let recovery = tempfile::tempdir().unwrap();
+        let executor = RuntimePlanExecutor::new(
+            runtime.clone(),
+            Arc::new(NativeRecoveryMarkerStore::new(recovery.path()).unwrap()),
+            Arc::new(RuntimeLockCommitter::new()),
+            Arc::new(facts.clone()),
+        );
+        let remove = RemoveService::new(
+            facts.clone(),
+            targets,
+            executor,
+            Arc::new(crate::application::library_candidates::EmptyLibraryCandidateSource),
+        );
+        let preview = remove.preview(&context, "alpha").await.unwrap();
+        let result = remove
+            .execute(
+                &RemoveRequest {
+                    token: preview.token,
+                    context: context.clone(),
+                    skill_name: "alpha".into(),
+                    intent: RemoveIntent::FullSkill,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.units.iter().all(|unit| unit.status
+                == crate::application::mutation::result::MutationUnitStatus::Succeeded),
+            "{result:#?}"
+        );
+        let saved = load_lock_document(&io, target, None, LockSchema::Project)
+            .await
+            .unwrap();
+        assert_eq!(saved.version().unwrap(), 2);
+        assert!(saved.entry_snapshot("alpha").value().is_none());
+        let missing = saved.entry_snapshot("missing");
+        assert_eq!(missing.value().unwrap()["computedHash"], "");
+        assert_eq!(missing.value().unwrap()["commit"], "recorded");
+        assert_eq!(missing.value().unwrap()["future"], true);
+        let after = saved.into_value();
+        let mut marker = RecoveryMarker {
+            schema_version: RECOVERY_MARKER_SCHEMA_VERSION,
+            resource_id: crate::error::RecoveryResourceId::parse("conversion-cleanup".to_string())
+                .unwrap(),
+            kind: RecoveryMarkerKind::CleanupOnly,
+            environment: environment.clone(),
+            operation_id: "conversion".into(),
+            unit_id: "remove:alpha".into(),
+            subject: Some(RecoverySubject {
+                operation_kind: crate::core::mutation::MutationKind::Remove,
+                skill_name: "alpha".into(),
+                context,
+            }),
+            created_at_epoch_ms: 1_000,
+            lock_conversion: Some(Box::new(RecoveryLockConversion {
+                target: target.clone(),
+                legacy_target: None,
+                before: legacy,
+                after: after.clone(),
+            })),
+            entries: vec![RecoveryMarkerEntry {
+                physical_target_digest: "removed-alpha".into(),
+                destination: locator(removed_path),
+                backup: None,
+                expected_state: RecoveryExpectedEntryState::Missing,
+                original_fingerprint,
+                phase: RecoveryEntryPhase::LockCommitted,
+            }],
+        };
+        let checker =
+            crate::runtime::recovery::RuntimeRecoveryConsistencyChecker::new(runtime.clone());
+        let mut later = after;
+        later["skills"]["other"] =
+            serde_json::json!({"source":"later","computedHash":"c".repeat(64)});
+        let current = io
+            .observe(target, u64::from(environment_protocol::MAX_DOCUMENT_BYTES))
+            .await
+            .unwrap();
+        io.replace(target, current, serde_json::to_vec(&later).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            checker.check(&marker).await.unwrap(),
+            RecoveryConsistency::Consistent
+        );
+        marker.kind = RecoveryMarkerKind::RecoveryRequired;
+        assert_eq!(
+            checker.check(&marker).await.unwrap(),
+            RecoveryConsistency::Inconsistent
+        );
+        for bytes in [
+            b"<<<<<<< unresolved merge".as_slice(),
+            br#"{"version":2,"skills":[]}"#,
+            br#"{"version":3,"skills":{}}"#,
+        ] {
+            let current = io
+                .observe(target, u64::from(environment_protocol::MAX_DOCUMENT_BYTES))
+                .await
+                .unwrap();
+            io.replace(target, current, bytes.to_vec()).await.unwrap();
+            assert_eq!(
+                checker.check(&marker).await.unwrap(),
+                RecoveryConsistency::Inconsistent
+            );
+            assert_eq!(
+                io.observe(target, u64::from(environment_protocol::MAX_DOCUMENT_BYTES))
+                    .await
+                    .unwrap()
+                    .bytes
+                    .unwrap(),
+                bytes
+            );
+        }
+        return;
+    }
     if workflow == WslWorkflow::PrivateUpdate {
         let global =
             crate::environment::context_resolver::ContextResolver::resolve_wsl_from_projects(
@@ -1706,7 +1915,7 @@ fi
             .entry_snapshot("alpha")
             .value()
             .unwrap()["computedHash"],
-        remote.computed_hash("alpha")
+        remote.portable_hash("alpha")
     );
     if eve {
         let lock_before = run_fixture(

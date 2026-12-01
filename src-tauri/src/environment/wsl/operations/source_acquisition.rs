@@ -325,6 +325,12 @@ mod windows_wsl2_tests {
                 "{}",
                 vector["name"]
             );
+            assert_eq!(
+                Some(result.portable_hash.as_str()),
+                vector["expectedPortable"].as_str(),
+                "{}",
+                vector["name"]
+            );
             storage.remove_session(key.session_id()).await.unwrap();
         }
     }

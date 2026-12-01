@@ -40,6 +40,14 @@ const line = (statuses: SkillUpdateCheckStatus[], hasError = false) => (
 );
 
 describe('library update summary', () => {
+  it('continues to count an inconsistent baseline after a network failure', () => {
+    const result = checks('cannotCheck');
+    result['skill-0'].reason = 'inconsistentContentBaseline';
+    result['skill-0'].freshness = 'unavailable';
+    const labels = formatLibraryUpdateSummaryItems(summary(result, true), t).map(item => item.text);
+    expect(labels).toEqual(['libraries.updateSummary.cannotCheck(1)', 'libraries.updateSummary.incomplete']);
+  });
+
   it('does not call the Library up to date when a new maintainable member has no result', () => {
     const result = checks('upToDate');
     const members = ['skill-0', 'new-download'].map(name => ({ name, sourceType: 'download', comparisonFingerprint: null, updateCapability: { canRunUpdate: true, canCheckForUpdates: true, canCheckAutomatically: false, reason: null } }));

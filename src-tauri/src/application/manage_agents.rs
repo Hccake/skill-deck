@@ -894,6 +894,7 @@ fn manage_preview(
     let observed_entries = &observed.entries;
     let snapshot = &observed.placements;
     let observed_state_digest = stable_digest(&(
+        facts.lock_document.version()?,
         &plan
             .standard_fact()
             .map_err(|error| error.into_app_error())?
@@ -1164,14 +1165,16 @@ fn manage_lock_mutation(
             object.remove("installMode");
         }
     }
-    if replacement == existing && !resolved.requires_lock_key_migration() {
+    let migrate_key = resolved.requires_lock_key_migration()
+        && !environment_engine::lock::protects_content(&resolved.lock_key, &existing);
+    if replacement == existing && !migrate_key {
         return Ok(None);
     }
     Ok(Some(PreparedLockMutation {
         target: facts.resolved_context.lock.clone(),
-        legacy_target: None,
+        legacy_target: facts.resolved_context.legacy_project_lock(),
         schema: facts.lock_schema,
-        entry: if resolved.requires_lock_key_migration() {
+        entry: if migrate_key {
             LockEntryMutation::MoveAndReplace {
                 from: resolved.lock_key.clone(),
                 to: resolved.skill_name.clone(),

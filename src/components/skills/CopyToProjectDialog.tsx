@@ -18,6 +18,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { environmentKey } from '@/lib/context';
 import { formatMutationError } from '@/lib/mutation-results';
+import { formatAppError } from '@/utils/format-app-error';
 import type {
   AgentSelectionSubmission,
   CopyAgentSelectionSnapshot,
@@ -365,6 +366,7 @@ function CopyToProjectDialogSession({
                 <AlertDescription>
                   {copyOutcome.unit?.error
                     ? formatMutationError(copyOutcome.unit.error, t)
+                    : copyOutcome.error ? formatAppError(copyOutcome.error, t)
                     : t('skills.copyToProject.copyError')}
                 </AlertDescription>
               </Alert>

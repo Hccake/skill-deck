@@ -130,7 +130,8 @@ impl RuntimeSkillSourceModule {
             return Err(AppError::MutationCancelled);
         }
         let provider = group.evidence_key.remote.provider();
-        let generation = self.snapshots.generation(&group.key);
+        let order = self.evidence.begin_acquisition()?;
+        let generation = self.snapshots.begin_acquisition();
         if provider == &SourceProvider::Download {
             let identity = crate::core::SourceIdentity::from_metadata(&group.skills[0].metadata)?;
             let throttle =
@@ -150,8 +151,8 @@ impl RuntimeSkillSourceModule {
             None
         };
         let discovery_session = match reusable {
-            Some((_, discovery)) if provider == &SourceProvider::Download => discovery,
-            Some((retained_revision, discovery)) => {
+            Some(candidate) if provider == &SourceProvider::Download => candidate.discovery,
+            Some(candidate) => {
                 let probe_source = group.descriptor.source().to_string();
                 let probe_ref = group.descriptor.git_ref().map(ToString::to_string);
                 let probe_cancellation = cancellation.clone();
@@ -179,14 +180,15 @@ impl RuntimeSkillSourceModule {
                 };
                 let action = retained_snapshot_action(
                     &group.environment,
-                    Some(&retained_revision),
+                    Some(&candidate.ref_revision),
                     probed.as_ref().map(String::as_str),
                 );
                 match action {
-                    RetainedSnapshotAction::Reuse => discovery,
+                    RetainedSnapshotAction::Reuse => candidate.discovery,
                     RetainedSnapshotAction::Cancelled => return Err(AppError::MutationCancelled),
                     RetainedSnapshotAction::Reacquire => {
-                        self.snapshots.invalidate(&group.key);
+                        self.snapshots
+                            .invalidate_candidate(&group.key, &candidate, generation);
                         self.discover_group(group, cancellation.clone()).await?
                     }
                 }
@@ -285,6 +287,7 @@ impl RuntimeSkillSourceModule {
             let mut acquired_skills = Vec::new();
             let mut leases = Vec::new();
             let mut skill_revisions = BTreeMap::new();
+            let mut github_content = BTreeMap::new();
             for (locked, path) in selected_skills.into_iter().zip(selected_paths) {
                 let acquired = async {
                     let handle = SelectedPayloadAcquisitionService::new(self.payloads.clone())
@@ -303,17 +306,26 @@ impl RuntimeSkillSourceModule {
                 .await;
                 match acquired {
                     Ok((handle, lease, revision)) => {
-                        skill_revisions.insert(
-                            snapshot_skill_key(
-                                provider,
-                                &locked.name,
-                                resolved_paths
-                                    .get(&locked.name)
-                                    .map(String::as_str)
-                                    .unwrap_or(locked.skill_path()),
-                            ),
-                            revision,
+                        let path = snapshot_skill_key(
+                            provider,
+                            &locked.name,
+                            resolved_paths
+                                .get(&locked.name)
+                                .map(String::as_str)
+                                .unwrap_or(locked.skill_path()),
                         );
+                        if provider == &SourceProvider::Github {
+                            let metadata = lease.planning_metadata();
+                            github_content.insert(
+                                path.clone(),
+                                SkillRevision::original_content(
+                                    &metadata.skill_name,
+                                    &metadata.computed_hash,
+                                    &metadata.portable_hash,
+                                ),
+                            );
+                        }
+                        skill_revisions.insert(path, revision);
                         acquired_skills.push(locked.name.clone());
                         handles.push(handle);
                         leases.push(Arc::new(lease));
@@ -335,8 +347,20 @@ impl RuntimeSkillSourceModule {
                 resolved_ref(&group.key.normalized_ref),
                 ref_revision,
             );
+            if !github_content.is_empty() {
+                if let Err(error) = self.evidence.record_acquisition(
+                    order,
+                    group.evidence_key.clone().for_content(),
+                    group.key.environment.clone(),
+                    snapshot_id.clone(),
+                    github_content,
+                ) {
+                    log::warn!("Could not persist acquired GitHub content evidence: {error}");
+                }
+            }
             if provider != &SourceProvider::Download {
                 if let Err(error) = self.evidence.record_acquisition(
+                    order,
                     group.evidence_key.clone(),
                     group.key.environment.clone(),
                     snapshot_id.clone(),
@@ -357,19 +381,13 @@ impl RuntimeSkillSourceModule {
                         "Prepared content retained; source cleanup will be retried: {error}"
                     );
                 }
-            } else if provider == &SourceProvider::Download {
+            } else {
                 self.snapshots.remember_if_current(
                     group.key.clone(),
                     generation,
                     snapshot_id.commit_revision,
                     discovery_session.clone(),
                     Some(cancellation.clone()),
-                );
-            } else {
-                self.snapshots.remember(
-                    group.key.clone(),
-                    snapshot_id.commit_revision,
-                    discovery_session.clone(),
                 );
             }
             Ok(AcquiredUpdateSource {
@@ -544,9 +562,13 @@ fn acquisition_skill_revision(
             .cloned()
             .map(SkillRevision::GitTreeOid)
             .ok_or(AppError::StalePayload),
-        SourceProvider::Gitlab | SourceProvider::Git | SourceProvider::Download => Ok(
-            SkillRevision::CliContentHash(metadata.computed_hash.clone()),
-        ),
+        SourceProvider::Gitlab | SourceProvider::Git | SourceProvider::Download => {
+            Ok(SkillRevision::original_content(
+                &metadata.skill_name,
+                &metadata.computed_hash,
+                &metadata.portable_hash,
+            ))
+        }
         SourceProvider::WellKnown => metadata
             .well_known
             .as_ref()
@@ -679,7 +701,11 @@ pub fn build_runtime_update_check_service(
     evidence: SourceEvidenceCoordinator,
     libraries: Arc<dyn SkillLibraryRepository>,
 ) -> RuntimeUpdateCheckService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts = RuntimePlanningFactSource::for_current_user(
+        registry,
+        environments.clone(),
+        libraries.clone(),
+    );
     UpdateCheckService::new(
         InstalledUpdateRecordProvider::new(
             facts,
@@ -724,7 +750,11 @@ pub fn build_runtime_update_service(
     skill_source: RuntimeSkillSourceModule,
     libraries: Arc<dyn SkillLibraryRepository>,
 ) -> RuntimeUpdateService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts = RuntimePlanningFactSource::for_current_user(
+        registry,
+        environments.clone(),
+        libraries.clone(),
+    );
     let planner = ConcreteUpdatePlanner::new(
         facts.clone(),
         RuntimeTargetFactResolver::new(environments.clone()),
@@ -759,6 +789,7 @@ mod tests {
             skill_path: "skills/demo".to_string(),
             plugin_name: None,
             computed_hash: "cli-hash".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: upstream_revision.map(str::to_string),
             well_known: None,
         }
@@ -784,7 +815,7 @@ mod tests {
             assert_eq!(
                 acquisition_skill_revision(&provider, &planning_metadata(Some("tree-oid")))
                     .unwrap(),
-                SkillRevision::CliContentHash("cli-hash".to_string())
+                SkillRevision::original_content("demo", "cli-hash", "portable-content")
             );
         }
     }

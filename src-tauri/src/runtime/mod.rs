@@ -240,8 +240,11 @@ impl RuntimeServiceGraph {
             network_services.wellknown(),
             crate::runtime::download::RuntimeDownloadAccess::new(http.clone()),
         )?;
-        let agent_selection_facts =
-            RuntimePlanningFactSource::for_current_user(registry.clone(), wsl.clone());
+        let agent_selection_facts = RuntimePlanningFactSource::for_current_user(
+            registry.clone(),
+            wsl.clone(),
+            library_repository.clone(),
+        );
         let agent_selection_targets = RuntimeTargetFactResolver::new(wsl.clone());
         let library_update_check =
             crate::runtime::update_service::build_runtime_library_update_check_service(
@@ -281,6 +284,7 @@ impl RuntimeServiceGraph {
             execution.clone(),
             update_evidence.clone(),
             library_candidates.clone(),
+            library_repository.clone(),
         );
         let update_check = build_runtime_update_check_service(
             wsl.clone(),
@@ -317,6 +321,7 @@ impl RuntimeServiceGraph {
             registry.clone(),
             execution.clone(),
             library_candidates.clone(),
+            library_repository.clone(),
         );
         let manage_agents = build_runtime_manage_agents_service(
             payloads.clone(),
@@ -324,15 +329,20 @@ impl RuntimeServiceGraph {
             registry.clone(),
             execution.clone(),
             library_candidates.clone(),
+            library_repository.clone(),
         );
-        let resources =
-            build_runtime_resource_service(wsl.clone(), registry.clone(), library_repository);
+        let resources = build_runtime_resource_service(
+            wsl.clone(),
+            registry.clone(),
+            library_repository.clone(),
+        );
         let copy = build_runtime_copy_service(
             payloads.clone(),
             wsl.clone(),
             registry,
             execution.clone(),
             library_candidates,
+            library_repository,
         );
         let update_evidence_for_credentials = update_evidence.clone();
         let github_credentials = GithubCredentialWorkflowService::new(

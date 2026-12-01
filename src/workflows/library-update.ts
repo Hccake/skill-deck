@@ -94,7 +94,7 @@ export const useLibraryUpdateWorkflow = create<LibraryUpdateWorkflowState>()((se
           const previous = state.checks[check.name];
           return [
             check.name,
-            check.status === 'cannotCheck' && check.error?.kind !== 'upstreamSkillAmbiguous' && previous && previous.status !== 'cannotCheck' && previous.comparisonFingerprint === check.comparisonFingerprint
+            check.status === 'cannotCheck' && check.reason !== 'inconsistentContentBaseline' && check.error?.kind !== 'upstreamSkillAmbiguous' && previous && (previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && previous.comparisonFingerprint === check.comparisonFingerprint
               ? { ...check, hasUpdate: previous.hasUpdate, status: previous.status, reason: previous.reason }
               : check,
           ];

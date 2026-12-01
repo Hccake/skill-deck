@@ -237,12 +237,19 @@ where
                 });
             }
         };
-        let source_lock_entry = loaded
-            .facts
-            .lock_document
-            .entry_snapshot(&source.resolved.lock_key)
-            .value()
-            .cloned();
+        let source_lock_entry = copy_source_record(&loaded.facts, &source.resolved.lock_key);
+        if source_lock_entry
+            .as_ref()
+            .and_then(|entry| {
+                environment_engine::lock::source_alias(&source.resolved.lock_key, entry)
+            })
+            .is_some()
+        {
+            return Err(AppError::CapabilityUnavailable {
+                capability: "installedSkillCopy".into(),
+                path: None,
+            });
+        }
         let candidates = loaded.plan.direct_content_candidates(&loaded.catalog);
         let (source_identity, source_hash) = self
             .acquirer
@@ -260,6 +267,7 @@ where
             source_context: request.source.clone(),
             skill_name: request.skill_name.clone(),
             revisions: loaded.facts.revisions.clone(),
+            lock_version: loaded.facts.lock_document.version()?,
             lock_entry: source_lock_entry,
             project_identity: self.comparator.capture_source(&loaded.facts).await?,
             standard_identity: source_identity,
@@ -377,12 +385,8 @@ where
             source_context: request.source.clone(),
             skill_name: request.skill_name.clone(),
             revisions: loaded.facts.revisions.clone(),
-            lock_entry: loaded
-                .facts
-                .lock_document
-                .entry_snapshot(&loaded.observed.resolved.lock_key)
-                .value()
-                .cloned(),
+            lock_version: loaded.facts.lock_document.version()?,
+            lock_entry: copy_source_record(&loaded.facts, &loaded.observed.resolved.lock_key),
             project_identity: self.comparator.capture_source(&loaded.facts).await?,
             standard_identity: source_identity,
             agent_intents: selection.intents().to_vec(),
@@ -395,6 +399,7 @@ where
             return Err(AppError::StaleEnvironment);
         }
         if snapshot.revisions.context != current.revisions.context
+            || snapshot.lock_version != current.lock_version
             || snapshot.lock_entry != current.lock_entry
             || snapshot.project_identity != current.project_identity
             || snapshot.standard_identity != current.standard_identity
@@ -593,7 +598,6 @@ where
                 validated_targets.push(target);
             }
         }
-        let computed_hash = original_payload.planning_metadata().computed_hash.clone();
         let mut targets = Vec::with_capacity(validated_targets.len());
         let mut units = Vec::with_capacity(validated_targets.len());
         for target in validated_targets {
@@ -603,7 +607,6 @@ where
                 &original_payload,
                 eve_payload.as_ref(),
                 source_lock_entry,
-                &computed_hash,
             ) {
                 Ok(unit) => {
                     targets.push(target);
@@ -630,6 +633,12 @@ where
                 .map(|target| {
                     (
                         &target.context,
+                        target
+                            .facts
+                            .lock_document
+                            .root_snapshot("version")
+                            .value()
+                            .cloned(),
                         target
                             .target_facts
                             .iter()
@@ -1124,7 +1133,6 @@ fn build_copy_unit(
     original_payload: &PinnedPayloadLease,
     eve_payload: Option<&PinnedPayloadLease>,
     source_lock_entry: Option<&Value>,
-    computed_hash: &str,
 ) -> Result<MutationUnitDraft, AppError> {
     let canonical_id = original_payload.manifest().payload_id().clone();
     let selected = target
@@ -1207,15 +1215,22 @@ fn build_copy_unit(
         &request.skill_name,
         &target.facts.lock_document,
     )?;
+    target
+        .facts
+        .lock_document
+        .require_content_writable(&resolved.lock_key)?;
     let replacement = project_lock_replacement_at(
         source_lock_entry,
-        computed_hash,
+        original_payload.planning_metadata().project_hash()?,
         &eve_target_ids,
         target
             .facts
             .resolved_context
             .project
             .as_ref()
+            .filter(|_| {
+                same_environment_identity(&request.source.environment, &target.context.environment)
+            })
             .map(|project| project.native_path.as_str()),
     )
     .map(|mut replacement| {
@@ -1226,7 +1241,7 @@ fn build_copy_unit(
     });
     let lock_mutation = PreparedLockMutation {
         target: target.facts.resolved_context.lock.clone(),
-        legacy_target: None,
+        legacy_target: target.facts.resolved_context.legacy_project_lock(),
         schema: target.facts.lock_schema,
         entry: match replacement {
             Some(replacement) if resolved.requires_lock_key_migration() => {
@@ -1353,6 +1368,22 @@ fn copy_project_path_components(fact: &ResolvedTargetFact) -> Result<Vec<String>
         }
     }
     Ok(components)
+}
+
+fn copy_source_record(facts: &ScopePlanningSnapshot, key: &str) -> Option<Value> {
+    let mut record = facts.lock_document.entry_snapshot(key).value()?.clone();
+    if record["sourceType"] == "local" {
+        if let (Some(project), Some(source)) =
+            (&facts.resolved_context.project, record["source"].as_str())
+        {
+            record["source"] =
+                Value::String(crate::core::portable_project_path::resolve_project_source(
+                    &project.native_path,
+                    source,
+                ));
+        }
+    }
+    Some(record)
 }
 
 fn normalize_copy_metadata(source: Option<&Value>) -> Option<NormalizedCopyMetadata> {
@@ -2633,6 +2664,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_preview_refuses_an_alias_before_losing_its_source_name() {
+        let lock=LosslessLockDocument::parse(br#"{"version":2,"skills":{"demo":{"skillName":"original","source":"owner/repo","sourceType":"github"}}}"#).unwrap();
+        assert!(
+            matches!(preview_with_source_lock(lock,vec!["target".into()],false).await, Err(AppError::CapabilityUnavailable {capability,path:None}) if capability=="installedSkillCopy")
+        );
+    }
+
+    #[tokio::test]
     async fn copy_preview_allows_copy_when_lock_entry_is_invalid() {
         let outcome = preview_with_source_lock(
             LosslessLockDocument::parse(
@@ -2814,6 +2853,12 @@ mod tests {
 
     #[tokio::test]
     async fn copy_service_builds_two_atomic_units_from_one_complete_source_payload() {
+        for (source_version, target_version) in [(1, 2), (2, 1)] {
+            verify_copy_to_two_projects(source_version, target_version).await;
+        }
+    }
+
+    async fn verify_copy_to_two_projects(source_version: u64, target_version: u64) {
         let temp = tempdir().unwrap();
         let source_root = temp.path().join("source");
         let first_root = temp.path().join("first");
@@ -2843,6 +2888,36 @@ mod tests {
             ),
             (second.clone(), planning_facts(second, &second_root, false)),
         ])));
+        let mut local = facts
+            .lock()
+            .unwrap()
+            .get(&source)
+            .unwrap()
+            .lock_document
+            .clone()
+            .into_value();
+        local["version"] = serde_json::json!(source_version);
+        local["skills"]["demo"]["sourceType"] = serde_json::json!("local");
+        local["skills"]["demo"]["source"] = serde_json::json!("sources/demo");
+        facts
+            .lock()
+            .unwrap()
+            .get_mut(&source)
+            .unwrap()
+            .lock_document =
+            LosslessLockDocument::parse(&serde_json::to_vec(&local).unwrap()).unwrap();
+        for target_facts in facts
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|entry| entry.resolved_context.context != source)
+        {
+            target_facts.lock_document = LosslessLockDocument::parse(
+                &serde_json::to_vec(&serde_json::json!({"version":target_version,"skills":{}}))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
         let environments = Arc::new(WslRuntime::default());
         let storage =
             Arc::new(NativePayloadSessionStorage::new(temp.path().join("payloads")).unwrap());
@@ -3041,6 +3116,13 @@ mod tests {
         let captured = captured.lock().unwrap();
         let captured = captured.as_ref().unwrap();
         assert_eq!(captured.unit_count, 2);
+        // 项目写入统一使用当前摘要。
+        let expected_hash = "fe757103b4ed5e0a71e871ca45ac2740f48eb2ed8aa14e1a52627f1331cb6dd7";
+        for replacement in &captured.lock_replacements {
+            let replacement = replacement.as_ref().unwrap();
+            assert_eq!(replacement["source"], "../source/sources/demo");
+            assert_eq!(replacement["computedHash"], expected_hash);
+        }
         assert!(captured
             .payload_paths
             .iter()

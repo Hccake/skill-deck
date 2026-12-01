@@ -586,6 +586,9 @@ mod tests {
     #[test]
     fn acquisition_descriptor_restores_typed_source_without_reparsing_the_url() {
         let metadata = crate::core::NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: "git://127.0.0.1:9418/tools.git".into(),
             source_type: "git".into(),
             source_url: Some("git://127.0.0.1:9418/tools.git".into()),
@@ -610,6 +613,9 @@ mod tests {
     #[test]
     fn metadata_url_secrets_never_enter_keys_display_or_debug() {
         let metadata = crate::core::NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: "acme/tools".into(),
             source_type: "git".into(),
             source_url: Some("https://alice:secret@example.com/acme/tools.git?token=hidden".into()),

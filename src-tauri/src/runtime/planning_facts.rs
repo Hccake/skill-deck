@@ -52,17 +52,20 @@ pub struct RuntimePlanningFactSource {
     registry: Arc<dyn AgentRegistrySnapshotSource>,
     environments: Arc<WslRuntime>,
     native: Arc<dyn NativeRuntimeSource>,
+    libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
 }
 
 impl RuntimePlanningFactSource {
     pub fn for_current_user(
         registry: Arc<dyn AgentRegistrySnapshotSource>,
         environments: Arc<WslRuntime>,
+        libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
     ) -> Self {
         Self {
             registry,
             environments,
             native: Arc::new(SystemNativeRuntimeSource),
+            libraries,
         }
     }
 
@@ -71,11 +74,13 @@ impl RuntimePlanningFactSource {
         registry: Arc<dyn AgentRegistrySnapshotSource>,
         environments: Arc<WslRuntime>,
         native: NativeRuntimeSnapshot,
+        libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
     ) -> Self {
         Self {
             registry,
             environments,
             native: Arc::new(StaticNativeRuntimeSource(native)),
+            libraries,
         }
     }
 
@@ -83,14 +88,12 @@ impl RuntimePlanningFactSource {
         &self,
         context: &SkillLocationRef,
     ) -> Result<ScopePlanningSnapshot, AppError> {
-        install_facts_from_base(self.capture_context_base(context).await?, false).await
-    }
-
-    async fn capture_copy_source(
-        &self,
-        context: &SkillLocationRef,
-    ) -> Result<ScopePlanningSnapshot, AppError> {
-        install_facts_from_base(self.capture_context_base(context).await?, true).await
+        install_facts_from_base(
+            self.capture_context_base(context).await?,
+            self.libraries.as_ref(),
+            &self.environments,
+        )
+        .await
     }
 
     async fn capture_context_base(
@@ -172,13 +175,6 @@ impl ScopePlanningSnapshotSource for RuntimePlanningFactSource {
         context: &'a SkillLocationRef,
     ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
         Box::pin(async move { self.capture_install(context).await })
-    }
-
-    fn copy_source_snapshot<'a>(
-        &'a self,
-        context: &'a SkillLocationRef,
-    ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
-        Box::pin(async move { self.capture_copy_source(context).await })
     }
 }
 
@@ -411,7 +407,8 @@ fn context_authority_revision(
 
 async fn install_facts_from_base(
     base: CapturedBase,
-    tolerate_invalid_source_lock: bool,
+    libraries: &dyn crate::application::skill_libraries::SkillLibraryRepository,
+    environments: &Arc<WslRuntime>,
 ) -> Result<ScopePlanningSnapshot, AppError> {
     let project_path = base
         .resolved_context
@@ -422,15 +419,17 @@ async fn install_facts_from_base(
         AgentEnvironmentResolver::from_environment(base.environment_context.clone())
             .resolve_registry(&base.registry, project_path)
             .await?;
-    let lock_document = match load_current_lock(&base).await {
-        Ok(document) => document,
-        Err(AppError::Json { .. } | AppError::ConfigurationCorrupted { .. })
-            if tolerate_invalid_source_lock =>
-        {
-            LosslessLockDocument::empty(base.lock_schema)
-        }
-        Err(error) => return Err(error),
-    };
+    let mut lock_document = load_current_lock(&base).await?;
+    crate::application::project_lock_conversion::convert_project_lock(
+        &mut lock_document,
+        &base.resolved_context,
+        &agent_runtime,
+        &base.eve_targets,
+        &crate::environment::planning::RuntimeTargetFactResolver::new(environments.clone()),
+        libraries,
+        environments,
+    )
+    .await?;
     Ok(ScopePlanningSnapshot {
         resolved_context: base.resolved_context,
         agent_runtime,
@@ -447,7 +446,7 @@ async fn load_current_lock(base: &CapturedBase) -> Result<LosslessLockDocument, 
             load_lock_document(
                 &NativeAtomicDocumentIo,
                 &base.resolved_context.lock,
-                None,
+                base.resolved_context.legacy_project_lock().as_ref(),
                 base.lock_schema,
             )
             .await
@@ -461,7 +460,7 @@ async fn load_current_lock(base: &CapturedBase) -> Result<LosslessLockDocument, 
             load_lock_document(
                 &WslAtomicDocumentIo::new(workspace),
                 &base.resolved_context.lock,
-                None,
+                base.resolved_context.legacy_project_lock().as_ref(),
                 base.lock_schema,
             )
             .await
@@ -695,11 +694,22 @@ mod tests {
             projects_json(&selected.to_string_lossy(), &unrelated.to_string_lossy()),
         )
         .unwrap();
-        fs::write(
-            selected.join("skills-lock.json"),
-            br#"{"version":1,"skills":{"demo":{"source":"owner/repo","unknown":"kept"}}}"#,
-        )
+        // 独立 CLI 固定向量，验证转换结果而非重复实现哈希算法。
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../crates/environment-engine/tests/fixtures/cli-content-hashes.json"
+        ))
         .unwrap();
+        let vector = &fixture["vectors"][0];
+        let installed = selected.join(".agents/skills/demo");
+        fs::create_dir_all(&installed).unwrap();
+        for (path, contents) in vector["files"].as_object().unwrap() {
+            fs::write(installed.join(path), contents.as_str().unwrap()).unwrap();
+        }
+        let original = serde_json::to_vec(&serde_json::json!({"version":1,"skills":{
+            "demo":{"source":"owner/repo","sourceType":"git","computedHash":vector["expected"],"unknown":"kept"},
+            "missing":{"source":"owner/other","sourceType":"git","computedHash":vector["expected"]}
+        }})).unwrap();
+        fs::write(selected.join("skills-lock.json"), &original).unwrap();
 
         let registry = Arc::new(StaticRegistry(Arc::new(registry_snapshot())));
         let source = RuntimePlanningFactSource::with_native_snapshot(
@@ -712,6 +722,7 @@ mod tests {
                 global_lock_path,
                 environment_variables: BTreeMap::new(),
             },
+            crate::native_workflow_integration_support::update_library_repository(temp.path()),
         );
         let context = SkillLocationRef {
             environment: EnvironmentRef::Native,
@@ -728,6 +739,55 @@ mod tests {
             .unwrap();
 
         assert_eq!(facts.revisions, execute_revisions);
+        assert_eq!(facts.lock_document.version().unwrap(), 2);
+        assert_eq!(
+            facts.lock_document.entry_snapshot("demo").value().unwrap()["computedHash"],
+            vector["expectedPortable"]
+        );
+        assert_eq!(
+            facts
+                .lock_document
+                .entry_snapshot("missing")
+                .value()
+                .unwrap()["computedHash"],
+            ""
+        );
+        assert_eq!(
+            fs::read(selected.join("skills-lock.json")).unwrap(),
+            original
+        );
+        // 转换完成后编辑其他未操作目录，不影响已验证的安装记录。
+        fs::write(installed.join("SKILL.md"), b"local edit after conversion").unwrap();
+        let mut expected = crate::storage::lock_plan::LockExpectedState::capture(
+            &facts.lock_document,
+            ["missing", "demo"],
+            std::iter::empty::<&str>(),
+        );
+        let mutation = |name: &str, expected| crate::storage::lock_plan::PreparedLockMutation {
+            target: facts.resolved_context.lock.clone(),
+            legacy_target: None,
+            schema: LockSchema::Project,
+            entry: crate::storage::lock_plan::LockEntryMutation::Remove { key: name.into() },
+            root_replacements: Default::default(),
+            expected,
+        };
+        let committer = crate::runtime::plan_runner::RuntimeLockCommitter::new();
+        use crate::application::mutation::coordinator::PreparedLockCommitter;
+        let receipt = committer
+            .commit(&mutation("missing", expected.clone()))
+            .await
+            .unwrap();
+        expected.advance(&receipt);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(selected.join("skills-lock.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(
+            saved["skills"]["demo"]["computedHash"],
+            vector["expectedPortable"]
+        );
+        assert_eq!(saved["skills"]["demo"]["unknown"], "kept");
+        assert!(saved["skills"].get("missing").is_none());
+        committer.commit(&mutation("demo", expected)).await.unwrap();
         assert_eq!(facts.agent_runtime.registry_revision, "registry-1");
         assert_eq!(
             facts.resolved_context.skill_root.native_path,
@@ -768,7 +828,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copy_source_tolerates_a_corrupted_project_lock_without_relaxing_normal_reads() {
+    async fn copy_source_reports_corrupted_and_future_project_locks() {
         let temp = tempdir().unwrap();
         let home = temp.path().join("home");
         let selected = temp.path().join("selected");
@@ -796,6 +856,7 @@ mod tests {
                 global_lock_path,
                 environment_variables: BTreeMap::new(),
             },
+            crate::native_workflow_integration_support::update_library_repository(temp.path()),
         );
         let context = SkillLocationRef {
             environment: EnvironmentRef::Native,
@@ -809,12 +870,35 @@ mod tests {
             Err(AppError::Json { .. })
         ));
 
-        let copy_facts = source.copy_source_snapshot(&context).await.unwrap();
-        assert!(copy_facts
-            .lock_document
-            .entry_snapshot("demo")
-            .value()
-            .is_none());
+        assert!(matches!(
+            source.copy_source_snapshot(&context).await,
+            Err(AppError::Json { .. })
+        ));
+        fs::write(
+            selected.join("skills-lock.json"),
+            br#"{"version":3,"skills":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            source.copy_source_snapshot(&context).await,
+            Err(AppError::ConfigurationCorrupted { .. })
+        ));
+        fs::remove_file(selected.join("skills-lock.json")).unwrap();
+        fs::create_dir_all(selected.join(".agents")).unwrap();
+        fs::write(
+            selected.join(".agents/.skill-lock.json"),
+            br#"{"version":4,"skills":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            source.copy_source_snapshot(&context).await,
+            Err(AppError::ConfigurationCorrupted { .. })
+        ));
+        assert!(matches!(
+            ScopePlanningSnapshotSource::snapshot(&source, &context).await,
+            Err(AppError::ConfigurationCorrupted { .. })
+        ));
+        assert!(!selected.join("skills-lock.json").exists());
     }
 
     #[tokio::test]

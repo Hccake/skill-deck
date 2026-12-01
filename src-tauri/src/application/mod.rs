@@ -29,6 +29,7 @@ pub mod manage_agents;
 pub mod mutation;
 pub mod payload_session;
 pub mod planning_facts;
+pub(crate) mod project_lock_conversion;
 pub mod recovery;
 pub mod remove;
 pub mod resources;

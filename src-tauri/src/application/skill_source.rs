@@ -216,6 +216,9 @@ mod tests {
         SavedSkillSource {
             name: name.to_string(),
             metadata: NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::LibraryLegacy,
+                ),
                 source: "acme/tools".to_string(),
                 source_type: "github".to_string(),
                 source_url: Some("https://github.com/acme/tools.git".to_string()),

@@ -135,7 +135,7 @@ test("uses the pinned Vercel Skills CLI", () => {
     env: cliEnvironment(join(repoRoot, ".tmp-skills-cli-home")),
   });
 
-  assert.equal(result.stdout.trim(), "1.5.23");
+  assert.equal(result.stdout.trim(), "1.9.1");
 });
 
 test("defaults to a private copy for one explicit Agent without creating a canonical installation", async (t) => {
@@ -166,7 +166,7 @@ test("copies into two private-only Agent directories without creating a canonica
   assert.ok((await readProjectLock(fixture.project)).skills[skillName]);
 });
 
-test("installs Eve root placement without writing redundant metadata", async (t) => {
+test("installs Eve root placement using the current CLI format", async (t) => {
   const fixture = await createFixture(t);
 
   installFrom(fixture, fixture.source, { subagents: ["root"] });
@@ -175,40 +175,8 @@ test("installs Eve root placement without writing redundant metadata", async (t)
   assert.equal(await pathExists(join(eveSkillPath(fixture.project), "SKILL.md")), true);
   assert.equal("subagents" in lock.skills[skillName], false);
   const markdown = await readFile(join(eveSkillPath(fixture.project), "SKILL.md"), "utf8");
-  assert.doesNotMatch(markdown, /^name:/m);
+  assert.match(markdown, /^name: interop-skill$/m);
   assert.match(markdown, /^description:/m);
-});
-
-test("writes an Eve single file from a blob snapshot without a packaged SKILL.md", async (t) => {
-  const fixture = await createFixture(t);
-  const content = await readFile(join(fixture.source, skillName, "SKILL.md"), "utf8");
-  const responses = {
-    tree: { sha: "tree-1", tree: [{ path: `skills/${skillName}/SKILL.md`, type: "blob", sha: "blob-1" }] },
-    content,
-    snapshot: { files: [{ path: `${skillName}.md`, contents: content }], hash: "1".repeat(64) },
-  };
-  const fetchFixture = join(fixture.root, "cli-fetch-fixture.mjs");
-  await writeFile(fetchFixture, `
-const fixture = ${JSON.stringify(responses)};
-globalThis.fetch = async (input) => {
-  const url = String(input);
-  if (url.includes("/git/trees/")) return Response.json(fixture.tree);
-  if (url.startsWith("https://raw.githubusercontent.com/")) return new Response(fixture.content);
-  if (url.includes("/snapshot.json") || url.includes("/api/download/")) return Response.json(fixture.snapshot);
-  return Response.json({ private: false });
-};
-`, "utf8");
-  run(process.execPath, [
-    "--import", pathToFileURL(fetchFixture).href,
-    skillsBinary, "add", "zapier/connectors",
-    "--skill", skillName, "--agent", "eve", "--subagent", "root", "--yes",
-  ], { cwd: fixture.project, env: cliEnvironment(fixture.home) });
-
-  const markdown = await readFile(join(fixture.project, "agent", "skills", `${skillName}.md`), "utf8");
-  assert.doesNotMatch(markdown, /^name:/m);
-  assert.match(markdown, /^description:/m);
-  assert.equal(await pathExists(eveSkillPath(fixture.project)), false);
-  assert.ok((await readProjectLock(fixture.project)).skills[skillName]);
 });
 
 test("records and installs a named Eve subagent", async (t) => {

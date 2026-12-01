@@ -377,6 +377,7 @@ mod tests {
             },
             root_replacements: BTreeMap::new(),
             expected: LockExpectedState {
+                project_conversion: None,
                 entry_snapshots: BTreeMap::new(),
                 root_snapshots: BTreeMap::new(),
             },

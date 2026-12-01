@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use crate::application::collection_records::RecordProjection;
 use crate::application::source_evidence::{
-    EvidenceCheckMode, EvidenceCheckRequest, EvidenceCheckResult, EvidenceFreshness,
-    ProviderThrottleKey, RemoteEvidenceKey, SkillRevision, SourceEvidenceCoordinator,
+    ContentAlgorithm, EvidenceCheckMode, EvidenceCheckRequest, EvidenceCheckResult,
+    EvidenceFreshness, EvidenceMember, ProviderThrottleKey, RemoteEvidenceKey, SkillRevision,
+    SourceEvidenceCoordinator,
 };
 use crate::application::update::{
     derive_update_capability_from_metadata, CheckUpdateCapability, SkillUpdateCheckStatus,
@@ -190,7 +191,7 @@ impl UpdateEvidenceModule {
                             requested_skill_paths: group
                                 .skills
                                 .iter()
-                                .filter_map(evidence_path)
+                                .flat_map(requested_members)
                                 .collect(),
                             acquisition: Arc::new(group.identity.acquisition().clone()),
                             acquisition_transport_identity: group
@@ -304,7 +305,13 @@ fn update_check_outcome(
             .iter()
             .filter(|skill| {
                 skill.status != SkillUpdateCheckStatus::CannotCheck
-                    || skill.reason == Some(UpdateCheckReasonCode::MissingRemoteHash)
+                    || matches!(
+                        skill.reason,
+                        Some(
+                            UpdateCheckReasonCode::MissingRemoteHash
+                                | UpdateCheckReasonCode::InconsistentContentBaseline
+                        )
+                    )
             })
             .count();
     let incomplete = sources.len() + skills.len() - completed;
@@ -413,7 +420,7 @@ fn prepare_update_checks(entries: Vec<(String, RecordProjection)>) -> PreparedUp
     let mut immediate_results = Vec::new();
     for (name, projection) in entries {
         let metadata = match projection {
-            RecordProjection::Available(metadata) => metadata,
+            RecordProjection::Available(metadata) => *metadata,
             RecordProjection::Missing => {
                 immediate_results.push(unavailable_info(
                     name,
@@ -457,7 +464,10 @@ fn prepare_update_checks(entries: Vec<(String, RecordProjection)>) -> PreparedUp
                 continue;
             }
         };
-        let key = RemoteEvidenceKey::from_identity(identity.as_ref());
+        let mut key = RemoteEvidenceKey::from_identity(identity.as_ref());
+        if metadata.uses_content_baseline() {
+            key = key.for_content();
+        }
         groups
             .entry(key)
             .or_insert_with(|| UpdateCheckGroup {
@@ -603,15 +613,47 @@ fn info_from_evidence(skill: UpdateCheckSkill, result: &EvidenceCheckResult) -> 
             result.freshness,
         );
     }
-    let revision = evidence.skill_revisions.get(&path).and_then(|revision| {
-        match (skill.metadata.source_type.as_str(), revision) {
-            ("github", SkillRevision::GitTreeOid(value))
-            | ("git" | "gitlab" | "download", SkillRevision::CliContentHash(value))
-            | ("well-known", SkillRevision::WellKnownDigest(value)) => Some(value.as_str()),
-            _ => None,
+    let baseline = skill.metadata.comparison_baseline();
+    let revision = evidence.skill_revisions.get(&path);
+    let matches = match revision {
+        Some(SkillRevision::GitTreeOid(value))
+            if !skill.metadata.uses_content_baseline()
+                && skill.metadata.source_type == "github" =>
+        {
+            Some(baseline.is_some_and(|hash| hash.eq_ignore_ascii_case(value)))
         }
-    });
-    let Some(revision) = revision else {
+        Some(SkillRevision::WellKnownDigest(value))
+            if skill.metadata.source_type == "well-known" =>
+        {
+            Some(baseline == Some(value))
+        }
+        Some(revision @ SkillRevision::Content(_)) if skill.metadata.uses_content_baseline() => {
+            use crate::core::ContentBaselineFormat::*;
+            let projection = content_source_name(&skill);
+            let legacy = revision.content_hash(&projection, ContentAlgorithm::LegacyV1EnUs);
+            let portable = revision.content_hash(&projection, ContentAlgorithm::PortableV2);
+            let matches = |candidate: &str| {
+                baseline.is_some_and(|value| value.eq_ignore_ascii_case(candidate))
+            };
+            match skill.metadata.record_context.format {
+                GlobalUnspecified => legacy.zip(portable).map(|(a, b)| matches(a) || matches(b)),
+                Project if portable.is_some_and(|v| !matches(v)) && legacy.is_some_and(matches) => {
+                    return info(
+                        skill.name,
+                        skill.metadata,
+                        false,
+                        SkillUpdateCheckStatus::CannotCheck,
+                        Some(UpdateCheckReasonCode::InconsistentContentBaseline),
+                        result.freshness,
+                    );
+                }
+                Project => portable.map(matches),
+                LibraryLegacy => legacy.map(matches),
+            }
+        }
+        _ => None,
+    };
+    let Some(has_update) = matches.map(|matched| !matched) else {
         return info(
             skill.name,
             skill.metadata,
@@ -621,7 +663,6 @@ fn info_from_evidence(skill: UpdateCheckSkill, result: &EvidenceCheckResult) -> 
             result.freshness,
         );
     };
-    let has_update = skill.metadata.comparison_baseline() != Some(revision);
     info(
         skill.name,
         skill.metadata,
@@ -636,6 +677,38 @@ fn info_from_evidence(skill: UpdateCheckSkill, result: &EvidenceCheckResult) -> 
     )
 }
 
+fn content_source_name(skill: &UpdateCheckSkill) -> String {
+    skill
+        .metadata
+        .record_context
+        .source_alias
+        .as_ref()
+        .unwrap_or(&skill.name)
+        .clone()
+}
+
+fn requested_members(skill: &UpdateCheckSkill) -> Vec<EvidenceMember> {
+    let Some(path) = evidence_path(skill) else {
+        return Vec::new();
+    };
+    if !skill.metadata.uses_content_baseline() {
+        return vec![EvidenceMember::protocol(path)];
+    }
+    use crate::core::ContentBaselineFormat::*;
+    let algorithms: &[ContentAlgorithm] = match skill.metadata.record_context.format {
+        LibraryLegacy => &[ContentAlgorithm::LegacyV1EnUs],
+        Project => &[ContentAlgorithm::PortableV2],
+        GlobalUnspecified => &[ContentAlgorithm::LegacyV1EnUs, ContentAlgorithm::PortableV2],
+    };
+    algorithms
+        .iter()
+        .map(|algorithm| EvidenceMember {
+            path: path.clone(),
+            content: Some((content_source_name(skill), *algorithm)),
+        })
+        .collect()
+}
+
 fn evidence_path(skill: &UpdateCheckSkill) -> Option<String> {
     if skill.metadata.source_type == "well-known" {
         Some(skill.name.clone())
@@ -648,11 +721,25 @@ fn evidence_path(skill: &UpdateCheckSkill) -> Option<String> {
     }
 }
 
+fn evidence_display_key(identity: &SourceIdentity, content: bool) -> String {
+    let mut key = identity.key();
+    if content && identity.remote().provider() == &crate::core::SourceProvider::Github {
+        key.push_str(":content");
+    }
+    key
+}
+
 fn source_info(group: &UpdateCheckGroup, result: &EvidenceCheckResult) -> SourceUpdateCheckInfo {
     let evidence = result.evidence.as_ref();
     SourceUpdateCheckInfo {
         provider: Some(group.identity.remote().provider().clone()),
-        source_key: Some(group.identity.key()),
+        source_key: Some(evidence_display_key(
+            group.identity.as_ref(),
+            group
+                .skills
+                .iter()
+                .any(|skill| skill.metadata.uses_content_baseline()),
+        )),
         error: None,
         source: group.identity.sanitized_display().to_string(),
         requested_ref: (!matches!(
@@ -689,6 +776,9 @@ fn capability_reason(reason: Option<UpdateCapabilityReasonCode>) -> Option<Updat
     reason.map(|reason| match reason {
         UpdateCapabilityReasonCode::MissingRemoteHash => UpdateCheckReasonCode::MissingRemoteHash,
         UpdateCapabilityReasonCode::MissingSource => UpdateCheckReasonCode::MissingSource,
+        UpdateCapabilityReasonCode::UnsupportedInstallationMetadata => {
+            UpdateCheckReasonCode::UnsupportedInstallationMetadata
+        }
         UpdateCapabilityReasonCode::UnsupportedSource => UpdateCheckReasonCode::UnsupportedSource,
     })
 }
@@ -703,10 +793,10 @@ fn info(
 ) -> SkillUpdateInfo {
     SkillUpdateInfo {
         path_change: None,
-        comparison_fingerprint: Some(metadata.comparison_fingerprint()),
+        comparison_fingerprint: Some(metadata.comparison_fingerprint(&name)),
         source_key: SourceIdentity::from_metadata(&metadata)
             .ok()
-            .map(|identity| identity.key()),
+            .map(|identity| evidence_display_key(&identity, metadata.uses_content_baseline())),
         error: None,
         name,
         source: metadata.source.clone(),
@@ -727,6 +817,9 @@ mod tests {
     #[test]
     fn automatic_download_checks_are_skipped_before_source_acquisition() {
         let metadata = NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: "https://example.com/skills.zip".into(),
             source_type: "download".into(),
             source_url: Some("https://example.com/skills.zip".into()),
@@ -740,8 +833,10 @@ mod tests {
         let record = || UpdateRecord {
             skill_name: "demo".into(),
             revision: "revision".into(),
-            comparison_fingerprint: Some(metadata.comparison_fingerprint()),
-            state: UpdateRecordState::Source(RecordProjection::Available(metadata.clone())),
+            comparison_fingerprint: Some(metadata.comparison_fingerprint("demo")),
+            state: UpdateRecordState::Source(RecordProjection::Available(Box::new(
+                metadata.clone(),
+            ))),
         };
         let automatic = prepare_record_checks(vec![record()], UpdateCheckMode::Automatic);
         assert!(automatic.groups.is_empty());
@@ -851,10 +946,13 @@ mod tests {
             _cancellation: CancellationSignal,
         ) -> EvidenceFuture<'a> {
             Box::pin(async move {
-                self.requested
-                    .lock()
-                    .unwrap()
-                    .push(request.requested_skill_paths);
+                self.requested.lock().unwrap().push(
+                    request
+                        .requested_skill_paths
+                        .into_iter()
+                        .map(|member| member.path)
+                        .collect(),
+                );
                 Ok(self.outcome.clone())
             })
         }
@@ -892,7 +990,10 @@ mod tests {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 let paths = request.requested_skill_paths;
                 Ok(observation(
-                    &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &paths
+                        .iter()
+                        .map(|member| member.path.as_str())
+                        .collect::<Vec<_>>(),
                 ))
             })
         }
@@ -976,7 +1077,14 @@ mod tests {
                 .map(|path| {
                     (
                         (*path).to_string(),
-                        SkillRevision::GitTreeOid(format!("tree-{path}")),
+                        SkillRevision::GitTreeOid(
+                            if *path == "skills/beta" {
+                                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            } else {
+                                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            }
+                            .into(),
+                        ),
                     )
                 })
                 .collect(),
@@ -1039,7 +1147,7 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn checking_versions_does_not_require_readable_installed_content() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-old"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc"}}}"#;
         let facts = Facts::new(vec![facts(lock)]);
         let directory = facts
             ._root
@@ -1091,7 +1199,7 @@ mod tests {
 
     #[tokio::test]
     async fn absent_canonical_installation_does_not_request_remote_versions() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-old"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc"}}}"#;
         let facts = Facts::new(vec![facts(lock)]);
         let directory = facts._root.path().join(".agents/skills/alpha");
         if directory.exists() {
@@ -1124,7 +1232,7 @@ mod tests {
     #[tokio::test]
     async fn canonical_library_link_does_not_use_a_stale_direct_installation_record() {
         use crate::application::skill_libraries::{LibraryCatalog, LibraryId};
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-old"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc"}}}"#;
         let facts = Facts::new(vec![facts(lock)]);
         let library_root = facts._root.path().join("library-storage");
         let libraries = test_libraries(&library_root);
@@ -1207,8 +1315,8 @@ mod tests {
                 })
             }
         }
-        let lock = r#"{"skills":{
-            "alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"old"},
+        let lock = r#"{"version":3,"skills":{
+            "alpha":{"source":"owner/repo","sourceType":"github","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc"},
             "site":{"source":"example.com","sourceType":"well-known","sourceBaseUrl":"https://example.com/docs","skillPath":"site","wellKnownDigest":"sha256:old"}
         }}"#;
         let service = UpdateCheckService::new(
@@ -1252,21 +1360,27 @@ mod tests {
         let prepared = prepare_update_checks(vec![
             (
                 "toolkit".to_string(),
-                RecordProjection::Available(NormalizedUpdateMetadata {
+                RecordProjection::Available(Box::new(NormalizedUpdateMetadata {
+                    record_context: crate::core::InstallationRecordContext::new(
+                        crate::core::ContentBaselineFormat::LibraryLegacy,
+                    ),
                     source: "owner/repo".to_string(),
                     source_type: "github".to_string(),
                     source_url: Some("https://github.com/owner/repo".to_string()),
                     ref_name: Some("main".to_string()),
                     ref_kind: None,
                     skill_path: Some("skills/toolkit".to_string()),
-                    remote_hash: Some("old-hash".to_string()),
+                    remote_hash: Some("cccccccccccccccccccccccccccccccccccccccc".to_string()),
                     computed_hash: None,
                     well_known_digest: None,
-                }),
+                })),
             ),
             (
                 "legacy".to_string(),
-                RecordProjection::Available(NormalizedUpdateMetadata {
+                RecordProjection::Available(Box::new(NormalizedUpdateMetadata {
+                    record_context: crate::core::InstallationRecordContext::new(
+                        crate::core::ContentBaselineFormat::LibraryLegacy,
+                    ),
                     source: "owner/repo".to_string(),
                     source_type: "github".to_string(),
                     source_url: Some("https://github.com/owner/repo".to_string()),
@@ -1276,7 +1390,7 @@ mod tests {
                     remote_hash: None,
                     computed_hash: None,
                     well_known_digest: None,
-                }),
+                })),
             ),
         ]);
 
@@ -1293,7 +1407,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_selection_unions_same_source_paths_into_one_detection() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha/SKILL.md","skillFolderHash":"tree-skills/alpha"},"beta":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/beta","skillFolderHash":"tree-skills/beta"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha/SKILL.md","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"beta":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/beta","skillFolderHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/alpha", "skills/beta"]),
@@ -1323,7 +1437,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_baseline_does_not_turn_a_successful_check_into_a_request_failure() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-skills/alpha"},"legacy":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/legacy"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"legacy":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/legacy"}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/alpha"]),
@@ -1356,7 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn selected_uninterpretable_records_remain_but_absent_installations_are_excluded() {
-        let lock = r#"{"skills":{"available":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/available","skillFolderHash":"tree-available"},"broken":{"source":42}}}"#;
+        let lock = r#"{"version":3,"skills":{"available":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/available","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc"},"broken":{"source":42}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/available"]),
@@ -1393,7 +1507,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_sources_produce_not_completed_outcome() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-skills/alpha"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: EvidenceDetectionOutcome::Failed(EvidenceDetectionFailure::network("offline")),
@@ -1442,7 +1556,7 @@ mod tests {
 
     #[tokio::test]
     async fn skill_selection_checks_only_the_selected_source_group() {
-        let lock = r#"{"skills":{"alpha":{"source":"owner/alpha","sourceType":"github","sourceUrl":"https://github.com/owner/alpha","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-skills/alpha"},"beta":{"source":"owner/beta","sourceType":"github","sourceUrl":"https://github.com/owner/beta","ref":"main","skillPath":"skills/beta","skillFolderHash":"tree-skills/beta"}}}"#;
+        let lock = r#"{"version":3,"skills":{"alpha":{"source":"owner/alpha","sourceType":"github","sourceUrl":"https://github.com/owner/alpha","ref":"main","skillPath":"skills/alpha","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"beta":{"source":"owner/beta","sourceType":"github","sourceUrl":"https://github.com/owner/beta","ref":"main","skillPath":"skills/beta","skillFolderHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/alpha"]),
@@ -1470,17 +1584,98 @@ mod tests {
     }
 
     #[test]
+    fn content_comparison_respects_installation_format() {
+        use crate::core::ContentBaselineFormat::*;
+        const LEGACY: &str = "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7";
+        const PORTABLE: &str = "238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8";
+        const CHANGED: &str = "91013a2ac19962f94885df999f036a0af9a3dd4af7c62b45f397ae964a4b5c35";
+        let evidence = EvidenceCheckResult {
+            evidence: Some(crate::application::source_evidence::RemoteEvidenceEntry {
+                location_catalog: None,
+                checked_at_epoch_ms: 1,
+                expires_at_epoch_ms: 100,
+                snapshot_id: crate::application::source_evidence::RemoteSnapshotId::new(
+                    NormalizedRef::Default,
+                    "HEAD",
+                    "commit",
+                ),
+                provider_validation: None,
+                catalog_complete: false,
+                member_failures: BTreeMap::new(),
+                complete_skill_path_catalog: BTreeSet::from(["alpha".into()]),
+                skill_revisions: BTreeMap::from([(
+                    "alpha".into(),
+                    SkillRevision::original_content("alpha", LEGACY, PORTABLE),
+                )]),
+            }),
+            evidence_is_fresh: true,
+            freshness: EvidenceFreshness::Fresh,
+            last_attempt: None,
+        };
+        for (format, baseline, status) in [
+            (
+                GlobalUnspecified,
+                CHANGED,
+                SkillUpdateCheckStatus::UpdateAvailable,
+            ),
+            (GlobalUnspecified, LEGACY, SkillUpdateCheckStatus::UpToDate),
+            (
+                GlobalUnspecified,
+                PORTABLE,
+                SkillUpdateCheckStatus::UpToDate,
+            ),
+            (Project, PORTABLE, SkillUpdateCheckStatus::UpToDate),
+            (Project, LEGACY, SkillUpdateCheckStatus::CannotCheck),
+            (LibraryLegacy, LEGACY, SkillUpdateCheckStatus::UpToDate),
+            (
+                LibraryLegacy,
+                PORTABLE,
+                SkillUpdateCheckStatus::UpdateAvailable,
+            ),
+        ] {
+            let metadata = NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(format.clone()),
+                source: "owner/repo".into(),
+                source_type: "git".into(),
+                source_url: Some("https://git.example.org/owner/repo".into()),
+                ref_name: None,
+                ref_kind: None,
+                skill_path: Some("alpha".into()),
+                computed_hash: Some(baseline.into()),
+                remote_hash: None,
+                well_known_digest: None,
+            };
+            let result = info_from_evidence(
+                UpdateCheckSkill {
+                    name: "alpha".into(),
+                    metadata,
+                },
+                &evidence,
+            );
+            assert_eq!(
+                result.has_update,
+                status == SkillUpdateCheckStatus::UpdateAvailable,
+                "{format:?} {baseline}"
+            );
+            assert_eq!(result.status, status);
+        }
+    }
+
+    #[test]
     fn complete_catalog_deletion_sparse_unknown_and_stale_evidence_stay_distinct() {
         let skill = || UpdateCheckSkill {
             name: "alpha".to_string(),
             metadata: NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::LibraryLegacy,
+                ),
                 source: "owner/repo".to_string(),
                 source_type: "github".to_string(),
                 source_url: Some("https://github.com/owner/repo".to_string()),
                 ref_name: Some("main".to_string()),
                 ref_kind: None,
                 skill_path: Some("skills/alpha".to_string()),
-                remote_hash: Some("tree-old".to_string()),
+                remote_hash: Some("cccccccccccccccccccccccccccccccccccccccc".to_string()),
                 computed_hash: None,
                 well_known_digest: None,
             },
@@ -1577,6 +1772,9 @@ mod tests {
         let skill = || UpdateCheckSkill {
             name: "demo".to_string(),
             metadata: NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::LibraryLegacy,
+                ),
                 source: "skills.example.com".to_string(),
                 source_type: "well-known".to_string(),
                 source_url: Some("https://skills.example.com/catalog/index.json".to_string()),
@@ -1645,8 +1843,8 @@ mod tests {
 
     #[tokio::test]
     async fn lock_reread_never_applies_old_source_evidence_to_a_changed_lock() {
-        let initial = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-skills/alpha"}}}"#;
-        let changed = r#"{"skills":{"alpha":{"source":"other/repo","sourceType":"github","sourceUrl":"https://github.com/other/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-skills/alpha"}}}"#;
+        let initial = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
+        let changed = r#"{"version":3,"skills":{"alpha":{"source":"other/repo","sourceType":"github","sourceUrl":"https://github.com/other/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/alpha"]),
@@ -1674,8 +1872,8 @@ mod tests {
 
     #[tokio::test]
     async fn lock_reread_rejects_evidence_when_only_the_owned_record_fact_changes() {
-        let initial = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-old","futureEntry":1}}}"#;
-        let changed = r#"{"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"tree-old","futureEntry":2}}}"#;
+        let initial = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc","futureEntry":1}}}"#;
+        let changed = r#"{"version":3,"skills":{"alpha":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/alpha","skillFolderHash":"cccccccccccccccccccccccccccccccccccccccc","futureEntry":2}}}"#;
         let detector = Arc::new(RecordingDetector {
             requested: Mutex::new(Vec::new()),
             outcome: observation(&["skills/alpha"]),
@@ -1705,12 +1903,12 @@ mod tests {
         let skills = (0..5)
             .map(|index| {
                 format!(
-                    r#""skill-{index}":{{"source":"owner/repo-{index}","sourceType":"github","sourceUrl":"https://github.com/owner/repo-{index}","ref":"main","skillPath":"skills/demo","skillFolderHash":"tree-skills/demo"}}"#
+                    r#""skill-{index}":{{"source":"owner/repo-{index}","sourceType":"github","sourceUrl":"https://github.com/owner/repo-{index}","ref":"main","skillPath":"skills/demo","skillFolderHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
                 )
             })
             .collect::<Vec<_>>()
             .join(",");
-        let lock = format!(r#"{{"skills":{{{skills}}}}}"#);
+        let lock = format!(r#"{{"version":3,"skills":{{{skills}}}}}"#);
         let detector = Arc::new(ConcurrentDetector::new());
         let service = UpdateCheckService::new(
             record_provider(

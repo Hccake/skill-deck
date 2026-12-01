@@ -48,7 +48,7 @@ pub type SkillSelection = BTreeSet<String>;
 pub enum RecordProjection {
     Missing,
     Uninterpretable,
-    Available(NormalizedUpdateMetadata),
+    Available(Box<NormalizedUpdateMetadata>),
 }
 
 impl RecordProjection {
@@ -130,14 +130,29 @@ impl CollectionRecordReader for LockCollectionRecordReader<'_> {
                 .then(|| skills.get(&legacy_key))
                 .flatten();
             let projection = match raw_record.or(legacy_record).cloned() {
-                Some(record) => match normalize_record(self.schema, record, self.project_root) {
-                    Ok(metadata) => RecordProjection::Available(metadata),
-                    Err(_) => RecordProjection::Uninterpretable,
-                },
+                Some(record) => {
+                    let context = crate::core::InstallationRecordContext::from_lock(
+                        self.schema,
+                        if raw_record.is_some() {
+                            &name
+                        } else {
+                            &legacy_key
+                        },
+                        &record,
+                    );
+                    match normalize_record(self.schema, record, self.project_root) {
+                        Ok(mut metadata) => {
+                            metadata.record_context = context;
+                            RecordProjection::Available(Box::new(metadata))
+                        }
+                        Err(_) => RecordProjection::Uninterpretable,
+                    }
+                }
                 None => RecordProjection::Missing,
             };
             let source_record_revision = SourceRecordRevision(stable_digest(&(
-                "lock-source-record-v1",
+                "lock-source-record-v2",
+                self.document.version()?,
                 &name,
                 raw_record,
                 &legacy_key,
@@ -151,7 +166,10 @@ impl CollectionRecordReader for LockCollectionRecordReader<'_> {
         }
         records.sort_by(|left, right| left.skill_name.cmp(&right.skill_name));
         Ok(CollectionRecordSnapshot {
-            document_revision: DocumentRevision(stable_digest(&("lock-document-v1", &document))?),
+            document_revision: DocumentRevision(stable_digest(&(
+                "lock-document-v1",
+                self.document.original_value(),
+            ))?),
             records,
         })
     }
@@ -194,7 +212,7 @@ impl CollectionRecordReader for LibraryCatalogRecordReader<'_> {
                     skill_name: name.clone(),
                     projection: match record {
                         Some(record) => match library_update_metadata(record) {
-                            Ok(metadata) => RecordProjection::Available(metadata),
+                            Ok(metadata) => RecordProjection::Available(Box::new(metadata)),
                             Err(_) => RecordProjection::Uninterpretable,
                         },
                         None => RecordProjection::Missing,
@@ -233,6 +251,9 @@ pub(crate) fn library_update_metadata(
         });
     }
     Ok(NormalizedUpdateMetadata {
+        record_context: crate::core::InstallationRecordContext::new(
+            crate::core::ContentBaselineFormat::LibraryLegacy,
+        ),
         source: source.source.clone(),
         source_type: source.source_type.clone(),
         source_url: source.reacquisition_url.clone(),
@@ -319,6 +340,50 @@ mod tests {
     }
 
     #[test]
+    fn project_extensions_are_part_of_the_record_identity() {
+        let read = |version, extension: serde_json::Value| {
+            let mut record = serde_json::json!({"source":"owner/repo","sourceType":"git","sourceUrl":"https://example.com/repo.git","skillPath":"skills/demo/SKILL.md","computedHash":"a".repeat(64)});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(extension.as_object().unwrap().clone());
+            let lock = LosslessLockDocument::parse(
+                &serde_json::to_vec(
+                    &serde_json::json!({"version":version,"skills":{"demo":record}}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let snapshot = LockCollectionRecordReader::new(
+                &EnvironmentRef::Native,
+                LockSchema::Project,
+                &lock,
+                None,
+            )
+            .load_snapshot(BTreeSet::from(["demo".into()]))
+            .unwrap();
+            let record = snapshot.records.into_iter().next().unwrap();
+            let RecordProjection::Available(metadata) = record.projection else {
+                panic!("expected source metadata")
+            };
+            (
+                record.source_record_revision,
+                metadata.comparison_fingerprint("demo"),
+                crate::core::derive_update_capability(&metadata),
+            )
+        };
+        let plain = read(2, serde_json::json!({}));
+        let committed = read(2, serde_json::json!({"commit":"tracked"}));
+        assert_ne!(plain.0, committed.0);
+        assert_ne!(plain.1, committed.1);
+        assert!(committed.2.can_check_for_updates);
+        assert!(!committed.2.can_run_update);
+        let alias = read(2, serde_json::json!({"skillName":"original"}));
+        assert!(!alias.2.can_check_for_updates);
+        assert!(!alias.2.can_run_update);
+    }
+
+    #[test]
     fn unrelated_lock_entries_change_the_document_but_not_the_selected_skill_revision() {
         let selection = BTreeSet::from(["alpha".to_string()]);
         let initial = LockCollectionRecordReader::new(
@@ -349,11 +414,11 @@ mod tests {
     #[test]
     fn raw_skill_identity_reads_the_legacy_safe_key_and_tracks_both_key_states() {
         let legacy = LosslessLockDocument::parse(
-            br#"{"version":3,"skills":{"ce-review":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"}}}"#,
+            br#"{"version":3,"skills":{"ce-review":{"skillName":"ce:review","source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"}}}"#,
         )
         .unwrap();
         let migrated = LosslessLockDocument::parse(
-            br#"{"version":3,"skills":{"ce:review":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"},"ce-review":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"}}}"#,
+            br#"{"version":3,"skills":{"ce:review":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"},"ce-review":{"skillName":"ce:review","source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","ref":"main","skillPath":"skills/ce-review","skillFolderHash":"tree-old"}}}"#,
         )
         .unwrap();
         let selection = BTreeSet::from(["ce:review".to_string()]);
@@ -379,6 +444,16 @@ mod tests {
         assert_eq!(
             legacy.records[0].projection.metadata().unwrap().source,
             "owner/repo",
+        );
+        assert_eq!(
+            legacy.records[0]
+                .projection
+                .metadata()
+                .unwrap()
+                .record_context
+                .source_alias
+                .as_deref(),
+            Some("ce:review")
         );
         assert_ne!(
             legacy.records[0].source_record_revision,

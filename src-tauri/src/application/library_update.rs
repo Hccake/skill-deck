@@ -706,7 +706,7 @@ mod tests {
                             content_revision: ContentRevision::missing_for_test(),
                             projection:
                                 crate::application::collection_records::RecordProjection::Available(
-                                    metadata(name, "old"),
+                                    Box::new(metadata(name, "old")),
                                 ),
                         }
                     })
@@ -1584,6 +1584,9 @@ mod tests {
 
     fn metadata(name: &str, revision: &str) -> NormalizedUpdateMetadata {
         NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: "https://example.com/repo.git".to_string(),
             source_type: "git".to_string(),
             source_url: Some("https://example.com/repo.git".to_string()),
@@ -1625,6 +1628,7 @@ mod tests {
                     skill_path: format!("skills/{name}"),
                     plugin_name: None,
                     computed_hash: "new".to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some("new".to_string()),
                     well_known: None,
                 },

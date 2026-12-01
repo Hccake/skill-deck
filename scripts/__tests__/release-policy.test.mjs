@@ -162,10 +162,8 @@ test("quality workflow separates portable formatting, static checks, and tests",
   assert.ok(pnpmSetup >= 0, "Rust CLI interoperability tests require pnpm");
   assert.ok(nodeSetup > pnpmSetup, "prepare Node and pnpm before installing the pinned CLI");
   assert.ok(dependencyInstall > nodeSetup && dependencyInstall < rustTests);
-  assert.match(testCommands, /native_update_private_only_cli_installation_in_place[^\n]*--ignored/);
-  assert.match(testCommands, /grep[^\n]*native_update_private_only_cli_installation_in_place/);
-  assert.match(testCommands, /native_eve_update_restores_recorded_missing_installation[^\n]*--ignored/);
-  assert.match(testCommands, /grep[^\n]*native_eve_update_restores_recorded_missing_installation/);
+  assert.match(testCommands, /native_cli_v2_installation_preserves_commit_and_accepts_deck_records[^\n]*--ignored/);
+  assert.match(testCommands, /grep[^\n]*native_cli_v2_installation_preserves_commit_and_accepts_deck_records/);
 
   for (const jobName of ["rust-static", "rust-test"]) {
     const steps = workflow.jobs[jobName].steps;

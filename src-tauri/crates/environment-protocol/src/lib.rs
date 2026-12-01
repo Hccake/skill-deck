@@ -535,6 +535,7 @@ pub struct PayloadReadyResponse {
     pub manifest: PayloadManifest,
     pub total_bytes: u64,
     pub computed_hash: Option<String>,
+    pub portable_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,6 +617,8 @@ pub struct MutationLock {
     pub root_replacements_json: std::collections::BTreeMap<String, Vec<u8>>,
     pub expected_entries_json: std::collections::BTreeMap<String, Option<Vec<u8>>>,
     pub expected_roots_json: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    #[serde(default)]
+    pub project_conversion_json: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

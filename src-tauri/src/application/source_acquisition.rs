@@ -7,7 +7,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use specta::Type;
-use walkdir::WalkDir;
 
 use crate::application::git_transport::GitSourceTransport;
 use crate::application::payload_session::{
@@ -29,9 +28,7 @@ use crate::core::{compute_local_tree_sha, get_owner_repo, CloneProgress, Discove
 use crate::environment::types::EnvironmentRef;
 use crate::error::{AppError, SourceAcquisitionFailureReason};
 use crate::models::{AvailableSkill, ParsedSource, SourceType};
-
-const EXCLUDED_SOURCE_FILES: &[&str] = &["metadata.json"];
-const EXCLUDED_SOURCE_DIRS: &[&str] = &[".git", "__pycache__", "__pypackages__"];
+use environment_engine::source_hash::ContentHashProfile;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -1076,6 +1073,7 @@ impl SelectedPayloadAcquisitionService {
                                         source.descriptor(),
                                         &skill,
                                         acquired.computed_hash,
+                                        acquired.portable_hash,
                                         upstream_revision,
                                         source.well_known_metadata(&skill.skill_name),
                                     );
@@ -1113,7 +1111,6 @@ fn prepare_native_payload(
 ) -> Result<PreparedNativePayload, AppError> {
     let (physical_root, source_root) = verified_native_skill_root(root, skill)?;
     let payload = build_skill_payload(&source_root)?;
-    verify_source_fingerprint(&source_root, skill)?;
     let upstream_revision = requires_git_tree_revision(&source.descriptor().source_type)
         .then(|| compute_local_tree_sha(&physical_root, &skill.relative_path))
         .flatten();
@@ -1121,10 +1118,15 @@ fn prepare_native_payload(
         source.descriptor(),
         skill,
         compute_cli_project_hash(&source_root)?,
+        crate::core::skill_payload::compute_profile_hash_from_payload(
+            &payload,
+            ContentHashProfile::PortableV2,
+        )?,
         upstream_revision,
         source.well_known_metadata(&skill.skill_name),
     );
     metadata.validate()?;
+    verify_source_fingerprint(&source_root, skill)?;
     Ok(PreparedNativePayload { payload, metadata })
 }
 
@@ -1132,6 +1134,7 @@ fn planning_metadata(
     source: &DiscoverySourceDescriptor,
     skill: &DiscoverySkillSnapshot,
     computed_hash: String,
+    portable_hash: String,
     upstream_revision: Option<String>,
     well_known: Option<&WellKnownTrustMetadata>,
 ) -> PayloadPlanningMetadata {
@@ -1154,6 +1157,7 @@ fn planning_metadata(
         skill_path: skill.relative_path.clone(),
         plugin_name: skill.plugin_name.clone(),
         computed_hash,
+        portable_hash,
         upstream_revision,
         well_known,
     }
@@ -1174,75 +1178,14 @@ fn verify_source_fingerprint(
 }
 
 pub fn compute_source_metadata_fingerprint(root: &Path) -> Result<String, AppError> {
-    let physical_root = fs::canonicalize(root)?;
-    let mut records = Vec::new();
-    for entry in WalkDir::new(&physical_root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|entry| !excluded_directory(entry.path(), &physical_root))
-    {
-        let entry = entry.map_err(|error| AppError::Io {
-            message: error.to_string(),
-        })?;
-        if entry.path() == physical_root || excluded_file(entry.path()) {
-            continue;
+    environment_engine::payload::native_source_metadata_fingerprint(root).map_err(|error| {
+        match error {
+            environment_engine::payload::PayloadError::Io(error) => error.into(),
+            error => AppError::Io {
+                message: error.to_string(),
+            },
         }
-        let relative =
-            entry
-                .path()
-                .strip_prefix(&physical_root)
-                .map_err(|error| AppError::UnsafePath {
-                    path: entry.path().to_string_lossy().into_owned(),
-                    reason: error.to_string(),
-                })?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        let kind = if metadata.file_type().is_symlink() {
-            "link"
-        } else if metadata.is_dir() {
-            "directory"
-        } else if metadata.is_file() {
-            "file"
-        } else {
-            "other"
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|value| value.as_nanos())
-            .unwrap_or_default();
-        let link_target = metadata
-            .file_type()
-            .is_symlink()
-            .then(|| fs::read_link(entry.path()))
-            .transpose()?
-            .unwrap_or_default();
-        records.push((
-            normalized_path(relative),
-            kind,
-            metadata.len(),
-            modified,
-            executable_mode(&metadata),
-            normalized_path(&link_target),
-        ));
-    }
-    records.sort();
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"skill-deck-source-metadata-v1\0");
-    for (path, kind, len, modified, mode, link_target) in records {
-        hasher.update(path.as_bytes());
-        hasher.update([0]);
-        hasher.update(kind.as_bytes());
-        hasher.update([0]);
-        hasher.update(len.to_le_bytes());
-        hasher.update(modified.to_le_bytes());
-        hasher.update(mode.to_le_bytes());
-        hasher.update(link_target.as_bytes());
-        hasher.update([0]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    })
 }
 
 fn validate_selected_paths(skill_paths: &[String]) -> Result<(), AppError> {
@@ -1279,38 +1222,6 @@ fn resolve_skill_root(root: &Path, relative_path: &str) -> Result<PathBuf, AppEr
         return Err(AppError::StalePayload);
     }
     Ok(candidate)
-}
-
-fn excluded_directory(path: &Path, root: &Path) -> bool {
-    path != root
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| EXCLUDED_SOURCE_DIRS.contains(&name))
-}
-
-fn excluded_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| EXCLUDED_SOURCE_FILES.contains(&name))
-}
-
-fn normalized_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-#[cfg(unix)]
-fn executable_mode(metadata: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111
-}
-
-#[cfg(not(unix))]
-fn executable_mode(_metadata: &fs::Metadata) -> u32 {
-    0
 }
 
 #[cfg(test)]
@@ -1807,6 +1718,10 @@ mod tests {
                     manifest: payload.manifest(),
                     total_bytes: payload.blobs.values().map(|blob| blob.len() as u64).sum(),
                     computed_hash: compute_cli_project_hash_from_payload(&payload)?,
+                    portable_hash: crate::core::skill_payload::compute_profile_hash_from_payload(
+                        &payload,
+                        ContentHashProfile::PortableV2,
+                    )?,
                 };
                 self.payloads
                     .lock()
@@ -1951,6 +1866,7 @@ mod tests {
                 source_metadata_fingerprint: "fingerprint".to_string(),
             },
             "payload-sha256".to_string(),
+            "portable".into(),
             None,
             None,
         );
@@ -1978,13 +1894,14 @@ mod tests {
                 source_metadata_fingerprint: "fingerprint".to_string(),
             },
             "cli-computed-hash".to_string(),
+            "portable".into(),
             None,
             None,
         );
 
         assert_eq!(metadata.computed_hash, "cli-computed-hash");
         assert_eq!(metadata.upstream_revision, None);
-        assert_eq!(metadata.global_skill_folder_hash(), "cli-computed-hash");
+        assert_eq!(metadata.global_skill_folder_hash(), "portable");
     }
 
     #[test]
@@ -2437,6 +2354,120 @@ mod tests {
             discovered[0].relative_path,
             ".agents/skills/demo/nested/SKILL.md"
         );
+    }
+
+    #[tokio::test]
+    async fn native_source_fingerprint_checks_payload_entry_types_at_preparation() {
+        let source = tempdir().unwrap();
+        let root = source.path().join("demo");
+        fs::create_dir_all(root.join("metadata.json")).unwrap();
+        fs::write(root.join("SKILL.md"), valid_skill("demo")).unwrap();
+        let names = [".git", "__pycache__", "__pypackages__"];
+        for name in names {
+            fs::write(root.join(name), b"original").unwrap();
+        }
+        for name in names.into_iter().chain(["metadata.json/ignored"]) {
+            let result = acquire_after_source_edit(source.path(), &root.join(name)).await;
+            if name == "metadata.json/ignored" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::StalePayload)),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn native_source_fingerprint_tracks_directory_link_projection() {
+        let source = tempdir().unwrap();
+        let root = source.path().join("demo");
+        let excluded = root.join("metadata.json");
+        fs::create_dir_all(&excluded).unwrap();
+        fs::write(root.join("SKILL.md"), valid_skill("demo")).unwrap();
+        let guide = excluded.join("guide.md");
+        fs::write(&guide, b"original").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&excluded, root.join("docs")).unwrap();
+        #[cfg(windows)]
+        junction::create(&excluded, root.join("docs")).unwrap();
+        let result = acquire_after_source_edit(source.path(), &guide).await;
+        assert!(matches!(result, Err(AppError::StalePayload)), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_source_fingerprint_tracks_file_link_projection() {
+        let source = tempdir().unwrap();
+        let root = source.path().join("demo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("SKILL.md"), valid_skill("demo")).unwrap();
+        let excluded = root.join("metadata.json");
+        fs::write(&excluded, b"original").unwrap();
+        std::os::unix::fs::symlink(&excluded, root.join("guide.md")).unwrap();
+        let result = acquire_after_source_edit(source.path(), &excluded).await;
+        assert!(matches!(result, Err(AppError::StalePayload)), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_source_fingerprint_defers_unsafe_links_to_payload_preparation() {
+        let source = tempdir().unwrap();
+        let root = source.path().join("demo");
+        fs::create_dir(&root).unwrap();
+        let outside = source.path().join("outside");
+        fs::write(&outside, b"original").unwrap();
+        for target in [&root, &outside] {
+            let link = root.join("linked");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let observed = compute_source_metadata_fingerprint(&root).unwrap();
+            fs::write(&outside, b"outside change").unwrap();
+            assert_eq!(
+                observed,
+                compute_source_metadata_fingerprint(&root).unwrap()
+            );
+            assert!(matches!(
+                build_skill_payload(&root),
+                Err(AppError::UnsafeSourceLink { .. })
+            ));
+            fs::remove_file(link).unwrap();
+            fs::write(&outside, b"original").unwrap();
+        }
+    }
+
+    async fn acquire_after_source_edit(
+        source: &Path,
+        edited: &Path,
+    ) -> Result<Vec<AcquiredPayloadHandle>, AppError> {
+        let manager = Arc::new(PayloadSessionManager::in_memory(
+            PayloadSessionLimits {
+                ttl_ms: 60_000,
+                max_sessions: 8,
+                max_bytes: 1024 * 1024,
+            },
+            || 1_000,
+        ));
+        let observed = SourceDiscoveryService::with_git_transport(
+            manager.clone(),
+            Arc::new(crate::application::git_transport::UnavailableGitSourceTransport),
+        )
+        .discover_with_selection(
+            EnvironmentRef::Native,
+            source.to_string_lossy().into_owned(),
+            SourceSelectionIntent::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        fs::write(edited, b"changed after discovery").unwrap();
+        SelectedPayloadAcquisitionService::new(manager)
+            .acquire(AcquireSelectedPayloadsRequest {
+                discovery_session: observed.discovery_session,
+                skill_paths: vec!["demo/SKILL.md".into()],
+            })
+            .await
     }
 
     #[tokio::test]

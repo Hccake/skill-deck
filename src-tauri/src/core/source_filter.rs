@@ -152,6 +152,9 @@ mod tests {
 
     fn metadata(url: &str) -> NormalizedUpdateMetadata {
         NormalizedUpdateMetadata {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::LibraryLegacy,
+            ),
             source: url.into(),
             source_url: Some(url.into()),
             source_type: "git".into(),

@@ -41,6 +41,7 @@ pub enum UpdateCapabilityReasonCode {
     MissingRemoteHash,
     MissingSource,
     UnsupportedSource,
+    UnsupportedInstallationMetadata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -60,6 +61,8 @@ pub enum UpdateCheckReasonCode {
     MissingRemoteHash,
     MissingSource,
     UnsupportedSource,
+    UnsupportedInstallationMetadata,
+    InconsistentContentBaseline,
     UpstreamUnavailable,
     DeletedUpstream,
 }
@@ -218,6 +221,9 @@ pub fn derive_update_capability_from_metadata(
     capability.reason = match core.reason.as_deref() {
         None => None,
         Some("missing-remote-hash") => Some(UpdateCapabilityReasonCode::MissingRemoteHash),
+        Some("unsupportedInstallationMetadata") => {
+            Some(UpdateCapabilityReasonCode::UnsupportedInstallationMetadata)
+        }
         Some("missing-source") => Some(UpdateCapabilityReasonCode::MissingSource),
         Some(_)
             if metadata.source.is_empty()
@@ -1311,6 +1317,9 @@ mod tests {
     fn missing_source_metadata_is_not_reported_as_an_unsupported_provider() {
         let capability =
             derive_update_capability_from_metadata(&crate::core::NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::LibraryLegacy,
+                ),
                 source: String::new(),
                 source_type: "github".to_string(),
                 source_url: None,
@@ -1635,6 +1644,7 @@ mod tests {
             skill_path: format!("skills/{skill_name}"),
             plugin_name: None,
             computed_hash: format!("computed-{skill_name}"),
+            portable_hash: "portable-content".into(),
             upstream_revision: Some(format!("tree-{skill_name}")),
             well_known: None,
         }
@@ -1670,6 +1680,9 @@ mod tests {
 
     fn locked_update_skill(name: &str, source_url: &str) -> LockedUpdateSkill {
         LockedUpdateSkill {
+            record_context: crate::core::InstallationRecordContext::new(
+                crate::core::ContentBaselineFormat::Project,
+            ),
             name: name.to_string(),
             lock_key: name.to_string(),
             source: "owner/repo".to_string(),

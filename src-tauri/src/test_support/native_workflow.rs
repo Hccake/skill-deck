@@ -586,7 +586,7 @@ async fn run_native_workflow_integration() -> Result<(), AppError> {
     write_json(
         &target_project.join("skills-lock.json"),
         &json!({
-            "version": 1,
+            "version": 2,
             "targetFutureRoot": "keep",
             "skills": {
                 "demo": {
@@ -609,6 +609,7 @@ async fn run_native_workflow_integration() -> Result<(), AppError> {
             global_lock_path,
             environment_variables: BTreeMap::new(),
         },
+        update_library_repository(root),
     );
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     let payloads = Arc::new(PayloadSessionManager::in_memory(
@@ -641,7 +642,8 @@ async fn run_native_workflow_integration() -> Result<(), AppError> {
 
     let source_v2 = root.join("payload-v2/demo");
     let payload_v2 = create_payload(&source_v2, "v2")?;
-    let expected_copy_hash = compute_cli_project_hash_from_payload(&payload_v2)?;
+    // CLI 264925d 的 hashSkillFiles 对 create_payload("v2") 四个文件的结果。
+    let expected_copy_hash = "a3b271cb70cc2a5ecfe49bd15d5c3c34a37f5c212764c543669a6c830960db35";
     let discovery_v2 = payloads
         .discover(EnvironmentRef::Native, "source-v2")
         .await?;
@@ -710,7 +712,7 @@ async fn run_native_workflow_integration() -> Result<(), AppError> {
     assert!(source_project.join("agent/skills/demo").is_dir());
     assert_lock_fields(
         &source_project.join("skills-lock.json"),
-        "computed-v1",
+        "portable-content",
         "remote-v1",
     )?;
     assert_eq!(
@@ -785,7 +787,7 @@ async fn run_native_workflow_integration() -> Result<(), AppError> {
     assert!(source_project.join("agent/skills/demo").is_dir());
     assert_lock_fields(
         &source_project.join("skills-lock.json"),
-        "computed-v2",
+        "portable-content",
         "remote-v2",
     )?;
 
@@ -1296,6 +1298,7 @@ fn metadata(computed_hash: &str, remote_hash: &str) -> PayloadPlanningMetadata {
         skill_path: "skills/demo".to_string(),
         plugin_name: Some("integration".to_string()),
         computed_hash: computed_hash.to_string(),
+        portable_hash: "portable-content".into(),
         upstream_revision: Some(remote_hash.to_string()),
         well_known: None,
     }
@@ -1532,6 +1535,7 @@ async fn run_native_scope_version_election_workflow_at(
             global_lock_path,
             environment_variables: BTreeMap::new(),
         },
+        update_library_repository(root),
     );
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     let payloads = Arc::new(PayloadSessionManager::in_memory(
@@ -2026,8 +2030,10 @@ async fn direct_download_commits_source_record_only_for_successful_installations
                 .expect("archive entry");
             std::io::Write::write_all(
                 &mut archive,
-                format!("---\nname: {skill}\ndescription: Direct {skill}\n---\n# {skill}\n")
-                    .as_bytes(),
+                format!(
+                    "---\r\nname: {skill}\r\ndescription: Direct {skill}\r\n---\r\n# {skill}\r\n"
+                )
+                .as_bytes(),
             )
             .expect("archive content");
         }
@@ -2064,6 +2070,7 @@ async fn direct_download_commits_source_record_only_for_successful_installations
             global_lock_path,
             environment_variables: BTreeMap::new(),
         },
+        update_library_repository(temp.path()),
     );
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     let payloads = Arc::new(PayloadSessionManager::in_memory(
@@ -2200,9 +2207,19 @@ async fn direct_download_commits_source_record_only_for_successful_installations
         serde_json::from_slice(&fs::read(project_path.join("skills-lock.json")).unwrap()).unwrap();
     assert_eq!(lock["skills"]["alpha"]["sourceType"], "download");
     assert_eq!(lock["skills"]["alpha"]["sourceUrl"], request.source);
-    assert!(lock["skills"]["alpha"]["computedHash"]
-        .as_str()
-        .is_some_and(|hash| hash.len() == 64));
+    assert_eq!(lock["version"], 2);
+    // skills CLI 264925d 的 hashSkillFiles 对上述 CRLF 文件的结果。
+    assert_eq!(
+        lock["skills"]["alpha"]["computedHash"],
+        "57ab9a18d1833a7d03894735f39c28664d01f8ffb7f545bce7598895ddf87104"
+    );
+    let reopened = ScopePlanningSnapshotSource::snapshot(&facts, &request.context)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.lock_document.entry_snapshot("alpha").value(),
+        Some(&lock["skills"]["alpha"])
+    );
     assert!(lock["skills"].get("beta").is_none());
     assert_no_staging_leaks(temp.path()).unwrap();
     assert_recovery_graph_is_empty(&recovery_root).unwrap();
@@ -2442,6 +2459,7 @@ mod update_lifecycle {
                     global_lock_path,
                     environment_variables: BTreeMap::new(),
                 },
+                update_library_repository(root.path()),
             );
             let targets = RuntimeTargetFactResolver::new(environments.clone());
             let payloads = Arc::new(PayloadSessionManager::in_memory(
@@ -2486,6 +2504,25 @@ mod update_lifecycle {
                 preview_clone_count: AtomicUsize::new(0),
                 final_hashes: Mutex::new(None),
             }
+        }
+
+        fn install_historical_cli_fixture(&self, name: &str) {
+            let fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("fixtures/project-lock-v1-installations.json"))
+                    .unwrap();
+            let fixture = &fixtures["installations"][name];
+            for (relative, contents) in fixture["files"].as_object().unwrap() {
+                let path = relative
+                    .split('/')
+                    .fold(self.project_path.clone(), |path, part| path.join(part));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, contents.as_str().unwrap().as_bytes()).unwrap();
+            }
+            write_json(
+                &self.project_path.join("skills-lock.json"),
+                &fixture["lock"],
+            )
+            .unwrap();
         }
 
         async fn install_with_cli(
@@ -3046,7 +3083,7 @@ mod update_lifecycle {
             );
             assert_eq!(self.clone_count(), before_clones + 1);
             *self.final_hashes.lock().expect("final hashes lock") =
-                Some((self.remote.computed_hash("alpha"), beta_before));
+                Some((self.remote.portable_hash("alpha"), beta_before));
         }
 
         async fn assert_final_lock_and_no_second_check(&self) {
@@ -3070,17 +3107,102 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
-    #[ignore = "requires Node and skills@1.5.23 from pnpm install; run this filter with --ignored"]
-    async fn native_update_private_only_cli_installation_in_place() {
+    #[ignore = "requires Node and pinned skills@1.9.1; run this filter with --ignored"]
+    async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records() {
+        for eve in [false, true] {
+            let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+            if eve {
+                fs::create_dir_all(fixture.project_path.join("agent/subagents/research")).unwrap();
+                write_json(
+                    &fixture.project_path.join("package.json"),
+                    &json!({"dependencies":{"eve":"*"}}),
+                )
+                .unwrap();
+            }
+            let agents = if eve { vec!["eve"] } else { vec!["codebuddy"] };
+            let subagents = if eve { vec!["research"] } else { Vec::new() };
+            fixture
+                .install_with_cli(&["alpha"], &agents, false, &subagents)
+                .await;
+            let initial = read_json(&fixture.project_path.join("skills-lock.json")).unwrap();
+            assert_eq!(initial["version"], 2);
+            let commit = initial["skills"]["alpha"]["commit"].as_str().unwrap();
+            assert_eq!(commit.len(), 40);
+            let facts = ScopePlanningSnapshotSource::snapshot(&fixture.facts, &fixture.context())
+                .await
+                .unwrap();
+            assert_eq!(
+                facts.lock_document.entry_snapshot("alpha").value().unwrap(),
+                &initial["skills"]["alpha"]
+            );
+            let metadata = crate::application::collection_records::LockCollectionRecordReader::new(
+                &EnvironmentRef::Native,
+                crate::core::lossless_lock::LockSchema::Project,
+                &facts.lock_document,
+                None,
+            );
+            use crate::application::collection_records::CollectionRecordReader;
+            let records = metadata.load_snapshot(["alpha".into()].into()).unwrap();
+            let capability = crate::core::derive_update_capability(
+                records.records[0].projection.metadata().unwrap(),
+            );
+            assert!(capability.can_check_for_updates);
+            assert!(
+                !capability.can_run_update,
+                "C02 remains a separate iteration"
+            );
+            let remove = RemoveService::new(
+                fixture.facts.clone(),
+                fixture.targets.clone(),
+                fixture.executor(),
+                Arc::new(EmptyLibraryCandidateSource),
+            );
+            let preview = remove.preview(&fixture.context(), "alpha").await.unwrap();
+            let result = remove
+                .execute(
+                    &RemoveRequest {
+                        token: preview.token,
+                        context: fixture.context(),
+                        skill_name: "alpha".into(),
+                        intent: RemoveIntent::FullSkill,
+                    },
+                    CancellationSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .units
+                    .iter()
+                    .all(|unit| unit.status == MutationUnitStatus::Succeeded),
+                "{result:#?}"
+            );
+            fixture
+                .install_with_cli(&["alpha"], &agents, false, &subagents)
+                .await;
+            let after = read_json(&fixture.project_path.join("skills-lock.json")).unwrap();
+            assert_eq!(after["version"], 2);
+            assert_eq!(
+                after["skills"]["alpha"]["computedHash"],
+                initial["skills"]["alpha"]["computedHash"]
+            );
+            assert_eq!(after["skills"]["alpha"]["commit"], commit);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_update_private_only_historical_cli_installation_in_place() {
         assert_private_cli_update(&["codebuddy"]).await;
         assert_private_cli_update(&["codebuddy", "minimax-code"]).await;
     }
 
     async fn assert_private_cli_update(agents: &[&str]) {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
-        fixture
-            .install_with_cli(&["alpha"], agents, agents.len() > 1, &[])
-            .await;
+        fixture.install_historical_cli_fixture(if agents.len() > 1 {
+            "two-private"
+        } else {
+            "private"
+        });
         let canonical = fixture
             .project_path
             .join(".agents")
@@ -3246,13 +3368,12 @@ mod update_lifecycle {
             read_json(&fixture.project_path.join("skills-lock.json")).expect("updated CLI lock");
         assert_eq!(
             lock["skills"]["alpha"]["computedHash"],
-            fixture.remote.computed_hash("alpha")
+            fixture.remote.portable_hash("alpha")
         );
         assert_no_staging_leaks(fixture._root.path()).expect("no staging leaks");
     }
 
     #[tokio::test]
-    #[ignore = "requires Node and skills@1.5.23 from pnpm install; run this filter with --ignored"]
     async fn native_eve_update_restores_recorded_missing_installation() {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
         let research = fixture
@@ -3269,9 +3390,7 @@ mod update_lifecycle {
             &json!({"dependencies":{"eve":"*"}}),
         )
         .unwrap();
-        fixture
-            .install_with_cli(&["alpha"], &["eve"], false, &["research", "writer"])
-            .await;
+        fixture.install_historical_cli_fixture("eve");
         assert!(!fixture.project_path.join(".agents/skills/alpha").exists());
         assert!(!fs::read_to_string(research.join("SKILL.md"))
             .unwrap()
@@ -3551,6 +3670,75 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_manage_placement_preserves_protected_legacy_key() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let context = fixture.context();
+        let skill = fixture.project_path.join(".agents/skills/ce-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: ce:review\ndescription: review\n---\n",
+        )
+        .unwrap();
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let record = json!({"source":"owner/repo","sourceType":"git","skillPath":"review/SKILL.md","computedHash":"installed","commit":"recorded","skillName":"ce:review"});
+        write_json(
+            &lock_path,
+            &json!({"version":2,"skills":{"ce-review":record}}),
+        )
+        .unwrap();
+        let manage = ManageAgentsService::new(
+            fixture.facts.clone(),
+            ScopeSkillPlacementResolver::new(fixture.targets.clone()),
+            fixture.targets.clone(),
+            fixture.payloads.clone(),
+            InstalledSkillPayloadAcquirer::new(
+                fixture.payloads.clone(),
+                fixture.environments.clone(),
+            ),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let snapshot = manage.selection(&context, "ce:review").await.unwrap();
+        let selection = manage_submission(
+            &snapshot,
+            |option| option.agent_ids.iter().any(|id| id.as_str() == "codebuddy"),
+            InstallMode::Copy,
+        );
+        let preview = ready_manage_preview(
+            manage
+                .preview(&ManageAgentsPreviewRequest {
+                    context: context.clone(),
+                    skill_name: "ce:review".into(),
+                    agent_selection: selection.clone(),
+                })
+                .await
+                .unwrap(),
+        );
+        let result = manage
+            .execute(
+                &ManageAgentsRequest {
+                    token: preview.token,
+                    context,
+                    skill_name: "ce:review".into(),
+                    agent_selection: selection,
+                    confirm_entity_directories: false,
+                    original_payload: preview.original_payload,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        let mut expected = record;
+        expected["installMode"] = json!("copy");
+        assert_eq!(
+            read_json(&lock_path).unwrap()["skills"],
+            json!({"ce-review":expected})
+        );
+    }
+
+    #[tokio::test]
     async fn native_dependency_installation_copy_manage_remove_preserves_package_content() {
         for linked in [false, true] {
             let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
@@ -3715,6 +3903,7 @@ mod update_lifecycle {
             assert_succeeded(&managed.units);
             let mut maintained_record = record.clone();
             maintained_record["installMode"] = json!("copy");
+            maintained_record["computedHash"] = json!("");
             assert_eq!(
                 read_json(&lock_path).unwrap()["skills"]["alpha"],
                 maintained_record
@@ -3864,6 +4053,7 @@ mod update_lifecycle {
                 global_lock_path: fixture._root.path().join("state/global-lock.json"),
                 environment_variables: BTreeMap::new(),
             },
+            update_library_repository(fixture._root.path()),
         );
         for (context, root) in [
             (fixture.context(), fixture.project_path.clone()),
@@ -5543,7 +5733,8 @@ mod update_lifecycle {
         let content = build_skill_payload(&path).unwrap();
         let lock_path = fixture.project_path.join("skills-lock.json");
         let mut lock = read_json(&lock_path).unwrap();
-        lock["skills"]["beta"]["computedHash"] = json!("existing-marker-from-another-algorithm");
+        lock["skills"]["beta"]["computedHash"] =
+            json!("bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7");
         write_json(&lock_path, &lock).unwrap();
         let checked = fixture
             .check_service()
@@ -5577,8 +5768,56 @@ mod update_lifecycle {
         assert_eq!(build_skill_payload(&path).unwrap(), content);
         assert_eq!(
             read_json(&lock_path).unwrap()["skills"]["beta"]["computedHash"],
-            fixture.remote.computed_hash("beta")
+            fixture.remote.portable_hash("beta")
         );
+    }
+
+    #[tokio::test]
+    async fn advanced_git_ref_is_reused_by_the_next_project_preview() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        fixture.check_automatic().await;
+        let second = fixture._root.path().join("second-project");
+        let skill = second.join(".agents/skills/alpha");
+        fs::create_dir_all(&skill).unwrap();
+        fs::copy(
+            fixture.project_path.join(".agents/skills/alpha/SKILL.md"),
+            skill.join("SKILL.md"),
+        )
+        .unwrap();
+        fs::copy(
+            fixture.project_path.join("skills-lock.json"),
+            second.join("skills-lock.json"),
+        )
+        .unwrap();
+        write_json(
+            &fixture._root.path().join("state/projects.json"),
+            &json!({
+                "schemaVersion": 1,
+                "projects": [
+                    project("source", &fixture.project_path, "Source"),
+                    project("second", &second, "Second")
+                ]
+            }),
+        )
+        .unwrap();
+        fixture.publish_change("alpha").await;
+        let before = fixture.clone_count();
+        for context in [fixture.context(), project_context("second")] {
+            let prepared = fixture
+                .update_service()
+                .prepare(
+                    &UpdateRequest {
+                        context,
+                        skill_names: vec!["alpha".into()],
+                    },
+                    CancellationSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prepared.preview.skills.len(), 1, "{:?}", prepared.preview);
+            assert_eq!(fixture.clone_count(), before + 1);
+        }
     }
 
     #[tokio::test]

@@ -642,7 +642,7 @@ struct CatalogCandidate {
     primary: bool,
 }
 
-pub(crate) async fn build_agent_selection_catalog<T: TargetFactResolver>(
+pub(crate) async fn build_agent_selection_catalog<T: TargetFactResolver + ?Sized>(
     context: &SkillLocationRef,
     runtime: &AgentRuntimeSnapshot,
     eve_targets: &[InstallTargetInfo],
@@ -981,7 +981,7 @@ pub(crate) async fn build_agent_selection_catalog<T: TargetFactResolver>(
 }
 
 // 目录分组使用最终目录的物理身份；后续读写仍保留各自的目录入口及链接复核。
-async fn resolve_selection_directories<T: TargetFactResolver>(
+async fn resolve_selection_directories<T: TargetFactResolver + ?Sized>(
     targets: &T,
     context: &SkillLocationRef,
     destinations: &[ResourceLocator],

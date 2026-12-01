@@ -68,6 +68,13 @@ describe('SkillsSection', () => {
     expect(screen.getByTestId('update-summary-slot').textContent).toBe('');
     expect(screen.queryByText('skills.uncheckableUpdateCount')).toBeNull();
   });
+  it('counts a detected update on a protected installation and omits the update action', () => {
+    render(<SkillsSection title="Project" scope="project" updatingSkills={new Map()}
+      skills={[makeSkill('project', { updateStatus: 'updateAvailable', canRunUpdate: false, updateReason: 'unsupportedInstallationMetadata' })]}
+      onSkillClick={vi.fn()} onPrepareUpdate={vi.fn(async () => true)} onDelete={vi.fn()} onAdd={vi.fn()} />);
+    expect(screen.getByTestId('update-summary-slot').textContent).toContain('1 skills.update');
+    expect(screen.queryByRole('button', { name: 'skills.updateAll' })).toBeNull();
+  });
   beforeEach(() => {
     useMutationStore.setState({ activeMutation: null, cancelling: false, loading: false });
   });
@@ -198,6 +205,19 @@ describe('SkillsSection', () => {
 
     expect(screen.getByText('skills.upToDate')).toBeTruthy();
     expect(screen.getByText('skills.checking')).toBeTruthy();
+  });
+
+  it('keeps an inconsistent project baseline out of the up-to-date summary after a failed refresh', () => {
+    const installed = makeSkill('project', { hasUpdate: false, updateStatus: 'cannotCheck', updateReason: 'inconsistentContentBaseline' });
+    const props = {
+      title: 'Project', scope: 'project' as const, skills: [installed], updatingSkills: new Map<string, never>(),
+      hasCommittedComparison: true, onSkillClick: vi.fn(), onPrepareUpdate: vi.fn(async () => true), onDelete: vi.fn(), onAdd: vi.fn(),
+    };
+    const { rerender } = render(<SkillsSection {...props} />);
+    expect(screen.queryByText('skills.upToDate')).toBeNull();
+    rerender(<SkillsSection {...props} skills={[{ ...installed, updateAttempt: { outcome: 'notCompleted', reason: 'upstreamUnavailable' } }]} />);
+    expect(screen.queryByText('skills.upToDate')).toBeNull();
+    expect(screen.getByText('skills.updateCheckIncompleteCount')).toBeTruthy();
   });
 
   it('keeps the committed summary and adds a warning after a failed refresh', () => {

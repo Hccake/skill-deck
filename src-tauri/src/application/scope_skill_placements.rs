@@ -279,16 +279,44 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
     facts: &ScopePlanningSnapshot,
     catalog: &AgentSelectionCatalog,
 ) -> Result<ResolvedScopeSkillPlacements, AppError> {
-    let standard = catalog.standard();
-    if facts.resolved_context.context != *context || catalog.context() != context {
+    if facts.resolved_context.context != *context {
         return Err(AppError::StaleContext);
     }
-    let resolved_identity = InstalledSkillResolver::resolve(skill_name, &facts.lock_document)?;
+    let mut observed = observe_recorded_skill_placements(
+        targets,
+        context,
+        skill_name,
+        &facts.lock_document,
+        catalog,
+    )
+    .await?;
+    observed.placements = observed
+        .placements
+        .protect_dependency_content(skill_name, facts, targets)
+        .await?;
+    Ok(observed)
+}
+
+pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?Sized>(
+    targets: &T,
+    context: &SkillLocationRef,
+    skill_name: &str,
+    document: &crate::core::lossless_lock::LosslessLockDocument,
+    catalog: &AgentSelectionCatalog,
+) -> Result<ResolvedScopeSkillPlacements, AppError> {
+    let standard = catalog.standard();
+    if catalog.context() != context {
+        return Err(AppError::StaleContext);
+    }
+    let resolved_identity = InstalledSkillResolver::resolve(skill_name, document)?;
     let install_dir_name = &resolved_identity.install_dir_name;
     let mut destinations = vec![standard.root.join_child(install_dir_name)];
     let mut placement_ids = vec![DirectoryPlacementId::Standard];
-    let recorded_eve = if facts.lock_schema == crate::core::lossless_lock::LockSchema::Project {
-        recorded_eve_target_ids(skill_name, &facts.lock_document)?
+    let recorded_eve = if matches!(
+        context.scope,
+        crate::environment::types::SkillLocation::Project { .. }
+    ) {
+        recorded_eve_target_ids(skill_name, document)?
     } else {
         None
     };
@@ -361,8 +389,7 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
                 .collect::<Vec<_>>()
         };
         let current = owned(ids);
-        if let Some(records) = facts
-            .lock_document
+        if let Some(records) = document
             .root_snapshot("skills")
             .value()
             .and_then(serde_json::Value::as_object)
@@ -376,7 +403,7 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
                 {
                     continue;
                 }
-                let Some(ids) = recorded_eve_target_ids(name, &facts.lock_document)? else {
+                let Some(ids) = recorded_eve_target_ids(name, document)? else {
                     continue;
                 };
                 if owned(&ids).iter().any(|other| {
@@ -399,9 +426,7 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
     }
     Ok(ResolvedScopeSkillPlacements {
         resolved: resolved_identity,
-        placements: ScopeSkillPlacementSet::new(context.clone(), placement_facts)
-            .protect_dependency_content(skill_name, facts, targets)
-            .await?,
+        placements: ScopeSkillPlacementSet::new(context.clone(), placement_facts),
         additional_observations,
         recorded_eve_targets: recorded_eve,
     })

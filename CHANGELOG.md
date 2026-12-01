@@ -5,6 +5,16 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/spec/v2.0.0.html)。
 
+## [Unreleased]
+
+### Changed
+
+- **兼容新版项目记录** — 支持 skills CLI 的 v2 项目记录，旧项目在下次修改安装记录时自动转换。
+
+### Fixed
+
+- **减少相同内容的更新误报** — 项目和全局安装采用新版内容比较规则，统一处理不同系统的文本换行和文件排序。
+
 ## [1.9.0] - 2026-11-26
 
 ### Added

@@ -513,6 +513,7 @@ mod tests {
 
     fn marker(id: &str) -> RecoveryMarker {
         RecoveryMarker {
+            lock_conversion: None,
             schema_version: RECOVERY_MARKER_SCHEMA_VERSION,
             resource_id: RecoveryResourceId::parse(id).unwrap(),
             kind: RecoveryMarkerKind::InProgress,

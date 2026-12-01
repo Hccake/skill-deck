@@ -82,7 +82,18 @@ pub struct RecoveryMarkerEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct RecoveryLockConversion {
+    pub target: ResourceLocator,
+    pub legacy_target: Option<ResourceLocator>,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct RecoveryMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_conversion: Option<Box<RecoveryLockConversion>>,
     pub schema_version: u32,
     pub resource_id: RecoveryResourceId,
     pub kind: RecoveryMarkerKind,
@@ -157,10 +168,34 @@ pub fn validate_recovery_marker(marker: &RecoveryMarker) -> Result<(), AppError>
             message: "unsupported recovery marker schema".to_string(),
         });
     }
-    if marker.operation_id.is_empty() || marker.unit_id.is_empty() || marker.entries.is_empty() {
+    if marker.operation_id.is_empty()
+        || marker.unit_id.is_empty()
+        || (marker.entries.is_empty() && marker.lock_conversion.is_none())
+    {
         return Err(AppError::ConfigurationCorrupted {
             message: "recovery marker is incomplete".to_string(),
         });
+    }
+    if let Some(conversion) = &marker.lock_conversion {
+        if !same_environment_identity(&conversion.target.environment, &marker.environment)
+            || conversion.legacy_target.as_ref().is_some_and(|target| {
+                !same_environment_identity(&target.environment, &marker.environment)
+            })
+            || conversion
+                .before
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                != Some(1)
+            || conversion
+                .after
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                != Some(2)
+        {
+            return Err(AppError::ConfigurationCorrupted {
+                message: "invalid project conversion recovery record".into(),
+            });
+        }
     }
     if marker.schema_version == RECOVERY_MARKER_SCHEMA_VERSION {
         let Some(subject) = &marker.subject else {

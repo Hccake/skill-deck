@@ -1,0 +1,211 @@
+{
+  "reference": {
+    "commit": "264925dcddcbb32e38a1f159556ff50d377d2915",
+    "node": "v24.18.0",
+    "fileSets": "hashSkillFiles with isExcludedPath",
+    "directories": "computeSkillFolderHash"
+  },
+  "fileSets": [
+    {
+      "name": "empty",
+      "files": [],
+      "expected": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "lf",
+      "files": [
+        ["SKILL.md", "---\nname: alpha\n---\n"]
+      ],
+      "expected": "5be3e60432758adb06b91bf4cd2ff5ee18a316c87d9183de79e0bed23880a566"
+    },
+    {
+      "name": "crlf",
+      "files": [
+        ["SKILL.md", "---\r\nname: alpha\r\n---\r\n"]
+      ],
+      "expected": "5be3e60432758adb06b91bf4cd2ff5ee18a316c87d9183de79e0bed23880a566"
+    },
+    {
+      "name": "byte-normalization-without-nul",
+      "files": [
+        [
+          "raw.txt",
+          [
+            255,
+            13,
+            13,
+            10,
+            128,
+            13,
+            10,
+            13
+          ]
+        ]
+      ],
+      "expected": "89a3a141b6d24190bac54c518d0b06395f07c896f0726e17406391760629a335"
+    },
+    {
+      "name": "nul-binary-with-crlf",
+      "files": [
+        [
+          "a.bin",
+          [
+            13,
+            10,
+            255,
+            0,
+            13,
+            10
+          ]
+        ]
+      ],
+      "expected": "a478bbd30a7e1d32c7046f0c86894e7bbdd49eed5eee8df7e27527129fe6dfa2"
+    },
+    {
+      "name": "nul-binary-with-lf",
+      "files": [
+        [
+          "a.bin",
+          [
+            10,
+            255,
+            0,
+            10
+          ]
+        ]
+      ],
+      "expected": "1688ead50873653ff67c2f5db04afade51c5b23bd74a2b60e11edd1fe2bb99b8"
+    },
+    {
+      "name": "sort-by-utf8-bytes",
+      "files": [
+        ["scripts/中.txt", "han"],
+        ["scripts/a.txt", "lower"],
+        ["scripts/😀.txt", "emoji"],
+        ["scripts/é.txt", "accent"],
+        ["scripts/A.txt", "upper"],
+        ["scripts/.txt", "private use"],
+        ["SKILL.md", "demo"]
+      ],
+      "expected": "09c90706a0625f3d532ff415eac5faada9179aae1d4f279f08ec9cf09913b0d6"
+    },
+    {
+      "name": "slash-paths",
+      "files": [
+        ["docs/b.md", "b"],
+        ["docs/a.md", "a"]
+      ],
+      "expected": "cf7c07dd8e9fd4ecb7f05e1448dd53505ed498f34264e53061f604ebbd4b8142"
+    },
+    {
+      "name": "backslash-paths",
+      "files": [
+        ["docs\\b.md", "b"],
+        ["docs/a.md", "a"]
+      ],
+      "expected": "cf7c07dd8e9fd4ecb7f05e1448dd53505ed498f34264e53061f604ebbd4b8142"
+    },
+    {
+      "name": "framed-path-a",
+      "files": [
+        ["ab", "c"]
+      ],
+      "expected": "7a4656db1a35d8c77966a2f857d214fd789a65d0f77ea56a4fdae2f8554c305a"
+    },
+    {
+      "name": "framed-path-b",
+      "files": [
+        ["a", "bc"]
+      ],
+      "expected": "e1cf9898d1e966a32f8611f05aa624936397e7ac6b6ccd73eaa62dab582c747f"
+    },
+    {
+      "name": "framed-empty-file-a",
+      "files": [
+        ["a", "x"],
+        ["b", ""]
+      ],
+      "expected": "67d356ddc4738efafeb23de943b29a7a9506589e3b0698523eb1cc88cbc7b7b5"
+    },
+    {
+      "name": "framed-empty-file-b",
+      "files": [
+        ["a", "xb"]
+      ],
+      "expected": "7f96b0e9714be59667aaea86b0f15621fc051c4cf72fe22afe839439e3664528"
+    },
+    {
+      "name": "filter-path-components",
+      "files": [
+        ["SKILL.md", "demo"],
+        ["metadata.json", "excluded"],
+        ["nested\\metadata.json\\hidden", "excluded"],
+        [".git/config", "excluded"],
+        ["nested\\__pycache__\\a.pyc", "excluded"],
+        ["nested/__pypackages__/a", "excluded"],
+        ["node_modules/pkg/index.js", "included"],
+        [".gitignore", "included"],
+        ["nested/.git", "included"],
+        ["nested/__pycache__", "included"],
+        ["Metadata.json", "included"]
+      ],
+      "expected": "e430565128c8e101db2a39eb028c8a5775fa2370a0bed25fb6d14d54357aea15"
+    }
+  ],
+  "directories": [
+    {
+      "name": "directory-filtering",
+      "files": [
+        ["SKILL.md", "demo\r\n"],
+        ["metadata.json", "excluded"],
+        ["nested/metadata.json/content", "excluded"],
+        [".git/config", "excluded"],
+        ["nested/__pycache__/a.pyc", "excluded"],
+        ["__pypackages__/pkg/index", "excluded"],
+        ["node_modules/pkg/index.js", "included"],
+        ["nested/.git", "included"],
+        ["__pycache__", "included"],
+        [".gitignore", "included"]
+      ],
+      "expected": "72ea5ead88aa10b6eb5d0e6e508045fdcaf0b0b290ccec84ba4396f8ca680951"
+    },
+    {
+      "name": "internal-directory-links",
+      "files": [
+        ["SKILL.md", "demo\r\n"],
+        ["docs/body.md", "body\n"],
+        ["docs/__pycache__/skip", "excluded"]
+      ],
+      "links": [
+        ["alias-a", "docs"],
+        ["alias-b", "docs"],
+        ["docs/loop", ".."],
+        ["escape", "../skill-other"],
+        ["__pycache__", "docs"]
+      ],
+      "outside": [
+        ["skill-other/outside.md", "excluded"]
+      ],
+      "expected": "2b03a5c31433e1fd8f3dce29af546526fde0f2fea0d6d5c1bc46b4b5f00ee8f4"
+    },
+    {
+      "name": "internal-file-links",
+      "files": [
+        ["SKILL.md", "demo\r\n"],
+        ["docs/body.md", "body\r\n"]
+      ],
+      "links": [
+        ["alias.md", "docs/body.md"],
+        ["alias-of-alias.md", "alias.md"],
+        ["metadata.json", "docs/body.md"],
+        ["escaped.md", "../skill-other/outside.md"],
+        ["broken.md", "missing.md"],
+        ["cycle.md", "cycle.md"]
+      ],
+      "outside": [
+        ["skill-other/outside.md", "excluded"]
+      ],
+      "expected": "305f66f8b26ad2841177c87907630e1b60c69d21b27d9ce94a214e016dcb29ad"
+    }
+  ]
+}

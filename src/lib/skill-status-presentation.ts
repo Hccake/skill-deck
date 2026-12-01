@@ -51,8 +51,10 @@ function isTransientCheckError(error: AppError): boolean {
 export function skillStatusPresentation(skill: SkillStatusInput, check?: SkillUpdateInfo) {
   const reason = check?.reason ?? skill.updateReason ?? skill.updateCapability?.reason;
   const canRunUpdate = check?.capability.canRunUpdate ?? skill.canRunUpdate ?? skill.updateCapability?.canRunUpdate;
+  const canCheckForUpdates = check?.capability.canCheckForUpdates ?? skill.canCheckForUpdates ?? skill.updateCapability?.canCheckForUpdates;
+  const protectedRecord = reason === 'unsupportedInstallationMetadata' || check?.capability.reason === 'unsupportedInstallationMetadata' || skill.updateReason === 'unsupportedInstallationMetadata';
   const sourceIncomplete = reason === 'missingSource' || reason === 'missing-skill-path' || reason === 'missing-source';
-  if ((skill.sourceType === 'download' && canRunUpdate !== true && !sourceIncomplete) || reason === 'download-source') {
+  if ((skill.sourceType === 'download' && canRunUpdate !== true && !sourceIncomplete && !protectedRecord) || reason === 'download-source') {
     const sourceLabel = skill.source?.trim() || null;
     return { local: false, packageSource: false, sourceLabel,
       sourceLabelKey: sourceLabel ? null : 'skills.filter.downloadSource',
@@ -90,11 +92,14 @@ export function skillStatusPresentation(skill: SkillStatusInput, check?: SkillUp
     }
   }
 
-  const sourceHintKey = local ? null
+  const sourceHintKey = protectedRecord
+    ? canCheckForUpdates === false ? 'skills.updateHint.checkAndUpdateUnavailable' : 'skills.updateHint.unsupportedInstallationMetadata'
+    : local ? null
+    : reason === 'inconsistentContentBaseline' ? 'skills.updateHint.inconsistentContentBaseline'
     : reason === 'missingRemoteHash' || reason === 'missing-remote-hash'
       ? canRunUpdate ? 'skills.updateHint.missingRemoteHashCanUpdate' : 'skills.updateHint.missingRemoteHash'
     : reason === 'unsupportedSource' || reason === 'unsupported-source-type' ? 'skills.updateHint.unsupportedSource'
     : null;
-  const reacquire = canRunUpdate === true && (reason === 'missingRemoteHash' || reason === 'missing-remote-hash');
+  const reacquire = canRunUpdate === true && (reason === 'inconsistentContentBaseline' || reason === 'missingRemoteHash' || reason === 'missing-remote-hash');
   return { local, packageSource, sourceLabel, sourceLabelKey: null, available, reacquire, notice, sourceHintKey };
 }

@@ -73,6 +73,10 @@ impl InstalledSkillPayloadAcquirer {
                 )?;
                 let computed_hash =
                     crate::core::skill_payload::compute_cli_project_hash_from_payload(&payload)?;
+                let portable_hash = crate::core::skill_payload::compute_profile_hash_from_payload(
+                    &payload,
+                    environment_engine::source_hash::ContentHashProfile::PortableV2,
+                )?;
                 let discovery = self
                     .payloads
                     .discover(EnvironmentRef::Native, source_fingerprint)
@@ -82,7 +86,7 @@ impl InstalledSkillPayloadAcquirer {
                         &discovery,
                         skill_name,
                         payload,
-                        installed_metadata(skill_name, computed_hash)?,
+                        installed_metadata(skill_name, computed_hash, portable_hash)?,
                     )
                     .await
             }
@@ -148,8 +152,11 @@ impl InstalledSkillPayloadAcquirer {
                                 })
                                 .and_then(crate::core::skill::parse_skill_md_content);
                             validate_format(&skill_name, frontmatter, &standard_path)?;
-                            let planning_metadata =
-                                installed_metadata(&skill_name, acquired.computed_hash)?;
+                            let planning_metadata = installed_metadata(
+                                &skill_name,
+                                acquired.computed_hash,
+                                acquired.portable_hash,
+                            )?;
                             planning_metadata.validate()?;
                             Ok(StoredPayload {
                                 manifest: acquired.manifest,
@@ -231,6 +238,7 @@ fn validate_standard(
 fn installed_metadata(
     skill_name: &str,
     computed_hash: String,
+    portable_hash: String,
 ) -> Result<PayloadPlanningMetadata, AppError> {
     Ok(PayloadPlanningMetadata {
         skill_name: skill_name.to_string(),
@@ -243,6 +251,7 @@ fn installed_metadata(
         skill_path: skill_name.to_string(),
         plugin_name: None,
         computed_hash,
+        portable_hash,
         upstream_revision: None,
         well_known: None,
     })
@@ -296,7 +305,8 @@ mod tests {
 
     #[test]
     fn installed_payload_metadata_uses_the_resolved_install_directory() {
-        let metadata = installed_metadata("ce:review", "computed".to_string()).unwrap();
+        let metadata =
+            installed_metadata("ce:review", "computed".into(), "portable".into()).unwrap();
 
         assert_eq!(metadata.install_dir_name, "ce-review");
     }

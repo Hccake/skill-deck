@@ -178,7 +178,7 @@ where
         let lock_mutation = (remove_canonical && snapshot.resolved.lock_entry_exists).then(|| {
             PreparedLockMutation {
                 target: facts.resolved_context.lock.clone(),
-                legacy_target: None,
+                legacy_target: facts.resolved_context.legacy_project_lock(),
                 schema: facts.lock_schema,
                 entry: LockEntryMutation::Remove {
                     key: lock_key.clone(),
@@ -374,6 +374,7 @@ fn remove_preview(
         .map(|directory| directory.fact().key.clone())
         .collect::<BTreeSet<_>>();
     let observed_state_digest = stable_digest(&(
+        facts.lock_document.version()?,
         &standard.key,
         &standard.fingerprint,
         entries

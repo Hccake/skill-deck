@@ -102,7 +102,8 @@ export function mergeUpdateInfo(
     const incomplete = Boolean(update && (update.error || evidence?.error || evidence?.lastAttempt?.failure || (
       update.status === 'cannotCheck' && update.reason === 'upstreamUnavailable'
     ) || ['backingOff', 'coolingDown', 'unavailable'].includes(update.freshness)));
-    const preserve = incomplete && update?.error?.kind !== 'upstreamSkillAmbiguous' && hasCommittedUpdateComparison(before);
+    const preserve = incomplete && update?.error?.kind !== 'upstreamSkillAmbiguous'
+      && (hasCommittedUpdateComparison(before) || before.updateReason === 'inconsistentContentBaseline');
     return {
       ...skill,
       skillPath: update?.skillPath ?? skill.skillPath ?? null,
@@ -135,6 +136,8 @@ const UPDATE_REASON_I18N_KEYS = {
   missingRemoteHash: 'skills.updateReason.missingRemoteHash',
   missingSource: 'skills.updateReason.missingSource',
   unsupportedSource: 'skills.updateReason.unsupportedSource',
+  unsupportedInstallationMetadata: 'skills.updateReason.unsupportedInstallationMetadata',
+  inconsistentContentBaseline: 'skills.updateReason.inconsistentContentBaseline',
   upstreamUnavailable: 'skills.updateReason.upstreamUnavailable',
   deletedUpstream: 'skills.updateReason.deletedUpstream',
 } satisfies Record<UpdateCheckReasonCode, string>;
@@ -143,6 +146,8 @@ const UPDATE_HINT_I18N_KEYS = {
   missingRemoteHash: 'skills.updateHint.missingRemoteHash',
   missingSource: 'skills.updateHint.missingSource',
   unsupportedSource: 'skills.updateHint.unsupportedSource',
+  unsupportedInstallationMetadata: 'skills.updateHint.unsupportedInstallationMetadata',
+  inconsistentContentBaseline: 'skills.updateHint.inconsistentContentBaseline',
   upstreamUnavailable: 'skills.updateHint.upstreamUnavailable',
   deletedUpstream: 'skills.updateHint.deletedUpstream',
 } satisfies Record<UpdateCheckReasonCode, string>;
@@ -273,7 +278,7 @@ export function resolveUpdateStatusLabelI18nKey(
   if (hasIncompleteUpdateCheck(skill)) {
     return 'skills.updateStatusLabel.checkIncomplete';
   }
-  if (skill.hasUpdate === true && skill.canRunUpdate !== false) {
+  if (skill.hasUpdate === true && (skill.canRunUpdate !== false || skill.updateStatus === 'updateAvailable')) {
     return 'skills.updateStatusLabel.available';
   }
   if (skill.updateStatus === 'deletedUpstream' || skill.updateReason === 'deletedUpstream') {
@@ -281,6 +286,9 @@ export function resolveUpdateStatusLabelI18nKey(
   }
   if (skill.updateReason === 'missing-skill-path') {
     return 'skills.updateStatusLabel.needsSourceInfo';
+  }
+  if (skill.updateReason === 'inconsistentContentBaseline') {
+    return 'skills.updateStatusLabel.versionUnknown';
   }
   if (skill.updateReason === 'missingRemoteHash' || skill.updateReason === 'missing-remote-hash') {
     return 'skills.updateStatusLabel.reinstallRequired';
@@ -290,6 +298,9 @@ export function resolveUpdateStatusLabelI18nKey(
   }
   if (skill.updateReason === 'dependency-source') {
     return null;
+  }
+  if (skill.updateReason === 'unsupportedInstallationMetadata') {
+    return skill.canCheckForUpdates ? null : 'skills.updateStatusLabel.versionUnknown';
   }
   if (skill.updateReason === 'unsupported-source-type') {
     return 'skills.updateStatusLabel.autoCheckUnavailable';

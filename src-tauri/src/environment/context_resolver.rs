@@ -43,6 +43,17 @@ pub enum DisplayPathStyle {
 }
 
 impl ResolvedContext {
+    pub fn legacy_project_lock(&self) -> Option<ResourceLocator> {
+        self.project.as_ref().map(|project| {
+            ResourceLocator {
+                environment: self.context.environment.clone(),
+                native_path: project.native_path.clone(),
+            }
+            .join_child(".agents")
+            .join_child(".skill-lock.json")
+        })
+    }
+
     pub fn context_root(&self) -> &str {
         self.project
             .as_ref()

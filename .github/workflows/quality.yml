@@ -217,16 +217,11 @@ jobs:
       - name: Run Rust tests
         shell: bash
         run: cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml 2>&1 | tee ci-diagnostics/test.log
-      - name: Verify CLI private installation updates
+      - name: Verify current CLI interoperability
         shell: bash
         run: |
-          cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml native_update_private_only_cli_installation_in_place -- --ignored --nocapture 2>&1 | tee ci-diagnostics/cli-private-update.log
-          grep -Eq 'test native_workflow_integration_support::update_lifecycle::native_update_private_only_cli_installation_in_place \.\.\. ok' ci-diagnostics/cli-private-update.log
-      - name: Verify CLI Eve directory updates
-        shell: bash
-        run: |
-          cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml native_eve_update_restores_recorded_missing_installation -- --ignored --nocapture 2>&1 | tee ci-diagnostics/cli-eve-update.log
-          grep -Eq 'test native_workflow_integration_support::update_lifecycle::native_eve_update_restores_recorded_missing_installation \.\.\. ok' ci-diagnostics/cli-eve-update.log
+          cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml native_cli_v2_installation_preserves_commit_and_accepts_deck_records -- --ignored --nocapture 2>&1 | tee ci-diagnostics/cli-private-update.log
+          grep -Eq 'test native_workflow_integration_support::update_lifecycle::native_cli_v2_installation_preserves_commit_and_accepts_deck_records \.\.\. ok' ci-diagnostics/cli-private-update.log
       - name: Upload Rust test diagnostics
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

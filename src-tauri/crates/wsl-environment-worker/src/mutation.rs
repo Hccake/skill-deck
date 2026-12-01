@@ -638,7 +638,7 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
     let mutation = engine_lock_mutation(lock)?;
     let applied = engine_lock::apply(current.as_deref(), legacy.as_deref(), &mutation)
         .map_err(WorkerMutationError::Lock)?;
-    write_document_atomic(target, &applied.bytes)?;
+    publish_lock(target, current.as_deref(), mutation.schema, &applied)?;
     Ok(MutationLockReceipt {
         entries_json: applied
             .receipt
@@ -665,9 +665,42 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
     })
 }
 
+fn publish_lock(
+    target: &Path,
+    current: Option<&[u8]>,
+    schema: engine_lock::LockSchema,
+    applied: &engine_lock::AppliedLock,
+) -> Result<(), WorkerMutationError> {
+    if schema == engine_lock::LockSchema::Project {
+        if applied.version == 2 {
+            engine_lock::ensure_regular_target(target)?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        environment_engine::atomic_document::replace_if_unchanged(target, current, &applied.bytes)
+            .map_err(|error| match error.publication {
+                environment_engine::atomic_document::PublicationState::NotPublished => {
+                    WorkerMutationError::Io(std::io::Error::other(error.to_string()))
+                }
+                _ => WorkerMutationError::LockCommitUncertain {
+                    message: error.to_string(),
+                },
+            })?;
+    } else {
+        write_document_atomic(target, &applied.bytes)?;
+    }
+    Ok(())
+}
+
 fn engine_lock_mutation(lock: &MutationLock) -> Result<EngineLockMutation, WorkerMutationError> {
     let parse = |bytes: &[u8]| serde_json::from_slice(bytes).map_err(WorkerMutationError::from);
     Ok(EngineLockMutation {
+        project_conversion: lock
+            .project_conversion_json
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?,
         schema: match lock.schema {
             MutationLockSchema::Global => EngineLockSchema::Global,
             MutationLockSchema::Project => EngineLockSchema::Project,
@@ -946,4 +979,36 @@ fn set_private_file(path: &Path) -> Result<(), std::io::Error> {
 #[cfg(not(unix))]
 fn set_private_file(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
+}
+
+#[cfg(test)]
+mod project_lock_publication_tests {
+    use super::*;
+
+    #[test]
+    fn upgraded_document_survives_publication_of_an_already_prepared_v1_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("skills-lock.json");
+        let v1 = br#"{"version":1,"skills":{}}"#;
+        let v2 = br#"{"version":2,"skills":{"external":{}}}"#;
+        fs::write(&path, v1).unwrap();
+        let mutation = engine_lock::LockMutation {
+            project_conversion: None,
+            schema: engine_lock::LockSchema::Project,
+            entry: engine_lock::EntryMutation::Replace {
+                key: "ours".into(),
+                replacement: serde_json::json!({}),
+            },
+            root_replacements: Default::default(),
+            expected_entries: std::collections::BTreeMap::from([("ours".into(), None)]),
+            expected_roots: std::collections::BTreeMap::from([(
+                "version".into(),
+                Some(serde_json::json!(1)),
+            )]),
+        };
+        let applied = engine_lock::apply(Some(v1), None, &mutation).unwrap();
+        fs::write(&path, v2).unwrap();
+        assert!(publish_lock(&path, Some(v1), mutation.schema, &applied).is_err());
+        assert_eq!(fs::read(&path).unwrap(), v2);
+    }
 }

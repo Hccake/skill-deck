@@ -133,6 +133,7 @@ export function formatAppError(error: AppError, t: TFunction): string {
     case 'unsafeSourceLink':
       return t('addSkill.error.storageUnsupported');
     case 'capabilityUnavailable':
+      if (error.data.capability === 'installedSkillContentWrite' || error.data.capability === 'installedSkillCopy') return t(`mutation.result.errors.${error.data.capability}`);
       if (error.data.capability === 'dependencyContentTarget') return t('mutation.result.errors.dependencyContentTarget', { path: error.data.path });
       if (error.data.capability === 'libraryContentTarget') return t('mutation.result.errors.libraryContentTarget', { path: error.data.path });
       if (error.data.capability === 'installedSkillFormat') return t('mutation.result.errors.installedSkillFormat', { path: error.data.path });

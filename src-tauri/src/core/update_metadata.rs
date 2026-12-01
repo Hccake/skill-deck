@@ -2,7 +2,50 @@ use crate::core::local_lock::LocalSkillLockEntry;
 use crate::core::skill_lock::SkillLockEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum ContentBaselineFormat {
+    GlobalUnspecified,
+    Project,
+    LibraryLegacy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InstallationRecordContext {
+    pub format: ContentBaselineFormat,
+    pub source_alias: Option<String>,
+    pub has_commit: bool,
+}
+
+impl InstallationRecordContext {
+    pub fn new(format: ContentBaselineFormat) -> Self {
+        Self {
+            format,
+            source_alias: None,
+            has_commit: false,
+        }
+    }
+
+    pub fn from_lock(
+        schema: crate::core::lossless_lock::LockSchema,
+        key: &str,
+        entry: &serde_json::Value,
+    ) -> Self {
+        let format = match schema {
+            crate::core::lossless_lock::LockSchema::Global => {
+                ContentBaselineFormat::GlobalUnspecified
+            }
+            crate::core::lossless_lock::LockSchema::Project => ContentBaselineFormat::Project,
+        };
+        Self {
+            format,
+            source_alias: environment_engine::lock::source_alias(key, entry).map(str::to_owned),
+            has_commit: entry.get("commit").is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NormalizedUpdateMetadata {
+    pub record_context: InstallationRecordContext,
     pub source: String,
     pub source_type: String,
     pub source_url: Option<String>,
@@ -16,14 +59,17 @@ pub struct NormalizedUpdateMetadata {
 }
 
 impl NormalizedUpdateMetadata {
-    pub fn comparison_fingerprint(&self) -> String {
+    pub fn comparison_fingerprint(&self, installed_name: &str) -> String {
         use sha2::{Digest, Sha256};
         let value = match crate::core::SourceIdentity::from_metadata(self) {
             Ok(identity) => serde_json::json!([
                 identity.key(),
+                installed_name,
+                self.record_context,
                 self.skill_path
                     .as_deref()
                     .map(crate::core::skill_paths::normalize_skill_folder_path),
+                self.uses_content_baseline(),
                 self.comparison_baseline(),
             ]),
             Err(_) => {
@@ -31,35 +77,59 @@ impl NormalizedUpdateMetadata {
             }
         };
         format!(
-            "comparison-v1:{:x}",
+            "comparison-v3:{:x}",
             Sha256::digest(value.to_string().as_bytes())
         )
     }
 
+    pub fn uses_content_baseline(&self) -> bool {
+        match self.source_type.as_str() {
+            "git" | "gitlab" | "download" => true,
+            "github" => match self.record_context.format {
+                ContentBaselineFormat::GlobalUnspecified => self
+                    .remote_hash
+                    .as_deref()
+                    .is_some_and(crate::core::download_source::valid_content_hash),
+                ContentBaselineFormat::Project | ContentBaselineFormat::LibraryLegacy => self
+                    .remote_hash
+                    .as_deref()
+                    .is_none_or(|hash| !environment_engine::git_ref::is_full_commit(hash)),
+            },
+            _ => false,
+        }
+    }
+
     pub fn comparison_baseline(&self) -> Option<&str> {
         match self.source_type.as_str() {
-            "download" => self
-                .computed_hash
-                .as_deref()
-                .or(self.remote_hash.as_deref())
-                .filter(|value| crate::core::download_source::valid_content_hash(value)),
+            "git" | "gitlab" | "download" => {
+                let hash = match self.record_context.format {
+                    ContentBaselineFormat::Project => self.computed_hash.as_deref(),
+                    _ => self
+                        .computed_hash
+                        .as_deref()
+                        .or(self.remote_hash.as_deref()),
+                };
+                hash.filter(|value| crate::core::download_source::valid_content_hash(value))
+            }
             "well-known" => self
                 .well_known_digest
                 .as_deref()
                 .filter(|value| !value.is_empty()),
+            "github" if self.uses_content_baseline() => {
+                let hash = match self.record_context.format {
+                    ContentBaselineFormat::Project => self.computed_hash.as_deref(),
+                    ContentBaselineFormat::GlobalUnspecified => self.remote_hash.as_deref(),
+                    ContentBaselineFormat::LibraryLegacy => self
+                        .computed_hash
+                        .as_deref()
+                        .or(self.remote_hash.as_deref()),
+                };
+                hash.filter(|hash| crate::core::download_source::valid_content_hash(hash))
+            }
             "github" => self
                 .remote_hash
                 .as_deref()
-                .filter(|value| !value.is_empty()),
-            "git" | "gitlab" => self
-                .computed_hash
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .or_else(|| {
-                    self.remote_hash
-                        .as_deref()
-                        .filter(|value| !value.is_empty())
-                }),
+                .filter(|hash| environment_engine::git_ref::is_full_commit(hash)),
             _ => None,
         }
     }
@@ -206,22 +276,71 @@ mod tests {
     }
 
     #[test]
+    fn project_content_baseline_must_come_from_computed_hash() {
+        let hash = "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7";
+        for provider in ["github", "git", "gitlab", "download"] {
+            assert_eq!(
+                project(provider, "", Some(hash)).comparison_baseline(),
+                None,
+                "{provider}"
+            );
+            assert_eq!(
+                project(provider, hash, None).comparison_baseline(),
+                Some(hash),
+                "{provider}"
+            );
+            assert_eq!(
+                global(provider, hash).comparison_baseline(),
+                Some(hash),
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
     fn provider_and_scope_choose_the_correct_comparison_baseline() {
         let cases = [
-            (global("github", "github-tree"), Some("github-tree")),
-            (global("gitlab", "global-cli-hash"), Some("global-cli-hash")),
-            (global("git", "global-cli-hash"), Some("global-cli-hash")),
             (
-                project("github", "project-local-hash", Some("github-tree")),
-                Some("github-tree"),
+                global("github", "cccccccccccccccccccccccccccccccccccccccc"),
+                Some("cccccccccccccccccccccccccccccccccccccccc"),
             ),
             (
-                project("gitlab", "project-cli-hash", None),
-                Some("project-cli-hash"),
+                global(
+                    "gitlab",
+                    "238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8",
+                ),
+                Some("238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8"),
             ),
             (
-                project("git", "project-cli-hash", None),
-                Some("project-cli-hash"),
+                global(
+                    "git",
+                    "238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8",
+                ),
+                Some("238b1adc1310b2e41679fbbb86a8da976d6b23f1c0370eea35c53422f8b22fc8"),
+            ),
+            (
+                project(
+                    "github",
+                    "project-local-hash",
+                    Some("cccccccccccccccccccccccccccccccccccccccc"),
+                ),
+                Some("cccccccccccccccccccccccccccccccccccccccc"),
+            ),
+            (
+                project(
+                    "gitlab",
+                    "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7",
+                    None,
+                ),
+                Some("bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7"),
+            ),
+            (
+                project(
+                    "git",
+                    "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7",
+                    None,
+                ),
+                Some("bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7"),
             ),
         ];
 
@@ -233,11 +352,21 @@ mod tests {
 
     #[test]
     fn project_generic_git_keeps_computed_hash_out_of_upstream_revision() {
-        let metadata = project("git", "project-cli-hash", None);
+        let metadata = project(
+            "git",
+            "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7",
+            None,
+        );
 
-        assert_eq!(metadata.computed_hash.as_deref(), Some("project-cli-hash"));
+        assert_eq!(
+            metadata.computed_hash.as_deref(),
+            Some("bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7")
+        );
         assert_eq!(metadata.remote_hash, None);
-        assert_eq!(metadata.comparison_baseline(), Some("project-cli-hash"));
+        assert_eq!(
+            metadata.comparison_baseline(),
+            Some("bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7")
+        );
     }
 
     #[test]
@@ -325,6 +454,9 @@ mod tests {
 pub fn normalize_global_lock_entry(entry: &SkillLockEntry) -> NormalizedUpdateMetadata {
     let well_known = is_well_known_source_type(&entry.source_type);
     NormalizedUpdateMetadata {
+        record_context: crate::core::InstallationRecordContext::new(
+            crate::core::ContentBaselineFormat::GlobalUnspecified,
+        ),
         source: entry.source.clone(),
         source_type: entry.source_type.clone(),
         source_url: if entry.source_type == "download" {
@@ -366,6 +498,9 @@ pub fn normalize_global_lock_entry(entry: &SkillLockEntry) -> NormalizedUpdateMe
 pub fn normalize_local_lock_entry(entry: &LocalSkillLockEntry) -> NormalizedUpdateMetadata {
     let well_known = is_well_known_source_type(&entry.source_type);
     NormalizedUpdateMetadata {
+        record_context: crate::core::InstallationRecordContext::new(
+            crate::core::ContentBaselineFormat::Project,
+        ),
         source: entry.source.clone(),
         source_type: entry.source_type.clone(),
         source_url: if entry.source_type == "download" {
@@ -403,6 +538,19 @@ pub fn normalize_local_lock_entry(entry: &LocalSkillLockEntry) -> NormalizedUpda
 }
 
 pub fn derive_update_capability(metadata: &NormalizedUpdateMetadata) -> UpdateCapability {
+    let mut capability = source_capability(metadata);
+    if metadata.record_context.has_commit || metadata.record_context.source_alias.is_some() {
+        capability.can_run_update = false;
+        capability.reason = Some("unsupportedInstallationMetadata".into());
+        if metadata.record_context.source_alias.is_some() {
+            capability.can_check_for_updates = false;
+            capability.can_check_automatically = false;
+        }
+    }
+    capability
+}
+
+fn source_capability(metadata: &NormalizedUpdateMetadata) -> UpdateCapability {
     if metadata.source_type == "download" {
         let can_run_update =
             crate::core::download_source::maintenance_url(metadata.source_url.as_deref()).is_some()

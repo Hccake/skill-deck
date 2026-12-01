@@ -64,22 +64,35 @@ Rust 单元测试使用 `MockRuntime` 构建 Tauri 应用时，测试夹具只�
 
 ### 第三方 CLI 安装兼容
 
-兼容测试使用锁定的 `skills` 开发依赖，通过 Node 执行真实 CLI，在隔离的项目与用户目录中生成文件和 lock。先断言实际安装形态，再由 Skill Deck 的应用流程验证读取、检查、准备、确认和文件结果。CLI 自身执行成功不代表 Skill Deck 已通过兼容验证。
+兼容测试使用锁定的 `skills@1.9.1` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 验证读取、受限操作、移除及 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。
 
-Native 入口集中在 `src-tauri/src/test_support/native_workflow.rs`，覆盖以下场景：
+旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 
-- 单 Agent 默认复制、双 Agent 显式复制；通用目录缺失时原位置更新并保持布局；
-- Eve 记录识别、缺失恢复、差异确认、过期拒绝与单文件阻断；
-- 固定实际复制源、来源歧义、格式校验、关联和移除；
-- 本机目录链接、同项目、父子目录及缺失项目拒绝；
-- 项目实际根、库隔离、外部内容保留、零写入及确认后链接改指；
-- 来源共享准备、通用位置标识与只读链接投影。
+Native 入口集中在 `src-tauri/src/test_support/native_workflow.rs`。旧数据回归覆盖实际位置读取、原位置更新、差异确认、复制、管理 Agent、移除、库归属和必要位置失败时的整项保护。新版真实 CLI 用例 `native_cli_v2_installation_preserves_commit_and_accepts_deck_records` 使用 `#[ignore]` 标明 Node 条件，三平台质量任务准备依赖后显式执行并核对成功测试名。
 
-依赖 Node 和 CLI 的测试使用 `#[ignore]` 标明条件。现有三平台 Rust 测试任务先准备锁定依赖，再单独运行过滤器并核对成功测试名；普通 Cargo 规则测试继续支持不安装 Node 的场景。
+Windows 与真实 WSL 的对应测试见[Unix Shell 与 WSL](#unix-shell-与-wsl)。需要真实 CLI 的用例通过 `SKILL_DECK_TEST_WSL_NODE` 与 `SKILL_DECK_TEST_WSL_CLI` 指定目标发行版中的 Node 和当前固定版本 CLI。历史维护流程使用固定样例；目录观察、内容存储、事务和 lock 提交均经过真实 Worker。
 
-Windows 与真实 WSL 的对应测试见[Unix Shell 与 WSL](#unix-shell-与-wsl)。目标发行版需要可用的 Node 和固定版本 CLI，通过 `SKILL_DECK_TEST_WSL_NODE` 与 `SKILL_DECK_TEST_WSL_CLI` 指定。夹具替换来源获取以控制输入，目录观察、内容存储、读取、事务和 lock 提交使用真实 Worker；不向产品协议增加任意命令接口。
+### 项目格式与内容摘要兼容
 
-多目录和库归属回归还需覆盖：活动及退役库成员、根目录链接、同一物理位置的多个读取者、全部差异保留时不写 lock、准备后目标变化，以及必要位置失败时整项阻断。项目复制另需验证 Windows 挂载、Native/WSL 别名及所属发行版身份。
+项目 v1 读取后在内存中转换为当前模型，普通读取保持磁盘字节不变；用户确认的记录修改将整份文件原子保存为 v2。验证需要同时覆盖匹配、缺失、本地编辑、无效摘要、单项读取失败和不一致副本；单项无法验证只清空该项摘要。普通独立安装、Eve 派生内容和库内容按实际归属区分。
+
+共享哈希固定向量位于 `src-tauri/crates/environment-engine/tests/fixtures/cli-portable-hashes.json`，记录独立 CLI 的生成提交。测试覆盖 UTF-8 路径排序、内容边界、CRLF、含 NUL 的二进制、过滤目录、内部资源链接、取消和读取错误。目录相关规则通过真实 payload 准备入口验证，哈希本身不包含执行位；内容 manifest 继续校验执行权限。
+
+定向入口：
+
+```bash
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p environment-engine --test source_hash
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p environment-engine --test lock
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib historical_conversion_respects
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_planning_and_execute_revisions_share_one_scoped_fact_model
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_installation_preserves_commit_and_accepts_deck_records -- --ignored
+```
+
+提交回归覆盖整份转换、未知字段保留、原 lock 并发变化、多个任务的状态推进、部分成功及恢复记录。转换取样后其他未操作目录的编辑不阻断当前操作；本次实际写入目标继续受原有防覆盖检查保护。复制来源不因读取而升级，复制目标保存 v2。带安装提交或外部别名的记录继续遵守当前维护限制。
+
+全局内容摘要回归分别验证历史双算法比较与新写入的当前算法。库私有记录保持原算法。缓存回归验证同源摘要复用、名称匹配、Environment 隔离、迟到响应及 v2/v3 状态迁移后的等待时间保留。
+
+Windows Native 执行相同转换和维护用例；首个读取与保存流程通过后，运行真实 WSL 用例 `real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit`，校验当前 CLI 安装摘要、历史记录转换及 Worker 原子提交，再扩展其他维护流程。Worker 来自本轮源码。macOS 由质量工作流或实际设备执行相同共享测试及原生流程，其他平台的结果不能替代 macOS 验证。
 
 ### HTTP、时间与外部进程
 
@@ -226,7 +239,7 @@ WSL 写入探测测试确认文件操作结束后才返回超时终态，主进�
 
 | 能力 | 应覆盖的行为 |
 |---|---|
-| 检查范围 | Skills 页检查当前 Scope 的实际直接安装，包括仅存在于 Agent 专用目录的安装；库页使用当前库成员基线；轻量检查不读取完整安装内容清单 |
+| 检查范围 | Skills 页检查当前 Scope 的实际直接安装，包括仅存在于 Agent 专用目录的安装；库页使用当前库成员的安装记录；已转换项目的远端比较不读取完整安装内容；旧格式读取先验证本地内容 |
 | 来源证据 | 等价来源并发请求合并；不完整目录和坏成员保留明确错误；Git 引用与检出一致；Well-known 精确地址的查询参数保留，页面查询参数不传给生成的索引地址 |
 | 内容准备 | 只获取所选成员；已保存路径不受发现深度限制；准备期间逐项隔离失败；实际计划和内容在确认前固定 |
 | 确认与执行 | 执行不重新访问 HTTP 或 Git；普通副本默认选中且可取消，需确认覆盖的副本默认不选；固定位置不能通过伪造选择取消，链接跟随目标；库链接保持独立；必要目标异常阻塞对应 Skill |
@@ -282,8 +295,8 @@ WSL 写入探测测试确认文件操作结束后才返回超时终态，主进�
 | 场景 | 前端应验证的结果 |
 |---|---|
 | 更新预览 | 单项与批量共用完整位置清单；来源失败只说明一次；通用及恢复位置固定选中，副本选择与链接联动一致；状态和安装形态的展示顺序 |
-| 结果合并 | 按成员基线和证据时间合并结果；安装、重装与移除使旧请求失效；部分失败和未执行项可以单独重试 |
-| 检查反馈 | 同一基线下检查失败保留已确认结果；区分网络、认证、来源和限流，自动检查与用户主动检查分别反馈 |
+| 结果合并 | 按成员的安装记录和检查时间合并结果；安装、重装与移除使旧请求失效；部分失败和未执行项可以单独重试 |
+| 检查反馈 | 安装记录未变时检查失败保留已确认结果；区分网络、认证、来源和限流，自动检查与用户主动检查分别反馈 |
 
 ### 详情翻译
 
@@ -449,6 +462,6 @@ SKILL_DECK_E2E_SPEC=source-filter pnpm test:desktop
 
 Windows 设置 `SKILL_DECK_TEST_WSL_DISTRO` 后，显式运行 `real_wsl2_source_hash_matches_cli_reference_vectors` 和 `real_wsl2_download_install_check_and_update_use_native_http_and_worker_storage` 的 `--ignored` 用例，分别验证真实 Worker 哈希以及 Native HTTP、WSL 直接安装和库成员的完整维护链路。库验证在临时 HOME 中运行 Worker，覆盖添加后的项目同步、后续内容更新及链接读取，测试结束后清理隔离目录。这两项用例不依赖 CLI 进程。
 
-`library_download_` 用例验证库的可维护与一次性下载、跨主机许可、同 URL 多成员共用获取、缺基线重新获取和逐成员失败；实际库应用同步新增成员，内容更新保持成员目录、既有链接和应用记录。
+`library_download_` 用例验证库的可维护与一次性下载、跨主机许可、同 URL 多成员共用获取、缺少版本信息时重新获取和逐成员失败；实际库应用同步新增成员，内容更新保持成员目录、既有链接和应用记录。
 
 `SKILL_DECK_E2E_SPEC=download-maintenance pnpm test:desktop` 使用真实向导、直接安装更新弹窗和库页面，在原生窗口中检查四步 footer、批量展开、重要影响可见性、一次性跨主机授权、长域名、取消按钮初始焦点以及库弹窗的宽度、键盘提示和关闭后焦点。夹具只替换输入和命令返回，不执行下载或写入；文件流程由上述后端测试负责。

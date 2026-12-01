@@ -17,8 +17,10 @@ pub fn build_runtime_remove_service(
     registry: Arc<dyn AgentRegistrySnapshotSource>,
     execution: RuntimeExecutionDependencies,
     library_candidates: Arc<dyn LibraryCandidateSource>,
+    libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
 ) -> RuntimeRemoveService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts =
+        RuntimePlanningFactSource::for_current_user(registry, environments.clone(), libraries);
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     let revisions: Arc<dyn RuntimeRevisionSource> = Arc::new(facts.clone());
     let executor = execution.executor(environments, revisions);

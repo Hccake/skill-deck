@@ -1,1 +1,1 @@
-export const COMPATIBLE_CLI_VERSION = "1.5.23";
+export const COMPATIBLE_CLI_VERSION = "1.9.1";

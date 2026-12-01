@@ -19,6 +19,7 @@ pub struct LockCommitReceipt {
 
 #[derive(Debug, Clone)]
 pub struct LockExpectedState {
+    pub project_conversion: Option<environment_engine::lock::ProjectLockConversion>,
     pub entry_snapshots: BTreeMap<String, LockEntrySnapshot>,
     pub root_snapshots: BTreeMap<String, LockRootSnapshot>,
 }
@@ -36,6 +37,7 @@ impl LockExpectedState {
         RS: AsRef<str>,
     {
         Self {
+            project_conversion: document.project_conversion().cloned(),
             entry_snapshots: entries
                 .into_iter()
                 .map(|name| {
@@ -51,11 +53,24 @@ impl LockExpectedState {
                     let snapshot = document.root_snapshot(&field);
                     (field, snapshot)
                 })
+                .chain(std::iter::once((
+                    "version".into(),
+                    document.root_snapshot("version"),
+                )))
                 .collect(),
         }
     }
 
     pub fn advance(&mut self, receipt: &LockCommitReceipt) {
+        if receipt
+            .root_snapshots
+            .get("version")
+            .and_then(|value| value.value())
+            .and_then(Value::as_u64)
+            == Some(2)
+        {
+            self.project_conversion = None;
+        }
         self.entry_snapshots.extend(receipt.entry_snapshots.clone());
         self.root_snapshots.extend(receipt.root_snapshots.clone());
     }
@@ -108,6 +123,25 @@ pub struct PreparedLockMutation {
 }
 
 impl PreparedLockMutation {
+    pub fn recovery_conversion(
+        &self,
+    ) -> Result<Option<Box<crate::environment::recovery::RecoveryLockConversion>>, AppError> {
+        let Some(conversion) = &self.expected.project_conversion else {
+            return Ok(None);
+        };
+        let bytes = serde_json::to_vec(&conversion.original)?;
+        let after = environment_engine::lock::apply(Some(&bytes), None, &engine_mutation(self))
+            .map_err(map_engine_error)?;
+        Ok(Some(Box::new(
+            crate::environment::recovery::RecoveryLockConversion {
+                target: self.target.clone(),
+                legacy_target: self.legacy_target.clone(),
+                before: conversion.original.clone(),
+                after: serde_json::from_slice(&after.bytes)?,
+            },
+        )))
+    }
+
     #[cfg(test)]
     pub fn skill_name(&self) -> &str {
         self.entry.target_key()
@@ -181,13 +215,11 @@ where
 }
 
 fn engine_mutation(prepared: &PreparedLockMutation) -> environment_engine::lock::LockMutation {
-    use environment_engine::lock::{EntryMutation, LockMutation, LockSchema as EngineSchema};
+    use environment_engine::lock::{EntryMutation, LockMutation};
 
     LockMutation {
-        schema: match prepared.schema {
-            LockSchema::Global => EngineSchema::Global,
-            LockSchema::Project => EngineSchema::Project,
-        },
+        project_conversion: prepared.expected.project_conversion.clone(),
+        schema: prepared.schema,
         entry: match &prepared.entry {
             LockEntryMutation::Replace { key, replacement } => EntryMutation::Replace {
                 key: key.clone(),
@@ -291,10 +323,7 @@ fn ensure_supported_schema(bytes: &[u8], schema: LockSchema) -> Result<(), AppEr
         .ok_or_else(|| AppError::ConfigurationCorrupted {
             message: "lock version is missing".to_string(),
         })?;
-    let supported = match schema {
-        LockSchema::Global => 3,
-        LockSchema::Project => 1,
-    };
+    let supported = schema.current_version();
     if version > supported {
         return Err(AppError::ConfigurationCorrupted {
             message: format!("lock schema version {version} is newer than {supported}"),

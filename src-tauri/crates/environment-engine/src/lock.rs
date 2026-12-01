@@ -28,11 +28,53 @@ pub enum EntryMutation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockMutation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_conversion: Option<ProjectLockConversion>,
     pub schema: LockSchema,
     pub entry: EntryMutation,
     pub root_replacements: BTreeMap<String, Value>,
     pub expected_entries: BTreeMap<String, Option<Value>>,
     pub expected_roots: BTreeMap<String, Option<Value>>,
+}
+
+/// 首次保存旧项目时核对整份原记录，并同时转换所有内容摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLockConversion {
+    pub original: Value,
+    pub computed_hashes: BTreeMap<String, String>,
+}
+
+impl ProjectLockConversion {
+    pub fn current_document(&self) -> Result<Value, LockError> {
+        let invalid = || LockError::InvalidDocument {
+            message: "invalid project lock conversion".into(),
+        };
+        if self.original.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(invalid());
+        }
+        let mut current = self.original.clone();
+        let skills = current
+            .get_mut("skills")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(invalid)?;
+        if skills.len() != self.computed_hashes.len() {
+            return Err(invalid());
+        }
+        for (name, record) in skills {
+            let hash = self.computed_hashes.get(name).ok_or_else(invalid)?;
+            if !hash.is_empty()
+                && (hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(invalid());
+            }
+            record
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .insert("computedHash".into(), Value::String(hash.clone()));
+        }
+        current["version"] = Value::from(2);
+        Ok(current)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +85,7 @@ pub struct LockReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedLock {
+    pub version: u64,
     pub bytes: Vec<u8>,
     pub receipt: LockReceipt,
 }
@@ -65,12 +108,87 @@ impl fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+/// CLI 别名记录使用安装名作键，skillName 保存来源中的原名。
+pub fn source_alias<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
+    record
+        .get("skillName")?
+        .as_str()
+        .filter(|name| !name.trim().is_empty() && *name != key)
+}
+
+pub fn protects_content(key: &str, record: &Value) -> bool {
+    record.get("commit").is_some() || source_alias(key, record).is_some()
+}
+
+fn placement_only(current: &Value, replacement: &Value) -> bool {
+    let fields = |value: &Value| {
+        value.as_object().map(|object| {
+            let mut object = object.clone();
+            object.remove("installMode");
+            object.remove("subagents");
+            object
+        })
+    };
+    fields(current) == fields(replacement)
+}
+
+pub fn ensure_regular_target(path: &std::path::Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.is_file() && metadata.file_attributes() & 0x400 == 0
+    };
+    #[cfg(not(windows))]
+    let regular = metadata.is_file();
+    if regular {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project lock must be a regular file",
+        ))
+    }
+}
+
 pub fn apply(
     current: Option<&[u8]>,
     legacy: Option<&[u8]>,
     mutation: &LockMutation,
 ) -> Result<AppliedLock, LockError> {
     let mut document = load_document(current, legacy, mutation.schema)?;
+    if let Some(conversion) = &mutation.project_conversion {
+        if mutation.schema != LockSchema::Project {
+            return Err(LockError::InvalidDocument {
+                message: "only project records can be converted".into(),
+            });
+        }
+        if document.root != conversion.original {
+            return Err(LockError::RootConflict {
+                field: "skills".into(),
+            });
+        }
+        document.root = conversion.current_document()?;
+    }
+    if mutation.schema == LockSchema::Project
+        && mutation
+            .root_replacements
+            .get("version")
+            .is_some_and(|version| document.root.get("version") != Some(version))
+    {
+        return Err(LockError::InvalidDocument {
+            message: "project format changes require complete content hash conversion".into(),
+        });
+    }
+    if mutation.schema == LockSchema::Project && !mutation.expected_roots.contains_key("version") {
+        return Err(LockError::MissingExpectedRoot {
+            field: "version".into(),
+        });
+    }
     for key in affected_keys(&mutation.entry) {
         let expected =
             mutation
@@ -80,6 +198,26 @@ pub fn apply(
                     key: key.to_string(),
                 })?;
         document.validate_entry(key, expected)?;
+        if let Some(record) = document
+            .entry(key)
+            .filter(|record| protects_content(key, record))
+        {
+            let allowed = match &mutation.entry {
+                EntryMutation::Remove { .. } => true,
+                EntryMutation::Replace { replacement, .. } => placement_only(record, replacement),
+                EntryMutation::MoveAndReplace { .. } => false,
+            };
+            if !allowed {
+                return Err(LockError::EntryConflict { key: key.into() });
+            }
+        }
+    }
+    for (field, expected) in &mutation.expected_roots {
+        if document.root.get(field) != expected.as_ref() {
+            return Err(LockError::RootConflict {
+                field: field.clone(),
+            });
+        }
     }
     match &mutation.entry {
         EntryMutation::Replace { key, replacement } => {
@@ -106,6 +244,12 @@ pub fn apply(
         entries: mutation
             .expected_entries
             .keys()
+            .chain(
+                mutation
+                    .project_conversion
+                    .iter()
+                    .flat_map(|conversion| conversion.computed_hashes.keys()),
+            )
             .map(|key| (key.clone(), document.entry(key).cloned()))
             .collect(),
         roots: mutation
@@ -116,7 +260,18 @@ pub fn apply(
     };
     let mut bytes = serde_json::to_vec_pretty(&document.root).map_err(json_error)?;
     bytes.push(b'\n');
-    Ok(AppliedLock { bytes, receipt })
+    let version = document
+        .root
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| LockError::InvalidDocument {
+            message: "lock version is missing".into(),
+        })?;
+    Ok(AppliedLock {
+        bytes,
+        receipt,
+        version,
+    })
 }
 
 fn affected_keys(entry: &EntryMutation) -> Vec<&str> {
@@ -138,6 +293,7 @@ fn load_document(
     let Some(bytes) = legacy else {
         return Ok(Document::empty(schema));
     };
+    ensure_supported_schema(bytes, LockSchema::Global)?;
     let document = Document::parse(bytes)?;
     match schema {
         LockSchema::Global => Ok(document),
@@ -153,7 +309,7 @@ fn ensure_supported_schema(bytes: &[u8], schema: LockSchema) -> Result<(), LockE
         .ok_or_else(|| LockError::InvalidDocument {
             message: "lock version is missing".to_string(),
         })?;
-    let supported = schema_version(schema);
+    let supported = schema.current_version();
     if version > supported {
         Err(LockError::UnsupportedSchema { version, supported })
     } else {
@@ -181,7 +337,7 @@ impl Document {
 
     fn empty(schema: LockSchema) -> Self {
         Self {
-            root: serde_json::json!({ "version": schema_version(schema), "skills": {} }),
+            root: serde_json::json!({ "version": schema.current_version(), "skills": {} }),
         }
     }
 
@@ -245,10 +401,12 @@ impl Document {
     }
 }
 
-fn schema_version(schema: LockSchema) -> u64 {
-    match schema {
-        LockSchema::Global => 3,
-        LockSchema::Project => 1,
+impl LockSchema {
+    pub fn current_version(self) -> u64 {
+        match self {
+            Self::Global => 3,
+            Self::Project => 2,
+        }
     }
 }
 

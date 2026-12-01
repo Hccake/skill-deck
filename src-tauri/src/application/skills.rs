@@ -9,14 +9,14 @@ use crate::application::skill_read::{
     ListSkillsResult,
 };
 use crate::core::local_lock::LocalSkillLockEntry;
-use crate::core::lossless_lock::LosslessLockDocument;
+use crate::core::lossless_lock::{LockSchema, LosslessLockDocument};
 use crate::core::skill::InstalledSkill;
 use crate::core::skill_lock::SkillLockEntry;
 use crate::environment::context_resolver::{ContextResolver, ResolvedContext};
 use crate::environment::lock_io::EnvironmentLockIo;
 use crate::environment::native::inspection::NativeInspector;
 use crate::environment::read_service::ReadService;
-use crate::environment::types::{EnvironmentRef, ResourceLocator, SkillLocationRef};
+use crate::environment::types::{EnvironmentRef, SkillLocationRef};
 use crate::environment::wsl::WslRuntime;
 use crate::error::AppError;
 
@@ -29,26 +29,19 @@ fn agent_command_error(error: AgentCommandError) -> AppError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LockKind {
-    Global,
-    Project,
-    LegacyProject,
-}
-
 #[cfg(test)]
 fn enrich_environment_skills_from_lock(
     skills: Vec<InstalledSkill>,
     bytes: Option<&[u8]>,
-    kind: LockKind,
+    schema: LockSchema,
 ) -> Result<Vec<InstalledSkill>, AppError> {
-    enrich_environment_skills_from_lock_at(skills, bytes, kind, None)
+    enrich_environment_skills_from_lock_at(skills, bytes, schema, None)
 }
 
 fn enrich_environment_skills_from_lock_at(
     mut skills: Vec<InstalledSkill>,
     bytes: Option<&[u8]>,
-    kind: LockKind,
+    schema: LockSchema,
     project_root: Option<&str>,
 ) -> Result<Vec<InstalledSkill>, AppError> {
     for skill in &mut skills {
@@ -64,14 +57,15 @@ fn enrich_environment_skills_from_lock_at(
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Ok(skills);
     };
-    let minimum_version = match kind {
-        LockKind::Global => 3,
-        LockKind::Project => 1,
-        LockKind::LegacyProject => 0,
-    };
+    let minimum_version = schema.current_version();
     let Some(version) = root.get("version").and_then(serde_json::Value::as_u64) else {
         return Ok(skills);
     };
+    if version > schema.current_version() {
+        return Err(AppError::ConfigurationCorrupted {
+            message: format!("unsupported lock version {version}"),
+        });
+    }
     if version < minimum_version {
         return Ok(skills);
     }
@@ -87,10 +81,12 @@ fn enrich_environment_skills_from_lock_at(
         let Some(value) = entries.get(&resolved.lock_key).cloned() else {
             continue;
         };
-        let enriched = match kind {
-            LockKind::Global => serde_json::from_value::<SkillLockEntry>(value)
-                .map(|entry| skill.clone().with_lock_entry(Some(&entry))),
-            LockKind::Project => {
+        let record_context =
+            crate::core::InstallationRecordContext::from_lock(schema, &resolved.lock_key, &value);
+        let enriched = match schema {
+            LockSchema::Global => serde_json::from_value::<SkillLockEntry>(value)
+                .map(|entry| skill.clone().with_lock_entry(Some(&entry), record_context)),
+            LockSchema::Project => {
                 serde_json::from_value::<LocalSkillLockEntry>(value).map(|mut entry| {
                     if entry.source_type == "local" {
                         if let Some(project_root) = project_root {
@@ -101,28 +97,9 @@ fn enrich_environment_skills_from_lock_at(
                                 );
                         }
                     }
-                    skill.clone().with_local_lock_entry(Some(&entry))
-                })
-            }
-            LockKind::LegacyProject => {
-                serde_json::from_value::<SkillLockEntry>(value).map(|entry| {
-                    let local = LocalSkillLockEntry {
-                        version: None,
-                        via: None,
-                        source: entry.source,
-                        ref_name: entry.ref_name,
-                        ref_kind: entry.ref_kind,
-                        source_type: entry.source_type,
-                        source_url: (!entry.source_url.is_empty()).then_some(entry.source_url),
-                        well_known_digest: entry.well_known_digest,
-                        computed_hash: String::new(),
-                        remote_hash: (!entry.skill_folder_hash.is_empty())
-                            .then_some(entry.skill_folder_hash),
-                        skill_path: entry.skill_path,
-                        subagents: None,
-                        plugin_name: entry.plugin_name,
-                    };
-                    skill.clone().with_local_lock_entry(Some(&local))
+                    skill
+                        .clone()
+                        .with_local_lock_entry(Some(&entry), record_context)
                 })
             }
         };
@@ -148,7 +125,7 @@ fn enrich_environment_skills_from_lock_at(
 )]
 mod environment_tests {
     use super::{
-        enrich_environment_skills_from_lock, enrich_environment_skills_from_lock_at, LockKind,
+        enrich_environment_skills_from_lock, enrich_environment_skills_from_lock_at, LockSchema,
     };
     use crate::core::agent_definition::AgentId;
     use crate::core::skill::{InstalledSkill, InstalledSkillLocation};
@@ -217,8 +194,8 @@ mod environment_tests {
     #[test]
     fn downloaded_lock_records_are_projected_without_credentials_or_update_permission() {
         for (kind, version, scope) in [
-            (LockKind::Global, 3, InstalledSkillLocation::Global),
-            (LockKind::Project, 1, InstalledSkillLocation::Project),
+            (LockSchema::Global, 3, InstalledSkillLocation::Global),
+            (LockSchema::Project, 2, InstalledSkillLocation::Project),
         ] {
             let skill = installed_skill(
                 "toolkit",
@@ -272,10 +249,11 @@ mod environment_tests {
           }
         }"#;
 
-        let skill = enrich_environment_skills_from_lock(vec![skill], Some(lock), LockKind::Global)
-            .unwrap()
-            .pop()
-            .expect("enriched skill");
+        let skill =
+            enrich_environment_skills_from_lock(vec![skill], Some(lock), LockSchema::Global)
+                .unwrap()
+                .pop()
+                .expect("enriched skill");
 
         assert_eq!(skill.description, "Shared toolkit");
         assert_eq!(
@@ -313,10 +291,11 @@ mod environment_tests {
           }
         }"#;
 
-        let skill = enrich_environment_skills_from_lock(vec![skill], Some(lock), LockKind::Project)
-            .unwrap()
-            .pop()
-            .expect("skill");
+        let skill =
+            enrich_environment_skills_from_lock(vec![skill], Some(lock), LockSchema::Project)
+                .unwrap()
+                .pop()
+                .expect("skill");
 
         assert_eq!(skill.source, None);
     }
@@ -330,14 +309,15 @@ mod environment_tests {
             InstalledSkillLocation::Project,
             Vec::new(),
         );
-        let lock = br#"{"version":1,"skills":{"toolkit":{
+        let lock = br#"{"version":2,"skills":{"toolkit":{
             "source":"@example/tools","sourceType":"node_modules","computedHash":"content",
             "version":"2.0.0","via":".","skillPath":"skills/toolkit/SKILL.md"
         }}}"#;
-        let skill = enrich_environment_skills_from_lock(vec![skill], Some(lock), LockKind::Project)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let skill =
+            enrich_environment_skills_from_lock(vec![skill], Some(lock), LockSchema::Project)
+                .unwrap()
+                .pop()
+                .unwrap();
         assert_eq!(skill.can_run_update, Some(false));
         assert_eq!(skill.can_check_for_updates, Some(false));
         assert_eq!(skill.source_url, None);
@@ -368,7 +348,7 @@ mod environment_tests {
             )
         };
         let enrich = |bytes: Option<&[u8]>| {
-            enrich_environment_skills_from_lock(vec![skill()], bytes, LockKind::Global)
+            enrich_environment_skills_from_lock(vec![skill()], bytes, LockSchema::Global)
                 .unwrap()
                 .pop()
                 .unwrap()
@@ -393,9 +373,10 @@ mod environment_tests {
             Vec::new(),
         );
         let lock = br#"{
-          "version": 1,
+          "version": 2,
           "skills": {
             "ce-review": {
+              "skillName": "ce:review",
               "source": "skills.example.com",
               "sourceType": "well-known",
               "sourceUrl": "https://skills.example.com/catalog",
@@ -405,11 +386,18 @@ mod environment_tests {
           }
         }"#;
 
-        let skill = enrich_environment_skills_from_lock(vec![skill], Some(lock), LockKind::Project)
-            .unwrap()
-            .pop()
-            .expect("skill");
+        let skill =
+            enrich_environment_skills_from_lock(vec![skill], Some(lock), LockSchema::Project)
+                .unwrap()
+                .pop()
+                .expect("skill");
 
+        assert_eq!(skill.can_check_for_updates, Some(false));
+        assert_eq!(skill.can_run_update, Some(false));
+        assert_eq!(
+            skill.update_reason.as_deref(),
+            Some("unsupportedInstallationMetadata")
+        );
         assert_eq!(skill.name, "ce:review");
         assert_eq!(skill.source.as_deref(), Some("skills.example.com"));
     }
@@ -424,7 +412,7 @@ mod environment_tests {
             Vec::new(),
         );
         let lock = br#"{
-          "version": 1,
+          "version": 2,
           "skills": {
             "toolkit": {
               "source": "../shared/skills",
@@ -437,7 +425,7 @@ mod environment_tests {
         let skill = enrich_environment_skills_from_lock_at(
             vec![skill],
             Some(lock),
-            LockKind::Project,
+            LockSchema::Project,
             Some("/new/work/app"),
         )
         .unwrap()
@@ -462,7 +450,7 @@ pub async fn list_skills(
     )
     .await
     .map_err(agent_command_error)?;
-    match &context.environment {
+    let (mut result, resolved, mut lock_bytes, eve_targets) = match &context.environment {
         EnvironmentRef::Native => {
             let resolved = ContextResolver::resolve_native(context)?;
             let eve_targets = discover_eve_skill_targets(&resolved, &runtime, None).await?;
@@ -470,12 +458,9 @@ pub async fn list_skills(
             let inspector = Arc::new(NativeInspector::new(EnvironmentRef::Native));
             let read_service = ReadService::new(vec![inspector.clone()]);
             let snapshot = read_service.execute(&plan.read_plan).await?;
-            let (lock_bytes, lock_kind) =
-                read_context_lock(&resolved, EnvironmentLockIo::Native).await?;
-            if lock_kind == LockKind::Project {
-                plan.set_project_lock(lock_bytes.as_deref());
-            }
-            let mut result = project_direct_skill_snapshot(
+            let lock_bytes = read_context_lock(&resolved, EnvironmentLockIo::Native).await?;
+            plan.set_project_lock(lock_bytes.as_deref());
+            let result = project_direct_skill_snapshot(
                 &plan,
                 snapshot,
                 &runtime,
@@ -484,15 +469,14 @@ pub async fn list_skills(
                 inspector.as_ref(),
             )
             .await?;
-            result.path_base = Some(resolved.path_base(targets).await);
-            enrich_from_lock_bytes(result, &resolved, lock_bytes, lock_kind)
+            (result, resolved, lock_bytes, eve_targets)
         }
         EnvironmentRef::Wsl { distro_name } => {
             let distro_name = distro_name.clone();
             let retry_context = context.clone();
             let retry_runtime = runtime.clone();
             let workspace = environment_registry.workspace(&distro_name)?;
-            let (resolved, mut plan) = environment_registry
+            let (resolved, mut plan, eve_targets) = environment_registry
                 .with_session_read_retry(&distro_name, move |session| {
                     let context = retry_context.clone();
                     let runtime = retry_runtime.clone();
@@ -504,7 +488,7 @@ pub async fn list_skills(
                             discover_eve_skill_targets(&resolved, &runtime, Some(&workspace))
                                 .await?;
                         let plan = build_skill_read_plan(&resolved, &runtime, &eve_targets)?;
-                        Ok((resolved, plan))
+                        Ok((resolved, plan, eve_targets))
                     }
                 })
                 .await?;
@@ -517,7 +501,7 @@ pub async fn list_skills(
             let read_service = ReadService::new(vec![inspector.clone()]);
             let snapshot = read_service.execute(&plan.read_plan).await?;
             let retry_resolved = resolved.clone();
-            let (lock_bytes, lock_kind) = environment_registry
+            let lock_bytes = environment_registry
                 .with_session_read_retry(&distro_name, move |session| {
                     let resolved = retry_resolved.clone();
                     let workspace = workspace.clone();
@@ -533,10 +517,8 @@ pub async fn list_skills(
                     }
                 })
                 .await?;
-            if lock_kind == LockKind::Project {
-                plan.set_project_lock(lock_bytes.as_deref());
-            }
-            let mut result = project_direct_skill_snapshot(
+            plan.set_project_lock(lock_bytes.as_deref());
+            let result = project_direct_skill_snapshot(
                 &plan,
                 snapshot,
                 &runtime,
@@ -545,50 +527,70 @@ pub async fn list_skills(
                 inspector.as_ref(),
             )
             .await?;
-            result.path_base = Some(resolved.path_base(targets).await);
-            enrich_from_lock_bytes(result, &resolved, lock_bytes, lock_kind)
+            (result, resolved, lock_bytes, eve_targets)
+        }
+    };
+    result.path_base = Some(resolved.path_base(targets).await);
+    if resolved.project.is_some() {
+        if let Some(bytes) = &lock_bytes {
+            let mut document = LosslessLockDocument::parse(bytes)?;
+            let eve_targets = eve_targets
+                .into_iter()
+                .map(|target| crate::models::InstallTargetInfo {
+                    target_id: target.target_id,
+                    agent: target.agent,
+                    display_name: target.display_name,
+                    subagent: target.subagent,
+                    path: target.path,
+                })
+                .collect::<Vec<_>>();
+            crate::application::project_lock_conversion::convert_project_lock(
+                &mut document,
+                &resolved,
+                &runtime,
+                &eve_targets,
+                targets,
+                libraries,
+                environment_registry,
+            )
+            .await?;
+            lock_bytes = Some(document.to_pretty_bytes()?);
         }
     }
+    enrich_from_lock_bytes(result, &resolved, lock_bytes)
 }
 
 async fn read_context_lock(
     context: &ResolvedContext,
     lock_io: EnvironmentLockIo,
-) -> Result<(Option<Vec<u8>>, LockKind), AppError> {
-    let mut lock_bytes = lock_io.read_optional(&context.lock).await.ok().flatten();
-    let mut lock_kind = if context.project.is_some() {
-        LockKind::Project
-    } else {
-        LockKind::Global
-    };
-    if lock_bytes.is_none() {
-        if let Some(project) = &context.project {
-            let legacy_locator = ResourceLocator {
-                environment: context.context.environment.clone(),
-                native_path: format!(
-                    "{}/.agents/.skill-lock.json",
-                    project.native_path.trim_end_matches('/')
-                ),
-            };
-            lock_bytes = lock_io.read_optional(&legacy_locator).await.ok().flatten();
-            if lock_bytes.is_some() {
-                lock_kind = LockKind::LegacyProject;
-            }
+) -> Result<Option<Vec<u8>>, AppError> {
+    if let Some(bytes) = lock_io.read_optional(&context.lock).await? {
+        return Ok(Some(bytes));
+    }
+    if let Some(legacy) = context.legacy_project_lock() {
+        if let Some(bytes) = lock_io.read_optional(&legacy).await? {
+            let document = crate::core::lossless_lock::convert_legacy_project_document(
+                LosslessLockDocument::parse(&bytes)?,
+            )?;
+            return Ok(Some(document.to_pretty_bytes()?));
         }
     }
-    Ok((lock_bytes, lock_kind))
+    Ok(None)
 }
 
 fn enrich_from_lock_bytes(
     mut result: ListSkillsResult,
     context: &ResolvedContext,
     lock_bytes: Option<Vec<u8>>,
-    lock_kind: LockKind,
 ) -> Result<ListSkillsResult, AppError> {
     result.skills = enrich_environment_skills_from_lock_at(
         result.skills,
         lock_bytes.as_deref(),
-        lock_kind,
+        if context.project.is_some() {
+            LockSchema::Project
+        } else {
+            LockSchema::Global
+        },
         context
             .project
             .as_ref()

@@ -1,3 +1,4 @@
+use environment_engine::source_hash::portable_excludes;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -8,9 +9,6 @@ use unicode_normalization::UnicodeNormalization as UnicodeNormalizationExt;
 
 use crate::environment::types::ResourceLocator;
 use crate::error::AppError;
-
-const EXCLUDED_PAYLOAD_FILES: &[&str] = &["metadata.json"];
-const EXCLUDED_PAYLOAD_DIRS: &[&str] = &[".git", "__pycache__", "__pypackages__"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -252,6 +250,16 @@ pub fn compute_cli_project_hash(root: &Path) -> Result<String, AppError> {
 }
 
 pub fn compute_cli_project_hash_from_payload(payload: &SkillPayload) -> Result<String, AppError> {
+    compute_profile_hash_from_payload(
+        payload,
+        environment_engine::source_hash::ContentHashProfile::LegacyV1,
+    )
+}
+
+pub fn compute_profile_hash_from_payload(
+    payload: &SkillPayload,
+    profile: environment_engine::source_hash::ContentHashProfile,
+) -> Result<String, AppError> {
     verify_skill_payload_integrity(payload)?;
     let files = payload
         .entries
@@ -266,7 +274,8 @@ pub fn compute_cli_project_hash_from_payload(payload: &SkillPayload) -> Result<S
             Ok((entry.relative_path.clone(), blob.as_slice()))
         })
         .collect::<Result<Vec<_>, AppError>>()?;
-    environment_engine::source_hash::hash_files(
+    environment_engine::source_hash::hash_files_with_profile(
+        profile,
         files,
         |bytes| Ok(std::io::Cursor::new(bytes)),
         || false,
@@ -443,7 +452,8 @@ fn collect_payload_entries(
         let relative_path = normalized_relative_path(&relative);
         let metadata = fs::symlink_metadata(&path)?;
 
-        if EXCLUDED_PAYLOAD_DIRS.contains(&name.as_ref()) {
+        if !metadata.file_type().is_symlink() && portable_excludes(name.as_ref(), metadata.is_dir())
+        {
             continue;
         }
         if metadata.file_type().is_symlink() {
@@ -452,6 +462,9 @@ fn collect_payload_entries(
                 fs::metadata(&target).map_err(|_| AppError::UnsafeSourceLink {
                     path: path.to_string_lossy().into_owned(),
                 })?;
+            if portable_excludes(name.as_ref(), target_metadata.is_dir()) {
+                continue;
+            }
             if target_metadata.is_dir() {
                 if ancestors.contains(&target) {
                     return Err(AppError::UnsafeSourceLink {
@@ -505,7 +518,7 @@ fn collect_payload_entries(
             result?;
             continue;
         }
-        if !metadata.is_file() || EXCLUDED_PAYLOAD_FILES.contains(&name.as_ref()) {
+        if !metadata.is_file() {
             continue;
         }
 

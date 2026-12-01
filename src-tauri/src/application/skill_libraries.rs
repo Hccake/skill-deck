@@ -1441,7 +1441,7 @@ fn detail_from_record(
                     crate::application::collection_records::library_update_metadata(&skill).ok();
                 let comparison_fingerprint = update_metadata
                     .as_ref()
-                    .map(|metadata| metadata.comparison_fingerprint());
+                    .map(|metadata| metadata.comparison_fingerprint(&skill.name));
                 let update_capability = update_metadata
                     .as_ref()
                     .map(crate::application::update::derive_update_capability_from_metadata);
@@ -2250,6 +2250,7 @@ mod tests {
                     skill_path: skill_path.clone(),
                     plugin_name: None,
                     computed_hash: format!("hash-{name}"),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some(format!("tree-{name}")),
                     well_known: None,
                 },
@@ -2464,6 +2465,9 @@ mod tests {
         ] {
             let source = crate::application::skill_changes::NormalizedSkillSource {
                 update: crate::core::NormalizedUpdateMetadata {
+                    record_context: crate::core::InstallationRecordContext::new(
+                        crate::core::ContentBaselineFormat::LibraryLegacy,
+                    ),
                     source: address.into(),
                     source_type: "download".into(),
                     source_url: Some(address.into()),
@@ -2538,6 +2542,9 @@ mod tests {
         for source_type in ["github", "gitlab", "git", "local", "well-known", "download"] {
             let source = crate::application::skill_changes::NormalizedSkillSource {
                 update: crate::core::NormalizedUpdateMetadata {
+                    record_context: crate::core::InstallationRecordContext::new(
+                        crate::core::ContentBaselineFormat::LibraryLegacy,
+                    ),
                     source: "source-identity".to_string(),
                     source_type: source_type.to_string(),
                     source_url: Some("https://example.com/reacquire".to_string()),
@@ -3113,6 +3120,7 @@ mod tests {
                     skill_path: "skills/api-design".to_string(),
                     plugin_name: None,
                     computed_hash: "hash-v1".to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some("tree-v1".to_string()),
                     well_known: None,
                 },

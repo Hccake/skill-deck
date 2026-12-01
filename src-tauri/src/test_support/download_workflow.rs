@@ -152,6 +152,7 @@ async fn verify_download_workflow(
             global_lock_path: temp.path().join("global-lock.json"),
             environment_variables: BTreeMap::new(),
         },
+        crate::native_workflow_integration_support::update_library_repository(temp.path()),
     );
     let context = if global {
         SkillLocationRef {
@@ -250,6 +251,9 @@ async fn verify_download_workflow(
     );
     assert!(installed.units[0].lock_committed);
     let mut lock: Value = serde_json::from_slice(&fs::read(&lock_path)?)?;
+    if !global {
+        assert_eq!(lock["version"], 2);
+    }
     lock["skills"]["demo"]["externalField"] = json!("preserved");
     write_json(&lock_path, &lock)?;
     assert_eq!(lock["skills"]["demo"]["sourceUrl"], remote.url);
@@ -346,6 +350,9 @@ async fn verify_download_workflow(
         initial_requests + if redirected { 2 } else { 1 }
     );
     let lock: Value = serde_json::from_slice(&fs::read(lock_path)?)?;
+    if !global {
+        assert_eq!(lock["version"], 2);
+    }
     assert_eq!(lock["skills"]["demo"]["externalField"], "preserved");
     if archive {
         assert_eq!(lock["skills"]["demo"]["skillPath"], "new/demo/SKILL.md");

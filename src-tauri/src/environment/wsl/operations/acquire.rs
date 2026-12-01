@@ -46,6 +46,7 @@ pub struct WslAcquiredPayload {
     pub manifest: SkillPayloadManifest,
     pub total_bytes: u64,
     pub computed_hash: String,
+    pub portable_hash: String,
 }
 
 impl WslPayloadSessionStorage {
@@ -328,6 +329,11 @@ impl WslPayloadSessionStorage {
         Ok(WslAcquiredPayload {
             manifest: map_manifest(response.manifest)?,
             total_bytes: response.total_bytes,
+            portable_hash: response.portable_hash.ok_or_else(|| {
+                AppError::ConfigurationCorrupted {
+                    message: "WSL Worker source payload omitted its portable hash".into(),
+                }
+            })?,
             computed_hash: response.computed_hash.ok_or_else(|| {
                 AppError::ConfigurationCorrupted {
                     message: "WSL Worker source payload omitted its CLI hash".to_string(),
@@ -511,6 +517,7 @@ impl PayloadSessionStorage for WslPayloadSessionStorage {
                 manifest: response.manifest,
                 total_bytes: response.total_bytes,
                 computed_hash: response.computed_hash,
+                portable_hash: response.portable_hash,
             })
         })
     }
@@ -529,6 +536,7 @@ impl PayloadSessionStorage for WslPayloadSessionStorage {
                 manifest: response.manifest,
                 total_bytes: response.total_bytes,
                 computed_hash: response.computed_hash,
+                portable_hash: response.portable_hash,
             })
         })
     }

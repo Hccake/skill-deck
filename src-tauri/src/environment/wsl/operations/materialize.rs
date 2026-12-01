@@ -246,6 +246,7 @@ pub fn recovery_marker_for_entry_set(
         })
         .collect::<Vec<_>>();
     Ok(RecoveryMarker {
+        lock_conversion: None,
         schema_version: RECOVERY_MARKER_SCHEMA_VERSION,
         resource_id,
         kind: RecoveryMarkerKind::InProgress,
@@ -504,6 +505,15 @@ impl PreparedUnitExecutor for WslPreparedUnitExecutor {
         cancellation: CancellationSignal,
     ) -> BoxFuture<'a, Result<UnitTransactionReceipt, AppError>> {
         Box::pin(async move {
+            if !prepared.request.initial_marker_json.is_empty() {
+                let mut marker: RecoveryMarker =
+                    serde_json::from_slice(&prepared.request.initial_marker_json)?;
+                marker.lock_conversion = lock
+                    .map(PreparedLockMutation::recovery_conversion)
+                    .transpose()?
+                    .flatten();
+                prepared.request.initial_marker_json = serde_json::to_vec(&marker)?;
+            }
             prepared.request.lock = lock
                 .map(|lock| wire_lock(lock, &self.session.distro_name))
                 .transpose()?;
@@ -643,6 +653,12 @@ fn wire_lock(
         },
     };
     Ok(environment_protocol::MutationLock {
+        project_conversion_json: lock
+            .expected
+            .project_conversion
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()?,
         target: lock.target.native_path.clone(),
         legacy_target: lock
             .legacy_target

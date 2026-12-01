@@ -87,6 +87,7 @@ fn accepted_transaction_commits_directory_and_lock_before_exact_ack_cleanup() {
             },
         }],
         lock: Some(MutationLock {
+            project_conversion_json: None,
             target: lock_path.to_string_lossy().into_owned(),
             legacy_target: None,
             schema: MutationLockSchema::Global,
@@ -200,6 +201,7 @@ fn lock_conflict_restores_the_directory_and_keeps_typed_conflict_evidence() {
             action: MutationEntryAction::Remove,
         }],
         lock: Some(MutationLock {
+            project_conversion_json: None,
             target: lock_path.to_string_lossy().into_owned(),
             legacy_target: None,
             schema: MutationLockSchema::Global,
@@ -330,6 +332,7 @@ fn lock_only_transaction_is_accepted_and_keeps_recovery_evidence_until_ack() {
             action: MutationEntryAction::Keep,
         }],
         lock: Some(MutationLock {
+            project_conversion_json: None,
             target: lock_path.to_string_lossy().into_owned(),
             legacy_target: None,
             schema: MutationLockSchema::Global,

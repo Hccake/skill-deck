@@ -304,6 +304,15 @@ impl BareSkillRepo {
         compute_cli_project_hash_from_payload(&payload).expect("compute expected CLI hash")
     }
 
+    pub(crate) fn portable_hash(&self, skill: &str) -> String {
+        let payload = build_skill_payload(&self.work.join(normalized_skill_path(skill))).unwrap();
+        crate::core::skill_payload::compute_profile_hash_from_payload(
+            &payload,
+            environment_engine::source_hash::ContentHashProfile::PortableV2,
+        )
+        .unwrap()
+    }
+
     fn publish(&self, skill: &str, version: &str) {
         write_skill(&self.work, skill, version).expect("write changed Skill");
         self.publish_worktree(version);

@@ -363,6 +363,9 @@ where
                     &metadata.skill_name,
                     &facts.lock_document,
                 )?;
+            facts
+                .lock_document
+                .require_content_writable(&installed.lock_key)?;
             let replaces_dependency = facts
                 .lock_document
                 .entry_snapshot(&installed.lock_key)
@@ -749,7 +752,7 @@ fn lock_mutation(
             entry.insert("ref".to_string(), json!(metadata.ref_name));
             entry.insert("refKind".to_string(), json!(metadata.ref_kind));
             entry.insert("skillPath".to_string(), json!(metadata.skill_path));
-            entry.insert("computedHash".to_string(), json!(metadata.computed_hash));
+            entry.insert("computedHash".to_string(), json!(metadata.project_hash()?));
             entry.insert("pluginName".to_string(), json!(metadata.plugin_name));
             if let Some(remote_hash) = &metadata.upstream_revision {
                 entry.insert("remoteHash".to_string(), json!(remote_hash));
@@ -765,7 +768,7 @@ fn lock_mutation(
     }
     Ok(PreparedLockMutation {
         target: facts.resolved_context.lock.clone(),
-        legacy_target: None,
+        legacy_target: facts.resolved_context.legacy_project_lock(),
         schema: facts.lock_schema,
         entry: if resolved.requires_lock_key_migration() {
             LockEntryMutation::MoveAndReplace {
@@ -812,7 +815,7 @@ fn observed_digest(
         .iter()
         .map(|target| (&target.key, &target.fingerprint))
         .collect::<Vec<_>>();
-    stable_digest(&(targets, lock_entries))
+    stable_digest(&(facts.lock_document.version()?, targets, lock_entries))
 }
 
 #[cfg(test)]
@@ -1129,6 +1132,7 @@ mod tests {
                     skill_path: format!("skills/{name}"),
                     plugin_name: None,
                     computed_hash: computed_hash.to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: None,
                     well_known: None,
                 },
@@ -1205,7 +1209,7 @@ mod tests {
         assert_eq!(lock.skill_name(), "demo");
         assert_eq!(
             lock.replacement().unwrap()["skillFolderHash"],
-            "cli-computed-hash"
+            "portable-content"
         );
         assert_ne!(fixture.payload_id, "cli-computed-hash");
     }
@@ -1269,6 +1273,7 @@ mod tests {
                     skill_path: "skills/demo".to_string(),
                     plugin_name: None,
                     computed_hash: "computed-hash".to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some("remote-hash".to_string()),
                     well_known: None,
                 },
@@ -1438,6 +1443,7 @@ mod tests {
                     skill_path: "SKILL.md".to_string(),
                     plugin_name: None,
                     computed_hash: "a".repeat(64),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: None,
                     well_known: None,
                 },
@@ -1529,7 +1535,7 @@ mod tests {
                 .unwrap();
             assert_eq!(recorded["sourceType"], "download");
             assert_eq!(recorded["sourceUrl"], source_url);
-            assert_eq!(recorded["skillFolderHash"], "a".repeat(64));
+            assert_eq!(recorded["skillFolderHash"], "portable-content");
         }
 
         fs::create_dir_all(canonical_root.join("demo")).unwrap();
@@ -1599,6 +1605,7 @@ mod tests {
                     skill_path: "skills/demo".to_string(),
                     plugin_name: None,
                     computed_hash: "canonical-computed-hash".to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some("canonical-tree-hash".to_string()),
                     well_known: None,
                 },
@@ -1729,7 +1736,7 @@ mod tests {
         let lock = unit.lock_mutation.as_ref().unwrap();
         assert_eq!(
             lock.replacement().unwrap()["computedHash"],
-            "canonical-computed-hash"
+            "portable-content"
         );
         assert_eq!(
             lock.replacement().unwrap()["remoteHash"],
@@ -1776,6 +1783,7 @@ mod tests {
             skill_path: "skills/demo".to_string(),
             plugin_name: None,
             computed_hash: "computed".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: Some("remote".to_string()),
             well_known: None,
         };
@@ -1858,6 +1866,7 @@ mod tests {
                     skill_path: "skills/demo".to_string(),
                     plugin_name: None,
                     computed_hash: "computed-hash".to_string(),
+                    portable_hash: "portable-content".into(),
                     upstream_revision: Some("remote-hash".to_string()),
                     well_known: None,
                 },
@@ -1993,6 +2002,7 @@ mod tests {
             skill_path: "demo".to_string(),
             plugin_name: None,
             computed_hash: "computed".to_string(),
+            portable_hash: "portable-content".into(),
             upstream_revision: None,
             well_known: Some(WellKnownPlanningMetadata {
                 artifact_url: "https://cdn.example.com/demo.tar.gz".to_string(),

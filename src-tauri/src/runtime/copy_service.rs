@@ -220,8 +220,10 @@ pub fn build_runtime_copy_service(
     registry: Arc<dyn AgentRegistrySnapshotSource>,
     execution: RuntimeExecutionDependencies,
     library_candidates: Arc<dyn LibraryCandidateSource>,
+    libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
 ) -> RuntimeCopyService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts =
+        RuntimePlanningFactSource::for_current_user(registry, environments.clone(), libraries);
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     let acquirer = InstalledSkillPayloadAcquirer::new(payloads.clone(), environments.clone());
     let revisions: Arc<dyn RuntimeRevisionSource> = Arc::new(facts.clone());

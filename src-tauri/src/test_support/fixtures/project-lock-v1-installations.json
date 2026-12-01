@@ -1,0 +1,82 @@
+{
+  "reference": {
+    "version": "1.5.23",
+    "commit": "435076e78988e1e6ec40d00b0b1d76bdbbc5419a",
+    "source": "https://git-fixture.invalid/skill-deck/remote.git",
+    "generation": "Isolated Git source matching BareSkillRepo alpha v1; skills add --skill alpha --agent codebuddy, codebuddy minimax-code --copy, or eve --subagent research writer; --yes. File content and project lock captured without changes."
+  },
+  "installations": {
+    "private": {
+      "lock": {
+        "version": 1,
+        "skills": {
+          "alpha": {
+            "source": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceUrl": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceType": "git",
+            "skillPath": "skills/alpha/SKILL.md",
+            "computedHash": "4f4c51fd37c7eb51e74a41caf1a9341a98325eba2e9b8f36fd148f58ef8a1f75"
+          }
+        }
+      },
+      "files": {
+        ".codebuddy/skills/alpha/SKILL.md": "---\nname: alpha\ndescription: v1 test skill\n---\n",
+        ".codebuddy/skills/alpha/assets/payload.bin": "alpha-v1-asset",
+        ".codebuddy/skills/alpha/references/guide.md": "alpha-v1-guide",
+        ".codebuddy/skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha-v1\n"
+      }
+    },
+    "two-private": {
+      "lock": {
+        "version": 1,
+        "skills": {
+          "alpha": {
+            "source": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceUrl": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceType": "git",
+            "skillPath": "skills/alpha/SKILL.md",
+            "computedHash": "4f4c51fd37c7eb51e74a41caf1a9341a98325eba2e9b8f36fd148f58ef8a1f75"
+          }
+        }
+      },
+      "files": {
+        ".codebuddy/skills/alpha/SKILL.md": "---\nname: alpha\ndescription: v1 test skill\n---\n",
+        ".codebuddy/skills/alpha/assets/payload.bin": "alpha-v1-asset",
+        ".codebuddy/skills/alpha/references/guide.md": "alpha-v1-guide",
+        ".codebuddy/skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha-v1\n",
+        ".minimax/skills/alpha/SKILL.md": "---\nname: alpha\ndescription: v1 test skill\n---\n",
+        ".minimax/skills/alpha/assets/payload.bin": "alpha-v1-asset",
+        ".minimax/skills/alpha/references/guide.md": "alpha-v1-guide",
+        ".minimax/skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha-v1\n"
+      }
+    },
+    "eve": {
+      "lock": {
+        "version": 1,
+        "skills": {
+          "alpha": {
+            "source": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceUrl": "https://git-fixture.invalid/skill-deck/remote.git",
+            "sourceType": "git",
+            "skillPath": "skills/alpha/SKILL.md",
+            "computedHash": "4f4c51fd37c7eb51e74a41caf1a9341a98325eba2e9b8f36fd148f58ef8a1f75",
+            "subagents": [
+              "research",
+              "writer"
+            ]
+          }
+        }
+      },
+      "files": {
+        "agent/subagents/writer/skills/alpha/SKILL.md": "---\ndescription: \"v1 test skill\"\n---\n",
+        "agent/subagents/writer/skills/alpha/assets/payload.bin": "alpha-v1-asset",
+        "agent/subagents/writer/skills/alpha/references/guide.md": "alpha-v1-guide",
+        "agent/subagents/writer/skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha-v1\n",
+        "agent/subagents/research/skills/alpha/SKILL.md": "---\ndescription: \"v1 test skill\"\n---\n",
+        "agent/subagents/research/skills/alpha/assets/payload.bin": "alpha-v1-asset",
+        "agent/subagents/research/skills/alpha/references/guide.md": "alpha-v1-guide",
+        "agent/subagents/research/skills/alpha/scripts/run.sh": "#!/bin/sh\necho alpha-v1\n"
+      }
+    }
+  }
+}

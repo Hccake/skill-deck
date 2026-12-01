@@ -139,42 +139,48 @@ where
             // Staging creates directories and temporary entries. Keep it in the
             // transaction future so dropping the caller cannot detach writes
             // after RuntimeAdmission has released its permit.
+            let lock_conversion = lock
+                .map(PreparedLockMutation::recovery_conversion)
+                .transpose()?
+                .flatten();
             let entries = stage_entry_set(&prepared.intents)?;
-            let recovery = if planned_recovery_paths(&entries).is_empty() {
-                None
-            } else {
-                let marker = native_recovery_marker(
-                    &self.entries.operation_id,
-                    &prepared.unit.id,
-                    RecoverySubject {
-                        operation_kind: self.entries.operation_kind,
-                        skill_name: prepared.unit.skill_name.clone(),
-                        context: prepared.unit.target.clone(),
-                    },
-                    &entries,
-                    now_epoch_ms(),
-                )?;
-                let recovery_ref = match self.entries.recovery_store.create(&marker).await {
-                    Ok(marker_ref) => marker_ref,
-                    Err(error) => {
-                        let cleanup = cleanup_entry_set(entries)?;
-                        if cleanup.is_empty() {
-                            return Err(error);
+            let recovery =
+                if planned_recovery_paths(&entries).is_empty() && lock_conversion.is_none() {
+                    None
+                } else {
+                    let mut marker = native_recovery_marker(
+                        &self.entries.operation_id,
+                        &prepared.unit.id,
+                        RecoverySubject {
+                            operation_kind: self.entries.operation_kind,
+                            skill_name: prepared.unit.skill_name.clone(),
+                            context: prepared.unit.target.clone(),
+                        },
+                        &entries,
+                        now_epoch_ms(),
+                    )?;
+                    marker.lock_conversion = lock_conversion;
+                    let recovery_ref = match self.entries.recovery_store.create(&marker).await {
+                        Ok(marker_ref) => marker_ref,
+                        Err(error) => {
+                            let cleanup = cleanup_entry_set(entries)?;
+                            if cleanup.is_empty() {
+                                return Err(error);
+                            }
+                            return Err(AppError::ExecutionFailed {
+                                message: format!(
+                                    "{error}; native staging cleanup failed: {}",
+                                    cleanup.join("; ")
+                                ),
+                            });
                         }
-                        return Err(AppError::ExecutionFailed {
-                            message: format!(
-                                "{error}; native staging cleanup failed: {}",
-                                cleanup.join("; ")
-                            ),
-                        });
-                    }
+                    };
+                    Some(NativePreparedRecovery {
+                        recovery_store: Arc::clone(&self.entries.recovery_store),
+                        recovery_marker: Mutex::new(marker),
+                        recovery_ref,
+                    })
                 };
-                Some(NativePreparedRecovery {
-                    recovery_store: Arc::clone(&self.entries.recovery_store),
-                    recovery_marker: Mutex::new(marker),
-                    recovery_ref,
-                })
-            };
             let mut staged = NativePreparedEntrySet {
                 entries,
                 recovery,
@@ -632,6 +638,7 @@ fn native_recovery_marker(
         })
         .collect::<Result<Vec<_>, AppError>>()?;
     Ok(RecoveryMarker {
+        lock_conversion: None,
         schema_version: RECOVERY_MARKER_SCHEMA_VERSION,
         resource_id,
         kind: RecoveryMarkerKind::InProgress,
@@ -1441,6 +1448,19 @@ mod tests {
             )),
         );
         let lock_path = root.join("skills-lock.json");
+        let before = serde_json::json!({"version":1,"skills":{
+            "demo":{"source":"old","computedHash":"a".repeat(64)},
+            "other":{"source":"kept","computedHash":"b".repeat(64),"future":true}
+        }});
+        fs::write(&lock_path, serde_json::to_vec(&before).unwrap()).unwrap();
+        let mut document =
+            LosslessLockDocument::parse(&serde_json::to_vec(&before).unwrap()).unwrap();
+        document
+            .convert_project_hashes(BTreeMap::from([
+                ("demo".into(), "c".repeat(64)),
+                ("other".into(), String::new()),
+            ]))
+            .unwrap();
         let lock = PreparedLockMutation {
             target: ResourceLocator {
                 environment: EnvironmentRef::Native,
@@ -1452,11 +1472,7 @@ mod tests {
                 key: "demo".to_string(),
             },
             root_replacements: BTreeMap::new(),
-            expected: LockExpectedState::capture(
-                &LosslessLockDocument::empty(LockSchema::Project),
-                ["demo"],
-                std::iter::empty::<&str>(),
-            ),
+            expected: LockExpectedState::capture(&document, ["demo"], std::iter::empty::<&str>()),
         };
         let prepared = executor
             .prepare(&unit, &BTreeMap::new(), CancellationSignal::default())
@@ -1472,12 +1488,54 @@ mod tests {
         assert!(!canonical.exists());
         let lock: serde_json::Value =
             serde_json::from_slice(&fs::read(lock_path).unwrap()).unwrap();
-        assert_eq!(lock["version"], 1);
+        assert_eq!(lock["version"], 2);
         let markers = recovery.enumerate().await.unwrap();
         let [RecoveryMarkerLoad::Valid { marker, .. }] = markers.as_slice() else {
             panic!("unconfirmed lock publication must retain recovery evidence");
         };
         assert_eq!(marker.kind, RecoveryMarkerKind::RecoveryRequired);
+        let conversion = marker
+            .lock_conversion
+            .as_ref()
+            .expect("whole converted lock is retained for recovery");
+        assert_eq!(conversion.before, before);
+        assert_eq!(conversion.after, lock);
+        assert_eq!(lock["skills"]["other"]["computedHash"], "");
+        use crate::storage::recovery_repository::{
+            RecoveryConsistency, RecoveryConsistencyChecker,
+        };
+        let checker = crate::runtime::recovery::RuntimeRecoveryConsistencyChecker::new(Arc::new(
+            crate::environment::wsl::WslRuntime::default(),
+        ));
+        let mut confirmed = marker.clone();
+        for entry in &mut confirmed.entries {
+            entry.phase = RecoveryEntryPhase::LockCommitted;
+        }
+        assert_eq!(
+            checker.check(&confirmed).await.unwrap(),
+            RecoveryConsistency::Consistent
+        );
+        fs::write(
+            root.join("skills-lock.json"),
+            serde_json::to_vec(&before).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            checker.check(&confirmed).await.unwrap(),
+            RecoveryConsistency::Inconsistent,
+            "restoring only the old lock does not restore the removed Skill directory"
+        );
+        let mut externally_changed = lock.clone();
+        externally_changed["futureRoot"] = serde_json::json!("external edit");
+        fs::write(
+            root.join("skills-lock.json"),
+            serde_json::to_vec(&externally_changed).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            checker.check(&confirmed).await.unwrap(),
+            RecoveryConsistency::Inconsistent
+        );
         let backup = marker
             .entries
             .iter()
@@ -1687,6 +1745,7 @@ mod tests {
             },
             root_replacements: BTreeMap::new(),
             expected: LockExpectedState {
+                project_conversion: None,
                 entry_snapshots: BTreeMap::new(),
                 root_snapshots: BTreeMap::new(),
             },

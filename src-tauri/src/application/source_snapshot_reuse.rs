@@ -46,7 +46,14 @@ pub struct SourceSnapshotReuseIndex {
 #[derive(Default)]
 struct SourceSnapshotReuseState {
     entries: HashMap<PayloadAcquisitionKey, SourceSnapshotReuseEntry>,
+    next_order: u64,
     generations: HashMap<PayloadAcquisitionKey, u64>,
+}
+
+pub struct SourceSnapshotCandidate {
+    pub ref_revision: String,
+    pub discovery: DiscoverySessionHandle,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -72,21 +79,20 @@ impl SourceSnapshotReuseIndex {
         }
     }
 
-    pub fn generation(&self, key: &PayloadAcquisitionKey) -> u64 {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| state.generations.get(key).copied())
-            .unwrap_or(0)
+    pub fn begin_acquisition(&self) -> u64 {
+        let mut state = self.state.lock().expect("source snapshot reuse state");
+        state.next_order = state.next_order.wrapping_add(1);
+        state.next_order
     }
 
+    #[cfg(test)]
     pub fn remember(
         &self,
         key: PayloadAcquisitionKey,
         revision: String,
         discovery: DiscoverySessionHandle,
     ) {
-        let generation = self.generation(&key);
+        let generation = self.begin_acquisition();
         self.remember_if_current(key, generation, revision, discovery, None);
     }
 
@@ -102,13 +108,14 @@ impl SourceSnapshotReuseIndex {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        if state.generations.get(&key).copied().unwrap_or(0) != generation
+        if state.generations.get(&key).copied().unwrap_or(0) > generation
             || cancellation
                 .as_ref()
                 .is_some_and(CancellationSignal::is_cancelled)
         {
             return false;
         }
+        state.generations.insert(key.clone(), generation);
         state.entries.insert(
             key,
             SourceSnapshotReuseEntry {
@@ -127,26 +134,16 @@ impl SourceSnapshotReuseIndex {
         ref_revision: &str,
         sessions: &PayloadSessionManager,
     ) -> Option<DiscoverySessionHandle> {
-        let mut state = self.state.lock().ok()?;
-        let entry = state.entries.get(key)?.clone();
-        if entry.reuse_deadline_epoch_ms < (self.now)()
-            || entry
-                .cancellation
-                .as_ref()
-                .is_some_and(CancellationSignal::is_cancelled)
-            || sessions.source_snapshot(&entry.discovery).is_err()
-        {
-            state.entries.remove(key);
-            return None;
-        }
-        (entry.ref_revision == ref_revision).then_some(entry.discovery)
+        self.candidate(key, sessions)
+            .filter(|candidate| candidate.ref_revision == ref_revision)
+            .map(|candidate| candidate.discovery)
     }
 
     pub fn candidate(
         &self,
         key: &PayloadAcquisitionKey,
         sessions: &PayloadSessionManager,
-    ) -> Option<(String, DiscoverySessionHandle)> {
+    ) -> Option<SourceSnapshotCandidate> {
         let mut state = self.state.lock().ok()?;
         let entry = state.entries.get(key)?.clone();
         if entry.reuse_deadline_epoch_ms < (self.now)()
@@ -159,14 +156,36 @@ impl SourceSnapshotReuseIndex {
             state.entries.remove(key);
             return None;
         }
-        Some((entry.ref_revision, entry.discovery))
+        Some(SourceSnapshotCandidate {
+            ref_revision: entry.ref_revision,
+            discovery: entry.discovery,
+            generation: *state.generations.get(key)?,
+        })
     }
 
-    pub fn invalidate(&self, key: &PayloadAcquisitionKey) {
+    pub fn invalidate_candidate(
+        &self,
+        key: &PayloadAcquisitionKey,
+        candidate: &SourceSnapshotCandidate,
+        generation: u64,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            if candidate.generation <= generation
+                && state.generations.get(key) == Some(&candidate.generation)
+            {
+                state.entries.remove(key);
+                state.generations.insert(key.clone(), generation);
+            }
+        }
+    }
+
+    /// 强制检查下载来源时，撤销上一次响应以及此前仍在获取的响应。
+    pub fn revoke_for_download_check(&self, key: &PayloadAcquisitionKey) {
         if let Ok(mut state) = self.state.lock() {
             state.entries.remove(key);
-            let generation = state.generations.entry(key.clone()).or_default();
-            *generation = generation.wrapping_add(1);
+            state.next_order = state.next_order.wrapping_add(1);
+            let order = state.next_order;
+            state.generations.insert(key.clone(), order);
         }
     }
 
@@ -242,20 +261,23 @@ mod tests {
             .await
             .unwrap();
         let index = SourceSnapshotReuseIndex::with_clock(|| 1_000);
-        let generation = index.generation(&key());
+        let generation = index.begin_acquisition();
         index.remember_if_current(key(), generation, "old".into(), handle.clone(), None);
-        index.invalidate(&key());
+        index.revoke_for_download_check(&key());
         assert!(!index.remember_if_current(key(), generation, "late".into(), handle.clone(), None));
         assert!(index.candidate(&key(), &sessions).is_none());
         assert!(sessions.source_snapshot(&handle).is_ok());
         assert!(index.remember_if_current(
             key(),
-            index.generation(&key()),
+            index.begin_acquisition(),
             "current".into(),
             handle,
             None,
         ));
-        assert_eq!(index.candidate(&key(), &sessions).unwrap().0, "current");
+        assert_eq!(
+            index.candidate(&key(), &sessions).unwrap().ref_revision,
+            "current"
+        );
     }
 
     #[tokio::test]
@@ -306,6 +328,44 @@ mod tests {
         assert!(index.find(&key(), "revision-1", &sessions).is_none());
     }
 
+    #[tokio::test]
+    async fn late_ref_probe_preserves_a_newer_candidate() {
+        let sessions = PayloadSessionManager::in_memory(limits(), || 1_000);
+        let handle = sessions
+            .discover_with_retained_source(EnvironmentRef::Native, "source", retained_source())
+            .await
+            .unwrap();
+        let index = SourceSnapshotReuseIndex::with_clock(|| 1_000);
+        index.remember(key(), "commit-A".into(), handle.clone());
+        let probe = index.begin_acquisition();
+        let observed = index.candidate(&key(), &sessions).unwrap();
+        assert_eq!(observed.ref_revision, "commit-A");
+        index.remember(key(), "commit-B".into(), handle.clone());
+        index.invalidate_candidate(&key(), &observed, probe);
+        assert!(!index.remember_if_current(key(), probe, "commit-A".into(), handle, None));
+        assert_eq!(
+            index.candidate(&key(), &sessions).unwrap().ref_revision,
+            "commit-B"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_snapshot_rejects_a_candidate_from_an_earlier_check() {
+        let sessions = PayloadSessionManager::in_memory(limits(), || 1_000);
+        let handle = sessions
+            .discover_with_retained_source(EnvironmentRef::Native, "source", retained_source())
+            .await
+            .unwrap();
+        let index = SourceSnapshotReuseIndex::with_clock(|| 1_000);
+        let old_generation = index.begin_acquisition();
+        index.remember(key(), "commit-B".into(), handle.clone());
+        assert!(!index.remember_if_current(key(), old_generation, "commit-A".into(), handle, None));
+        assert_eq!(
+            index.candidate(&key(), &sessions).unwrap().ref_revision,
+            "commit-B"
+        );
+    }
+
     #[test]
     fn missing_session_handle_invalidates_only_the_reuse_entry() {
         let sessions = PayloadSessionManager::in_memory(limits(), || 1_000);
@@ -349,7 +409,7 @@ mod tests {
         assert_eq!(
             index
                 .candidate(&key(), &sessions)
-                .map(|(revision, discovery)| (revision, discovery.session_id)),
+                .map(|candidate| (candidate.ref_revision, candidate.discovery.session_id)),
             Some(("revision-1".to_string(), handle.session_id))
         );
     }

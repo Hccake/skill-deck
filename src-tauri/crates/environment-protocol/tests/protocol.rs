@@ -252,6 +252,7 @@ fn mutation_request_round_trips_one_unit_with_payload_handle_and_lock_evidence()
             action: environment_protocol::MutationEntryAction::Materialize { payload_id: 9 },
         }],
         lock: Some(environment_protocol::MutationLock {
+            project_conversion_json: None,
             target: "/home/alice/.agents/skills-lock.json".to_string(),
             legacy_target: None,
             schema: environment_protocol::MutationLockSchema::Global,
@@ -268,12 +269,21 @@ fn mutation_request_round_trips_one_unit_with_payload_handle_and_lock_evidence()
         deadline_millis: 60_000,
     };
 
-    let encoded = environment_protocol::encode_payload(&request).unwrap();
-    assert_eq!(
-        environment_protocol::decode_payload::<environment_protocol::MutationUnitRequest>(&encoded)
+    for conversion in [
+        None,
+        Some(br#"{"original":{"version":1,"skills":{}},"computed_hashes":{}}"#.to_vec()),
+    ] {
+        let mut request = request.clone();
+        request.lock.as_mut().unwrap().project_conversion_json = conversion;
+        let encoded = environment_protocol::encode_payload(&request).unwrap();
+        assert_eq!(
+            environment_protocol::decode_payload::<environment_protocol::MutationUnitRequest>(
+                &encoded
+            )
             .unwrap(),
-        request
-    );
+            request
+        );
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::source_hash::portable_excludes;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -7,8 +8,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const EXCLUDED_PAYLOAD_FILES: &[&str] = &["metadata.json"];
-const EXCLUDED_PAYLOAD_DIRS: &[&str] = &[".git", "__pycache__", "__pypackages__"];
 const MANIFEST_FILE: &str = "manifest.json";
 const BLOB_LIST_FILE: &str = "blob-list";
 const BLOBS_DIRECTORY: &str = "blobs";
@@ -44,6 +43,7 @@ pub struct BuiltPayload {
     pub manifest: PayloadManifest,
     pub total_bytes: u64,
     pub computed_hash: String,
+    pub portable_hash: String,
 }
 
 #[derive(Debug)]
@@ -156,90 +156,128 @@ pub fn read_blob(payload_root: &Path, blob_id: &str) -> Result<Option<fs::File>,
 }
 
 pub fn source_metadata_fingerprint(source_root: &Path) -> Result<String, PayloadError> {
-    source_metadata_fingerprint_platform(source_root)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn source_metadata_fingerprint_platform(_source_root: &Path) -> Result<String, PayloadError> {
-    Err(PayloadError::UnsupportedPlatform)
-}
-
-#[cfg(target_os = "linux")]
-fn source_metadata_fingerprint_platform(source_root: &Path) -> Result<String, PayloadError> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-
+    if !cfg!(target_os = "linux") {
+        return Err(PayloadError::UnsupportedPlatform);
+    }
     let physical_root = fs::canonicalize(source_root).map_err(|_| PayloadError::InvalidSource)?;
     if !physical_root.is_dir() {
         return Err(PayloadError::InvalidSource);
     }
-    let mut paths = Vec::new();
-    collect_fingerprint_paths(&physical_root, &physical_root, Path::new(""), &mut paths)?;
-    paths.sort_by(|left, right| left.1.cmp(&right.1));
-
-    let mut hasher = Sha256::new();
-    for (path, relative) in paths {
-        let link_metadata = fs::symlink_metadata(&path)?;
-        let (kind, target, metadata) = if link_metadata.file_type().is_symlink() {
-            let _ = safe_internal_link_target(&physical_root, &path)?;
-            (
-                b"link".as_slice(),
-                fs::read_link(&path)?.into_os_string().as_bytes().to_vec(),
-                fs::metadata(&path).map_err(|_| unsafe_link(&path))?,
-            )
-        } else if link_metadata.is_dir() {
-            (b"directory".as_slice(), Vec::new(), link_metadata)
-        } else if link_metadata.is_file() {
-            (b"file".as_slice(), Vec::new(), link_metadata)
-        } else {
-            (b"other".as_slice(), Vec::new(), link_metadata)
-        };
-        hasher.update(relative.as_os_str().as_bytes());
-        hasher.update([0]);
-        hasher.update(kind);
-        hasher.update([0]);
-        hasher.update(metadata.len().to_string().as_bytes());
-        hasher.update([0]);
-        hasher.update(metadata.mtime().to_string().as_bytes());
-        hasher.update([0]);
-        hasher.update(format!("{:o}", metadata.mode() & 0o7777).as_bytes());
-        hasher.update([0]);
-        hasher.update(target);
-        hasher.update([0]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    fingerprint_source_tree(&physical_root, UnsafeLinkHandling::Reject)
 }
 
-#[cfg(target_os = "linux")]
-fn collect_fingerprint_paths(
+/// Native 发现阶段只记录危险链接本身，准备所选 Skill 时再拒绝此链接。
+pub fn native_source_metadata_fingerprint(source_root: &Path) -> Result<String, PayloadError> {
+    fingerprint_source_tree(&fs::canonicalize(source_root)?, UnsafeLinkHandling::Record)
+}
+
+#[derive(Clone, Copy)]
+enum UnsafeLinkHandling {
+    Record,
+    Reject,
+}
+
+fn fingerprint_source_tree(
     physical_root: &Path,
-    current: &Path,
-    relative_root: &Path,
-    paths: &mut Vec<(PathBuf, PathBuf)>,
+    unsafe_links: UnsafeLinkHandling,
+) -> Result<String, PayloadError> {
+    let mut hash = Sha256::new();
+    hash.update(b"skill-deck-source-metadata-v2\0");
+    fingerprint_directory(
+        physical_root,
+        physical_root,
+        Path::new(""),
+        &mut vec![physical_root.to_path_buf()],
+        unsafe_links,
+        &mut hash,
+    )?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn fingerprint_directory(
+    physical_root: &Path,
+    directory: &Path,
+    prefix: &Path,
+    ancestors: &mut Vec<PathBuf>,
+    unsafe_links: UnsafeLinkHandling,
+    hash: &mut Sha256,
 ) -> Result<(), PayloadError> {
-    for entry in sorted_directory_entries(current)? {
-        let name = entry.file_name();
-        let name_text = name.to_string_lossy();
+    for entry in sorted_directory_entries(directory)? {
         let path = entry.path();
-        let relative = relative_root.join(&name);
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() && EXCLUDED_PAYLOAD_DIRS.contains(&name_text.as_ref()) {
-            continue;
-        }
-        if metadata.is_file() && EXCLUDED_PAYLOAD_FILES.contains(&name_text.as_ref()) {
-            continue;
-        }
-        if metadata.file_type().is_symlink() {
-            let _ = safe_internal_link_target(physical_root, &path)?;
-            paths.push((path, relative));
-        } else if metadata.is_dir() {
-            paths.push((path.clone(), relative.clone()));
-            collect_fingerprint_paths(physical_root, &path, &relative, paths)?;
+        let name = entry.file_name();
+        let relative = prefix.join(&name);
+        let link_metadata = fs::symlink_metadata(&path)?;
+        let is_link = link_metadata.file_type().is_symlink();
+        let link = is_link.then(|| fs::read_link(&path)).transpose()?;
+        let (target, metadata) = if is_link {
+            match safe_internal_link_target(physical_root, &path).and_then(|target| {
+                let metadata = fs::metadata(&target).map_err(|_| unsafe_link(&path))?;
+                Ok((target, metadata))
+            }) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    match unsafe_links {
+                        UnsafeLinkHandling::Record => {
+                            fingerprint_entry(hash, &relative, &link_metadata, link.as_deref())
+                        }
+                        UnsafeLinkHandling::Reject => return Err(error),
+                    }
+                    continue;
+                }
+            }
         } else {
-            paths.push((path, relative));
+            (path, link_metadata)
+        };
+        if portable_excludes(&name.to_string_lossy(), metadata.is_dir()) {
+            continue;
+        }
+        fingerprint_entry(hash, &relative, &metadata, link.as_deref());
+        if metadata.is_dir() {
+            if ancestors.contains(&target) {
+                match unsafe_links {
+                    UnsafeLinkHandling::Record => continue,
+                    UnsafeLinkHandling::Reject => return Err(unsafe_link(&target)),
+                }
+            }
+            ancestors.push(target.clone());
+            fingerprint_directory(
+                physical_root,
+                &target,
+                &relative,
+                ancestors,
+                unsafe_links,
+                hash,
+            )?;
+            ancestors.pop();
         }
     }
     Ok(())
+}
+
+fn fingerprint_entry(
+    hash: &mut Sha256,
+    relative: &Path,
+    metadata: &fs::Metadata,
+    link: Option<&Path>,
+) {
+    hash.update(relative.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    if let Some(link) = link {
+        hash.update(link.as_os_str().as_encoded_bytes());
+    }
+    hash.update([0, u8::from(metadata.is_file()), u8::from(metadata.is_dir())]);
+    hash.update(metadata.len().to_le_bytes());
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    hash.update(modified.as_nanos().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        hash.update(metadata.permissions().mode().to_le_bytes());
+    }
 }
 
 fn build_payload_in_root(
@@ -283,18 +321,37 @@ fn build_payload_in_root(
         .collect::<std::collections::BTreeMap<_, _>>()
         .values()
         .sum();
+    let hash_error = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            PayloadError::Cancelled
+        } else {
+            PayloadError::Io(error)
+        }
+    };
     let computed_hash =
-        crate::source_hash::hash_directory(physical_root, is_cancelled).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                PayloadError::Cancelled
-            } else {
-                PayloadError::Io(error)
-            }
-        })?;
+        crate::source_hash::hash_directory(physical_root, is_cancelled).map_err(hash_error)?;
+    let files = manifest
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .blob_id
+                .as_ref()
+                .map(|id| (entry.relative_path.clone(), blobs_root.join(id)))
+        })
+        .collect();
+    let portable_hash = crate::source_hash::hash_files_with_profile(
+        crate::source_hash::ContentHashProfile::PortableV2,
+        files,
+        fs::File::open,
+        is_cancelled,
+    )
+    .map_err(hash_error)?;
     Ok(BuiltPayload {
         manifest,
         total_bytes,
         computed_hash,
+        portable_hash,
     })
 }
 
@@ -311,16 +368,21 @@ fn collect_payload_entries(
         ensure_not_cancelled(is_cancelled)?;
         let name = entry.file_name();
         let name_text = name.to_string_lossy();
-        if EXCLUDED_PAYLOAD_DIRS.contains(&name_text.as_ref()) {
-            continue;
-        }
         let path = entry.path();
         let relative = relative_root.join(&name);
         let relative_path = normalized_relative_path(&relative)?;
         let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_symlink()
+            && portable_excludes(name_text.as_ref(), metadata.is_dir())
+        {
+            continue;
+        }
         if metadata.file_type().is_symlink() {
             let target = safe_internal_link_target(physical_root, &path)?;
             let target_metadata = fs::metadata(&target).map_err(|_| unsafe_link(&path))?;
+            if portable_excludes(name_text.as_ref(), target_metadata.is_dir()) {
+                continue;
+            }
             if target_metadata.is_dir() {
                 if ancestors.contains(&target) {
                     return Err(unsafe_link(&path));
@@ -365,7 +427,7 @@ fn collect_payload_entries(
             );
             ancestors.pop();
             result?;
-        } else if metadata.is_file() && !EXCLUDED_PAYLOAD_FILES.contains(&name_text.as_ref()) {
+        } else if metadata.is_file() {
             add_payload_file(
                 &path,
                 relative_path,

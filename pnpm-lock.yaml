@@ -179,7 +179,7 @@ importers:
         version: 9.30.1
       '@wdio/tauri-plugin':
         specifier: 1.4.0
-        version: 1.4.0(supports-color@8.1.1)(tsx@4.23.15)
+        version: 1.4.0(tsx@4.23.15)
       '@wdio/tauri-service':
         specifier: 1.4.0
         version: 1.4.0(expect-webdriverio@5.7.0)(supports-color@8.1.1)(tsx@4.23.15)(webdriverio@9.30.1)
@@ -214,8 +214,8 @@ importers:
         specifier: ^3.8.4
         version: 3.8.4(@types/node@24.10.12)(supports-color@8.1.1)(typescript@5.9.3)
       skills:
-        specifier: 1.5.23
-        version: 1.5.23
+        specifier: 1.9.1
+        version: 1.9.1
       tw-animate-css:
         specifier: ^1.4.0
         version: 1.4.0
@@ -4182,6 +4182,9 @@ packages:
     resolution: {integrity: sha512-6eZs5Ls3WtCisHWp9S2GUy8dqkpGi4BVSz3GaqiE6ezub0512ESztXUwUB6C6IKbQkY2Pnb/mD4WYojCRwcwLA==}
     engines: {node: '>=0.10.0'}
 
+  nostics@1.4.0:
+    resolution: {integrity: sha512-WjXHOuNuzY3MPKOoCT2zL1Sa3cS2mOUe4o8F94JvBOH2cGfyNItbQmCb2pNHIxoodd5O+vtmmHq7PoSZVGgCHA==}
+
   npm-run-path@4.0.1:
     resolution: {integrity: sha512-S48WzZW777zhNIrn7gxOlISNAqi9ZC/uQFnRdbeIHhZhCA6UqpkOT8T1G7BvfdgP4Er8gF4sUbaS0i7QvIfCWw==}
     engines: {node: '>=8'}
@@ -4749,8 +4752,8 @@ packages:
   sisteransi@1.0.5:
     resolution: {integrity: sha512-bLGGlR1QxBcynn2d5YmDX4MGjlZvy2MRBDRNHLJ8VI6l6+9FUiyTFNJ0IveOSP0bcXgVDPRcfGqA0pjaqUpfVg==}
 
-  skills@1.5.23:
-    resolution: {integrity: sha512-+hMNBSi35yfX0sKD+ZcRm9y5or7u313OdkcvrRvJAsAzGCaA8wRTu2OmVdN0KRbk9ybqKby5dijkn6OVvNTUmw==}
+  skills@1.9.1:
+    resolution: {integrity: sha512-apCGOld13FyVhv3282T/PmDKdtaH/UI5idOGvzAfhOEsFu5lR5ih+oaYk8QbruH8Zyxh2DgBJORnnmOpz5s1Rw==}
     engines: {node: '>=22.20.0'}
     hasBin: true
 
@@ -5384,6 +5387,11 @@ packages:
 
   yaml@2.9.0:
     resolution: {integrity: sha512-2AvhNX3mb8zd6Zy7INTtSpl1F15HW6Wnqj0srWlkKLcpYl/gMIMJiyuGq2KeI2YFxUPjdlB+3Lc10seMLtL4cA==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
+  yaml@2.9.1:
+    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
     engines: {node: '>= 14.6'}
     hasBin: true
 
@@ -7406,7 +7414,7 @@ snapshots:
     dependencies:
       '@wdio/logger': 9.29.1
       '@wdio/native-types': 2.5.0
-      '@wdio/native-utils': 2.7.0(supports-color@8.1.1)(tsx@4.23.15)
+      '@wdio/native-utils': 2.7.0(tsx@4.23.15)
       debug: 4.4.3(supports-color@8.1.1)
       get-port: 7.2.0
       tslib: 2.8.1
@@ -7418,7 +7426,7 @@ snapshots:
 
   '@wdio/native-types@2.5.0': {}
 
-  '@wdio/native-utils@2.7.0(supports-color@8.1.1)(tsx@4.23.15)':
+  '@wdio/native-utils@2.7.0(tsx@4.23.15)':
     dependencies:
       '@wdio/logger': 9.29.1
       debug: 4.4.3(supports-color@8.1.1)
@@ -7475,12 +7483,12 @@ snapshots:
       easy-table: 1.2.0
       pretty-ms: 9.3.0
 
-  '@wdio/tauri-plugin@1.4.0(supports-color@8.1.1)(tsx@4.23.15)':
+  '@wdio/tauri-plugin@1.4.0(tsx@4.23.15)':
     dependencies:
       '@tauri-apps/api': 2.11.1
       '@tauri-apps/plugin-log': 2.9.1
       '@wdio/native-spy': 1.3.0
-      '@wdio/native-utils': 2.7.0(supports-color@8.1.1)(tsx@4.23.15)
+      '@wdio/native-utils': 2.7.0(tsx@4.23.15)
     transitivePeerDependencies:
       - supports-color
       - tsx
@@ -7492,7 +7500,7 @@ snapshots:
       '@wdio/native-core': 1.2.0(supports-color@8.1.1)(tsx@4.23.15)
       '@wdio/native-spy': 1.3.0
       '@wdio/native-types': 2.5.0
-      '@wdio/native-utils': 2.7.0(supports-color@8.1.1)(tsx@4.23.15)
+      '@wdio/native-utils': 2.7.0(tsx@4.23.15)
       '@wdio/spec-reporter': 9.30.1
       '@wdio/types': 9.30.1
       debug: 4.4.3(supports-color@8.1.1)
@@ -9684,6 +9692,8 @@ snapshots:
 
   normalize-path@3.0.0: {}
 
+  nostics@1.4.0: {}
+
   npm-run-path@4.0.1:
     dependencies:
       path-key: 3.1.1
@@ -10373,10 +10383,11 @@ snapshots:
 
   sisteransi@1.0.5: {}
 
-  skills@1.5.23:
+  skills@1.9.1:
     dependencies:
+      nostics: 1.4.0
       tar: 7.5.22
-      yaml: 2.9.0
+      yaml: 2.9.1
 
   slash@3.0.0: {}
 
@@ -11004,6 +11015,8 @@ snapshots:
   yaml@2.8.2: {}
 
   yaml@2.9.0: {}
+
+  yaml@2.9.1: {}
 
   yargs-parser@20.2.9: {}
 

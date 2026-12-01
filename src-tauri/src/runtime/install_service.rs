@@ -24,8 +24,10 @@ pub fn build_runtime_install_service(
     execution: RuntimeExecutionDependencies,
     update_evidence: SourceEvidenceCoordinator,
     library_candidates: Arc<dyn LibraryCandidateSource>,
+    libraries: Arc<dyn crate::application::skill_libraries::SkillLibraryRepository>,
 ) -> RuntimeInstallService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts =
+        RuntimePlanningFactSource::for_current_user(registry, environments.clone(), libraries);
     let planner = ConcreteInstallPlanner::new(
         facts.clone(),
         RuntimeTargetFactResolver::new(environments.clone()),

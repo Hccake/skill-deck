@@ -143,18 +143,18 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
             const observedAt = incoming?.checkedAtEpochMs ?? 0;
             const previousObservedAt = comparisonObservedAt[result.name] ?? 0;
             const newerEvidence = observedAt > previousObservedAt;
-            const definitiveAmbiguity = result.error?.kind === 'upstreamSkillAmbiguous';
+            const definitiveResult = result.error?.kind === 'upstreamSkillAmbiguous' || result.reason === 'inconsistentContentBaseline';
             if (latestRequest > requestId && !newerEvidence) continue;
             let merged = latestRequest > requestId && previous
               ? { ...result, error: previous.error, freshness: previous.freshness }
               : result;
-            if (previous && (observedAt < previousObservedAt || (previous.status !== 'cannotCheck' && result.status === 'cannotCheck' && !definitiveAmbiguity))) {
+            if (previous && (observedAt < previousObservedAt || ((previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && result.status === 'cannotCheck' && !definitiveResult))) {
               merged = { ...merged, hasUpdate: previous.hasUpdate, status: previous.status, reason: previous.reason,
                 pathChange: previous.pathChange,
                 ...(observedAt < previousObservedAt ? { error: previous.error } : {}),
               };
             }
-            if (result.status !== 'cannotCheck' || definitiveAmbiguity) comparisonObservedAt[result.name] = Math.max(previousObservedAt, observedAt);
+            if (result.status !== 'cannotCheck' || definitiveResult) comparisonObservedAt[result.name] = Math.max(previousObservedAt, observedAt);
             results.set(result.name, merged);
             accepted.push(merged);
             if (incoming) {

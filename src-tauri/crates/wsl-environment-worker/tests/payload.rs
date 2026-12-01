@@ -31,6 +31,12 @@ fn worker_source_hash_matches_cli_reference_vectors() {
             "{}",
             vector["name"]
         );
+        assert_eq!(
+            acquired.portable_hash.as_deref(),
+            vector["expectedPortable"].as_str(),
+            "{}",
+            vector["name"]
+        );
         manager.remove_session("source-hash").unwrap();
     }
 }

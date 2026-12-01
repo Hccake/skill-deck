@@ -99,6 +99,7 @@ async fn verify_library_download(
             global_lock_path: temp.path().join("global-lock.json"),
             environment_variables: BTreeMap::new(),
         },
+        crate::native_workflow_integration_support::update_library_repository(temp.path()),
     );
     let targets = RuntimeTargetFactResolver::new(runtime.clone());
     let execution =
@@ -281,6 +282,13 @@ async fn verify_library_download(
     }
     assert_eq!(record["reacquisitionUrl"], url);
     assert_eq!(record["computedHash"].as_str().unwrap().len(), 64);
+    if !archive {
+        // 库成员沿用文件名和原始内容拼接后的 SHA-256。
+        assert_eq!(
+            record["computedHash"],
+            "ad45766dfa9cc05ae1061f9c12418e5e4babc82d300bb3aea15062273f910145"
+        );
+    }
     stored.libraries[0].skills[0].source_record["vendorField"] = serde_json::json!("preserved");
     repository.save(&environment, &stored).await?;
     let root = repository.resolve_collection(&environment, &id).await?.root;
@@ -378,6 +386,12 @@ async fn verify_library_download(
     let after = repository.load(&environment).await?;
     assert_eq!(after.libraries[0].id, id);
     assert_eq!(after.libraries[0].skills[0].name, "demo");
+    if !archive {
+        assert_eq!(
+            after.libraries[0].skills[0].source_record["computedHash"],
+            "2dffd851884abf9c4dae00f4aa8c8adadb781c11ff9feed474641545033cbc26"
+        );
+    }
     assert_eq!(
         after.libraries[0].skills[0].source_record["vendorField"],
         "preserved"

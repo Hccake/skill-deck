@@ -157,7 +157,11 @@ pub fn build_runtime_resource_service(
     registry: Arc<dyn AgentRegistrySnapshotSource>,
     libraries: Arc<dyn SkillLibraryRepository>,
 ) -> RuntimeResourceService {
-    let facts = RuntimePlanningFactSource::for_current_user(registry, environments.clone());
+    let facts = RuntimePlanningFactSource::for_current_user(
+        registry,
+        environments.clone(),
+        libraries.clone(),
+    );
     let targets = RuntimeTargetFactResolver::new(environments.clone());
     ResourceService::new(
         RuntimeResourceContextSource::new(facts, targets.clone(), libraries),
