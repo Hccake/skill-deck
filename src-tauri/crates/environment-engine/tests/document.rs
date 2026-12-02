@@ -63,6 +63,48 @@ fn conditional_document_write_rejects_a_changed_file_without_overwriting_it() {
 }
 
 #[test]
+fn conditional_document_write_checks_the_current_users_write_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o464, 0o446] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lock.json");
+        let revision = write_document_atomic(&path, None, b"old", 1024).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let result = write_document_atomic(&path, Some(&revision), b"new", 1024);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "document is not writable",
+            "mode {mode:o}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+    }
+}
+
+#[test]
+fn conditional_document_write_preserves_a_read_only_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lock.json");
+    let revision = write_document_atomic(&path, None, b"old", 1024).unwrap();
+    let writable = std::fs::metadata(&path).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&path, readonly).unwrap();
+    let result = write_document_atomic(&path, Some(&revision), b"new", 1024);
+    std::fs::set_permissions(&path, writable).unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "document is not writable");
+    assert_eq!(std::fs::read(path).unwrap(), b"old");
+}
+
+#[test]
 fn conditional_document_write_rejects_directory_and_symlink_targets() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("state");

@@ -67,6 +67,7 @@ pub enum DocumentWriteError {
     },
     Conflict,
     InvalidTarget,
+    NotWritable,
 }
 
 impl fmt::Display for DocumentWriteError {
@@ -81,6 +82,7 @@ impl fmt::Display for DocumentWriteError {
             }
             Self::Conflict => formatter.write_str("document changed since it was read"),
             Self::InvalidTarget => formatter.write_str("document target is not a regular file"),
+            Self::NotWritable => formatter.write_str("document is not writable"),
         }
     }
 }
@@ -131,24 +133,23 @@ fn write_document_platform(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(DocumentWriteError::InvalidTarget);
     }
-    let current = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(DocumentWriteError::InvalidTarget)
-        }
-        Ok(_) => crate::atomic_document::read_optional_bounded(path, max_current_bytes).map_err(
-            |_| DocumentWriteError::Io {
+    crate::atomic_document::ensure_writable_regular_target(path).map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::InvalidInput => DocumentWriteError::InvalidTarget,
+            std::io::ErrorKind::PermissionDenied => DocumentWriteError::NotWritable,
+            _ => DocumentWriteError::Io {
                 phase: WritePhase::BeforePublish,
                 publication: PublicationState::NotPublished,
             },
-        )?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            return Err(DocumentWriteError::Io {
+        }
+    })?;
+    let current =
+        crate::atomic_document::read_optional_bounded(path, max_current_bytes).map_err(|_| {
+            DocumentWriteError::Io {
                 phase: WritePhase::BeforePublish,
                 publication: PublicationState::NotPublished,
-            })
-        }
-    };
+            }
+        })?;
     let current_revision = current.as_deref().map(document_revision);
     if current_revision.as_deref() != expected_revision {
         return Err(DocumentWriteError::Conflict);

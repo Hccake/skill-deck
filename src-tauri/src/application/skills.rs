@@ -38,9 +38,22 @@ fn enrich_environment_skills_from_lock(
     enrich_environment_skills_from_lock_at(skills, bytes, schema, None)
 }
 
+#[cfg(test)]
 fn enrich_environment_skills_from_lock_at(
-    mut skills: Vec<InstalledSkill>,
+    skills: Vec<InstalledSkill>,
     bytes: Option<&[u8]>,
+    schema: LockSchema,
+    project_root: Option<&str>,
+) -> Result<Vec<InstalledSkill>, AppError> {
+    let document = bytes
+        .map(|bytes| LosslessLockDocument::parse_for_display(bytes, schema))
+        .transpose()?;
+    enrich_environment_skills_from_document(skills, document.as_ref(), schema, project_root)
+}
+
+fn enrich_environment_skills_from_document(
+    mut skills: Vec<InstalledSkill>,
+    document: Option<&LosslessLockDocument>,
     schema: LockSchema,
     project_root: Option<&str>,
 ) -> Result<Vec<InstalledSkill>, AppError> {
@@ -51,33 +64,17 @@ fn enrich_environment_skills_from_lock_at(
         skill.update_reason = Some("local-source".to_string());
         skill.source_filter = Some(crate::core::source_filter::SourceFilterInfo::local());
     }
-    let Some(bytes) = bytes else {
+    let Some(document) = document else {
         return Ok(skills);
     };
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Ok(skills);
-    };
-    let minimum_version = schema.current_version();
-    let Some(version) = root.get("version").and_then(serde_json::Value::as_u64) else {
-        return Ok(skills);
-    };
-    if version > schema.current_version() {
-        return Err(AppError::ConfigurationCorrupted {
-            message: format!("unsupported lock version {version}"),
-        });
-    }
-    if version < minimum_version {
+    // 项目 v1 由调用方完成内容摘要转换后再补充列表信息。
+    if schema == LockSchema::Project && document.version()? < schema.current_version() {
         return Ok(skills);
     }
-    let Some(entries) = root.get("skills").and_then(serde_json::Value::as_object) else {
-        return Ok(skills);
-    };
-    let Ok(document) = LosslessLockDocument::parse(bytes) else {
-        return Ok(skills);
-    };
+    let entries = document.skills();
 
     for skill in &mut skills {
-        let resolved = InstalledSkillResolver::resolve(&skill.name, &document)?;
+        let resolved = InstalledSkillResolver::resolve(&skill.name, document)?;
         let Some(value) = entries.get(&resolved.lock_key).cloned() else {
             continue;
         };
@@ -129,6 +126,168 @@ mod environment_tests {
     };
     use crate::core::agent_definition::AgentId;
     use crate::core::skill::{InstalledSkill, InstalledSkillLocation};
+
+    struct UnreadableRecords;
+    impl crate::application::update_records::InstalledUpdateRecordSnapshots for UnreadableRecords {
+        fn snapshot_installed_records<'a>(
+            &'a self,
+            _context: &'a crate::environment::types::SkillLocationRef,
+            _names: std::collections::BTreeSet<String>,
+        ) -> crate::application::update_records::UpdateRecordFuture<'a> {
+            Box::pin(async {
+                Err(crate::error::AppError::Json {
+                    message: "invalid installation records".into(),
+                })
+            })
+        }
+    }
+    impl crate::application::source_evidence::SourceEvidenceDetector for UnreadableRecords {
+        fn detect<'a>(
+            &'a self,
+            _request: crate::application::source_evidence::EvidenceDetectionRequest,
+            _previous: Option<crate::application::source_evidence::RemoteEvidenceEntry>,
+            _cancellation: crate::core::mutation::CancellationSignal,
+        ) -> crate::application::source_evidence::EvidenceFuture<'a> {
+            Box::pin(async {
+                Err(crate::error::AppError::Custom {
+                    message: "offline listing".into(),
+                })
+            })
+        }
+    }
+
+    async fn read_global_fixture(bytes: &[u8]) -> super::ListSkillsResult {
+        use super::*;
+        use crate::environment::agent_environment::AgentRuntimeSnapshot;
+        use crate::environment::planning::RuntimeTargetFactResolver;
+        use crate::environment::types::{EnvironmentStatus, SkillLocation};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".agents").join("skills");
+        for name in ["healthy", "broken"] {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test\n---\nContent\n"),
+            )
+            .unwrap();
+        }
+        let lock = temp.path().join(".agents").join(".skill-lock.json");
+        std::fs::write(&lock, bytes).unwrap();
+        let resolved = ContextResolver::resolve_native_from(
+            SkillLocationRef {
+                environment: EnvironmentRef::Native,
+                scope: SkillLocation::Global,
+            },
+            temp.path().into(),
+            lock.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let runtime = AgentRuntimeSnapshot {
+            environment: EnvironmentRef::Native,
+            registry_revision: "test".into(),
+            environment_revision: "test".into(),
+            availability: EnvironmentStatus::Available,
+            project_path: None,
+            agents: Default::default(),
+        };
+        let plan = build_skill_read_plan(&resolved, &runtime, &[]).unwrap();
+        let inspector = Arc::new(NativeInspector::new(EnvironmentRef::Native));
+        let snapshot = ReadService::new(vec![inspector.clone()])
+            .execute(&plan.read_plan)
+            .await
+            .unwrap();
+        let targets = RuntimeTargetFactResolver::new(Arc::new(WslRuntime::default()));
+        let libraries = crate::runtime::skill_libraries::RuntimeSkillLibraryRepository::new(
+            temp.path().join("libraries"),
+            Arc::new(WslRuntime::default()),
+            Arc::new(crate::core::projects::ProjectMigrationRegistry::new(
+                crate::core::projects::ProjectMigrationState::NotNeeded,
+            )),
+        );
+        let result = project_direct_skill_snapshot(
+            &plan,
+            snapshot,
+            &runtime,
+            &libraries,
+            &targets,
+            inspector.as_ref(),
+        )
+        .await
+        .unwrap();
+        let bytes_read = read_context_lock(&resolved, EnvironmentLockIo::Native)
+            .await
+            .unwrap();
+        let mut result = enrich_from_lock_bytes(result, &resolved, bytes_read).unwrap();
+        let updates = crate::application::update_check::UpdateCheckService::new(
+            UnreadableRecords,
+            crate::application::source_evidence::SourceEvidenceCoordinator::new(Arc::new(
+                UnreadableRecords,
+            )),
+        );
+        updates
+            .qualify_skills(&resolved.context, &mut result.skills)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(lock).unwrap(),
+            bytes,
+            "listing must not repair records on disk"
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn list_preserves_skills_and_known_sources_with_a_damaged_global_record() {
+        let result = read_global_fixture(br#"{"version":3,"skills":{
+            "healthy":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo","skillFolderHash":"tree","installedAt":"then","updatedAt":"now"},
+            "broken":null
+        }}"#).await;
+        assert_eq!(result.skills.len(), 2);
+        let healthy = result
+            .skills
+            .iter()
+            .find(|skill| skill.name == "healthy")
+            .unwrap();
+        assert_eq!(healthy.source.as_deref(), Some("owner/repo"));
+        let broken = result
+            .skills
+            .iter()
+            .find(|skill| skill.name == "broken")
+            .unwrap();
+        assert_eq!(
+            broken.source_filter.as_ref().unwrap().kind,
+            crate::core::source_filter::SourceFilterKind::Incomplete
+        );
+        assert!(!result.read_status.as_ref().unwrap().complete);
+        assert!(result
+            .skills
+            .iter()
+            .all(|skill| skill.can_run_update == Some(false) && skill.maintenance_error.is_some()));
+    }
+
+    #[tokio::test]
+    async fn list_preserves_local_content_when_global_records_cannot_be_interpreted() {
+        for bytes in [
+            b"{broken".as_slice(),
+            br#"{"skills":{}}"#,
+            br#"{"version":0,"skills":{}}"#,
+            br#"{"version":4,"skills":{}}"#,
+            br#"{"version":3,"skills":[]}"#,
+        ] {
+            let result = read_global_fixture(bytes).await;
+            assert_eq!(result.skills.len(), 2);
+            assert!(!result.read_status.unwrap().complete);
+            assert!(result.skills.iter().all(|skill| {
+                skill.source.is_none()
+                    && skill.source_filter.as_ref().unwrap().kind
+                        == crate::core::source_filter::SourceFilterKind::Incomplete
+                    && skill.can_run_update == Some(false)
+                    && skill.maintenance_error.is_some()
+            }));
+        }
+    }
 
     fn installed_skill(
         name: &str,
@@ -272,32 +431,26 @@ mod environment_tests {
     }
 
     #[test]
-    fn ignores_project_lock_with_unsupported_version() {
-        let skill = installed_skill(
-            "toolkit",
-            "Toolkit",
-            "/work/app/.agents/skills/toolkit",
-            InstalledSkillLocation::Project,
-            Vec::new(),
-        );
-        let lock = br#"{
-          "version": 0,
-          "skills": {
-            "toolkit": {
-              "source": "owner/repo",
-              "sourceType": "github",
-              "computedHash": "abc"
-            }
-          }
-        }"#;
-
-        let skill =
-            enrich_environment_skills_from_lock(vec![skill], Some(lock), LockSchema::Project)
-                .unwrap()
-                .pop()
-                .expect("skill");
-
-        assert_eq!(skill.source, None);
+    fn legacy_global_records_keep_their_source_in_the_skill_list() {
+        for version in [1, 2] {
+            let skill = installed_skill(
+                "toolkit",
+                "Toolkit",
+                "fixture/skills/toolkit",
+                InstalledSkillLocation::Global,
+                Vec::new(),
+            );
+            let lock = serde_json::to_vec(&serde_json::json!({"version":version,"skills":{"toolkit":{
+                "source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo",
+                "contentHash":"obsolete","skillFolderHash":42,"installedAt":"2026-01-01","updatedAt":"2026-02-01"
+            }}})).unwrap();
+            let result =
+                enrich_environment_skills_from_lock(vec![skill], Some(&lock), LockSchema::Global)
+                    .unwrap();
+            assert_eq!(result[0].source.as_deref(), Some("owner/repo"));
+            assert_eq!(result[0].source_type.as_deref(), Some("github"));
+            assert_eq!(result[0].installed_at.as_deref(), Some("2026-01-01"));
+        }
     }
 
     #[test]
@@ -583,18 +736,75 @@ fn enrich_from_lock_bytes(
     context: &ResolvedContext,
     lock_bytes: Option<Vec<u8>>,
 ) -> Result<ListSkillsResult, AppError> {
-    result.skills = enrich_environment_skills_from_lock_at(
+    use crate::application::skill_read::{
+        SkillReadIssue, SkillReadIssueCount, SkillReadStatus, MAX_PUBLIC_READ_ISSUES,
+    };
+    let schema = if context.project.is_some() {
+        LockSchema::Project
+    } else {
+        LockSchema::Global
+    };
+    let document = match lock_bytes
+        .as_deref()
+        .map(|bytes| LosslessLockDocument::parse_for_display(bytes, schema))
+        .transpose()
+    {
+        Ok(document) => document,
+        Err(AppError::Json { .. } | AppError::ConfigurationCorrupted { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    let incomplete = lock_bytes.is_some()
+        && document
+            .as_ref()
+            .is_none_or(|document| document.skills().values().any(|record| !record.is_object()));
+    result.skills = enrich_environment_skills_from_document(
         result.skills,
-        lock_bytes.as_deref(),
-        if context.project.is_some() {
-            LockSchema::Project
-        } else {
-            LockSchema::Global
-        },
+        document.as_ref(),
+        schema,
         context
             .project
             .as_ref()
             .map(|project| project.native_path.as_str()),
     )?;
+    if incomplete {
+        for skill in &mut result.skills {
+            skill.can_run_update = Some(false);
+            skill.can_check_for_updates = Some(false);
+            skill.can_check_automatically = Some(false);
+            skill.comparison_fingerprint = None;
+            skill
+                .maintenance_error
+                .get_or_insert_with(|| AppError::CapabilityUnavailable {
+                    capability: "installationRecordsInvalid".into(),
+                    path: Some(context.lock.native_path.clone()),
+                });
+            if document.is_none() {
+                skill.source_filter =
+                    Some(crate::core::source_filter::SourceFilterInfo::incomplete());
+                skill.update_reason = Some("missingSource".into());
+            }
+        }
+        let status = result.read_status.get_or_insert_with(|| SkillReadStatus {
+            complete: true,
+            issues: Vec::new(),
+            counts: Vec::new(),
+            omitted_count: 0,
+        });
+        status.complete = false;
+        let code = "invalidInstallationRecords".to_string();
+        status.counts.push(SkillReadIssueCount {
+            code: code.clone(),
+            count: 1,
+        });
+        if status.issues.len() < MAX_PUBLIC_READ_ISSUES {
+            status.issues.push(SkillReadIssue {
+                code,
+                path: context.lock.clone(),
+                agent_ids: Vec::new(),
+            });
+        } else {
+            status.omitted_count += 1;
+        }
+    }
     Ok(result)
 }

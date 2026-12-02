@@ -74,6 +74,7 @@ pub enum WorkerMutationError {
     Payload,
     Engine(EngineMutationError),
     Lock(engine_lock::LockError),
+    LockTarget { path: String, error: std::io::Error },
     Recovery(MutationRecoveryError),
     LockCommitUncertain { message: String },
     Io(std::io::Error),
@@ -630,6 +631,7 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
     {
         return Err(WorkerMutationError::InvalidRequest);
     }
+    check_lock_target(target)?;
     let current = read_optional(target)?;
     let legacy = match (&current, &lock.legacy_target) {
         (None, Some(path)) => read_optional(Path::new(path))?,
@@ -638,7 +640,7 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
     let mutation = engine_lock_mutation(lock)?;
     let applied = engine_lock::apply(current.as_deref(), legacy.as_deref(), &mutation)
         .map_err(WorkerMutationError::Lock)?;
-    publish_lock(target, current.as_deref(), mutation.schema, &applied)?;
+    publish_lock(target, current.as_deref(), &applied)?;
     Ok(MutationLockReceipt {
         entries_json: applied
             .receipt
@@ -668,29 +670,31 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
 fn publish_lock(
     target: &Path,
     current: Option<&[u8]>,
-    schema: engine_lock::LockSchema,
     applied: &engine_lock::AppliedLock,
 ) -> Result<(), WorkerMutationError> {
-    if schema == engine_lock::LockSchema::Project {
-        if applied.version == 2 {
-            engine_lock::ensure_regular_target(target)?;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        environment_engine::atomic_document::replace_if_unchanged(target, current, &applied.bytes)
-            .map_err(|error| match error.publication {
-                environment_engine::atomic_document::PublicationState::NotPublished => {
-                    WorkerMutationError::Io(std::io::Error::other(error.to_string()))
-                }
-                _ => WorkerMutationError::LockCommitUncertain {
-                    message: error.to_string(),
-                },
-            })?;
-    } else {
-        write_document_atomic(target, &applied.bytes)?;
+    check_lock_target(target)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
     }
+    environment_engine::atomic_document::replace_if_unchanged(target, current, &applied.bytes)
+        .map_err(|error| match error.publication {
+            environment_engine::atomic_document::PublicationState::NotPublished => {
+                WorkerMutationError::Io(std::io::Error::other(error.to_string()))
+            }
+            _ => WorkerMutationError::LockCommitUncertain {
+                message: error.to_string(),
+            },
+        })?;
     Ok(())
+}
+
+fn check_lock_target(target: &Path) -> Result<(), WorkerMutationError> {
+    environment_engine::atomic_document::ensure_writable_regular_target(target).map_err(|error| {
+        WorkerMutationError::LockTarget {
+            path: target.to_string_lossy().into_owned(),
+            error,
+        }
+    })
 }
 
 fn engine_lock_mutation(lock: &MutationLock) -> Result<EngineLockMutation, WorkerMutationError> {
@@ -762,46 +766,6 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, WorkerMutationError> {
     }
 }
 
-fn write_document_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkerMutationError> {
-    let parent = path.parent().ok_or(WorkerMutationError::InvalidRequest)?;
-    fs::create_dir_all(parent)?;
-    let legacy_backup = PathBuf::from(format!("{}.bak", path.display()));
-    match fs::remove_file(&legacy_backup) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let temporary = parent.join(format!(".skill-deck-document.{}", std::process::id()));
-    if fs::symlink_metadata(&temporary).is_ok() {
-        return Err(WorkerMutationError::InvalidRequest);
-    }
-    let mut committed = false;
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        set_private_file(&temporary)?;
-        use std::io::Write;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        committed = true;
-        fs::File::open(parent)?.sync_all()?;
-        Ok::<_, std::io::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) if committed => Err(WorkerMutationError::LockCommitUncertain {
-            message: error.to_string(),
-        }),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn engine_failure(phase: &str, error: EngineMutationError) -> MutationUnitOutcome {
     if error == EngineMutationError::Cancelled {
         MutationUnitOutcome::Cancelled
@@ -822,6 +786,22 @@ fn engine_failure(phase: &str, error: EngineMutationError) -> MutationUnitOutcom
 
 fn transaction_error_fields(error: &WorkerMutationError) -> (String, Vec<(String, String)>) {
     match error {
+        WorkerMutationError::LockTarget { path, error }
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            (
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    "documentNotWritable"
+                } else {
+                    "documentNotRegular"
+                }
+                .into(),
+                vec![("path".into(), path.clone())],
+            )
+        }
         WorkerMutationError::Lock(engine_lock::LockError::EntryConflict { key }) => (
             "lockConflictSkill".to_string(),
             vec![("skillName".to_string(), key.clone())],
@@ -1008,7 +988,7 @@ mod project_lock_publication_tests {
         };
         let applied = engine_lock::apply(Some(v1), None, &mutation).unwrap();
         fs::write(&path, v2).unwrap();
-        assert!(publish_lock(&path, Some(v1), mutation.schema, &applied).is_err());
+        assert!(publish_lock(&path, Some(v1), &applied).is_err());
         assert_eq!(fs::read(&path).unwrap(), v2);
     }
 }

@@ -85,7 +85,6 @@ pub struct LockReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedLock {
-    pub version: u64,
     pub bytes: Vec<u8>,
     pub receipt: LockReceipt,
 }
@@ -130,29 +129,6 @@ fn placement_only(current: &Value, replacement: &Value) -> bool {
         })
     };
     fields(current) == fields(replacement)
-}
-
-pub fn ensure_regular_target(path: &std::path::Path) -> std::io::Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    #[cfg(windows)]
-    let regular = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.is_file() && metadata.file_attributes() & 0x400 == 0
-    };
-    #[cfg(not(windows))]
-    let regular = metadata.is_file();
-    if regular {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "project lock must be a regular file",
-        ))
-    }
 }
 
 pub fn apply(
@@ -260,18 +236,8 @@ pub fn apply(
     };
     let mut bytes = serde_json::to_vec_pretty(&document.root).map_err(json_error)?;
     bytes.push(b'\n');
-    let version = document
-        .root
-        .get("version")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| LockError::InvalidDocument {
-            message: "lock version is missing".into(),
-        })?;
-    Ok(AppliedLock {
-        bytes,
-        receipt,
-        version,
-    })
+    ensure_supported_schema(&document.root, mutation.schema)?;
+    Ok(AppliedLock { bytes, receipt })
 }
 
 fn affected_keys(entry: &EntryMutation) -> Vec<&str> {
@@ -287,22 +253,61 @@ fn load_document(
     schema: LockSchema,
 ) -> Result<Document, LockError> {
     if let Some(bytes) = current {
-        ensure_supported_schema(bytes, schema)?;
-        return Document::parse(bytes);
+        return read_document(bytes, schema).map(|root| Document { root });
     }
     let Some(bytes) = legacy else {
         return Ok(Document::empty(schema));
     };
-    ensure_supported_schema(bytes, LockSchema::Global)?;
-    let document = Document::parse(bytes)?;
     match schema {
-        LockSchema::Global => Ok(document),
-        LockSchema::Project => convert_legacy_project(document),
+        LockSchema::Global => read_document(bytes, schema).map(|root| Document { root }),
+        LockSchema::Project => convert_legacy_project_document(Document::parse(bytes)?.root)
+            .map(|root| Document { root }),
     }
 }
 
-fn ensure_supported_schema(bytes: &[u8], schema: LockSchema) -> Result<(), LockError> {
-    let value: Value = serde_json::from_slice(bytes).map_err(json_error)?;
+/// 按记录所属范围读取；旧全局记录直接转换为当前字段，不读取安装目录。
+pub fn read_document(bytes: &[u8], schema: LockSchema) -> Result<Value, LockError> {
+    let root = read_document_for_display(bytes, schema)?;
+    if schema == LockSchema::Global
+        && root["skills"]
+            .as_object()
+            .expect("validated skills")
+            .values()
+            .any(|record| !record.is_object())
+    {
+        return Err(LockError::InvalidDocument {
+            message: "lock skill must be a JSON object".into(),
+        });
+    }
+    Ok(root)
+}
+
+/// 展示时保留损坏的条目，让调用方标识不完整结果；写入使用严格读取入口。
+pub fn read_document_for_display(bytes: &[u8], schema: LockSchema) -> Result<Value, LockError> {
+    let mut document = Document::parse(bytes)?;
+    ensure_supported_schema(&document.root, schema)?;
+    if schema == LockSchema::Global {
+        let version = document.root["version"]
+            .as_u64()
+            .expect("validated version");
+        for fields in document
+            .skills_mut()
+            .values_mut()
+            .filter_map(Value::as_object_mut)
+        {
+            if version < schema.current_version() {
+                if !fields.get("skillFolderHash").is_some_and(Value::is_string) {
+                    fields.insert("skillFolderHash".into(), Value::String(String::new()));
+                }
+                fields.remove("contentHash");
+            }
+        }
+        document.root["version"] = Value::from(schema.current_version());
+    }
+    Ok(document.root)
+}
+
+fn ensure_supported_schema(value: &Value, schema: LockSchema) -> Result<(), LockError> {
     let version = value
         .get("version")
         .and_then(Value::as_u64)
@@ -310,6 +315,11 @@ fn ensure_supported_schema(bytes: &[u8], schema: LockSchema) -> Result<(), LockE
             message: "lock version is missing".to_string(),
         })?;
     let supported = schema.current_version();
+    if version == 0 {
+        return Err(LockError::InvalidDocument {
+            message: "lock version must be positive".into(),
+        });
+    }
     if version > supported {
         Err(LockError::UnsupportedSchema { version, supported })
     } else {
@@ -324,6 +334,10 @@ struct Document {
 impl Document {
     fn parse(bytes: &[u8]) -> Result<Self, LockError> {
         let root: Value = serde_json::from_slice(bytes).map_err(json_error)?;
+        Self::from_value(root)
+    }
+
+    fn from_value(root: Value) -> Result<Self, LockError> {
         let object = root.as_object().ok_or_else(|| LockError::InvalidDocument {
             message: "lock root must be a JSON object".to_string(),
         })?;
@@ -457,7 +471,10 @@ fn merge_entry_fields(schema: LockSchema, current: Option<&Value>, replacement: 
     }
 }
 
-fn convert_legacy_project(document: Document) -> Result<Document, LockError> {
+/// 将旧项目路径中的全局格式记录转换为项目 v1，内容摘要由应用核验后转换。
+pub fn convert_legacy_project_document(root: Value) -> Result<Value, LockError> {
+    let document = Document::from_value(root)?;
+    ensure_supported_schema(&document.root, LockSchema::Global)?;
     let mut root =
         document
             .root
@@ -509,9 +526,7 @@ fn convert_legacy_project(document: Document) -> Result<Document, LockError> {
             Value::Object(replacement),
         );
     }
-    Ok(Document {
-        root: Value::Object(root),
-    })
+    Ok(Value::Object(root))
 }
 
 fn json_error(error: serde_json::Error) -> LockError {

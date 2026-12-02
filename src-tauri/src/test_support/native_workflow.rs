@@ -2576,9 +2576,33 @@ mod update_lifecycle {
                 .args(agents)
                 .arg("--yes")
                 .current_dir(&self.project_path)
+                .env_clear()
+                .envs(std::env::vars_os().filter(|(name, _)| {
+                    matches!(
+                        name.to_string_lossy().to_ascii_uppercase().as_str(),
+                        "PATH"
+                            | "PATHEXT"
+                            | "SYSTEMROOT"
+                            | "COMSPEC"
+                            | "WINDIR"
+                            | "TMPDIR"
+                            | "TEMP"
+                            | "TMP"
+                            | "LANG"
+                            | "LC_ALL"
+                            | "TZ"
+                    )
+                }))
                 .env("HOME", &home)
                 .env("USERPROFILE", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local").join("share"))
                 .env("XDG_STATE_HOME", home.join(".local").join("state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("APPDATA", home.join("AppData").join("Roaming"))
+                .env("LOCALAPPDATA", home.join("AppData").join("Local"))
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
                 .env("GIT_CONFIG_GLOBAL", &git_config)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("DISABLE_TELEMETRY", "1")
@@ -3107,7 +3131,7 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
-    #[ignore = "requires Node and pinned skills@1.9.1; run this filter with --ignored"]
+    #[ignore = "requires Node and pinned skills@1.10.0; run this filter with --ignored"]
     async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records() {
         for eve in [false, true] {
             let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;

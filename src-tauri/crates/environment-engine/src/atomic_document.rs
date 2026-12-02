@@ -84,6 +84,38 @@ enum Expectation<'a> {
     Snapshot(Option<&'a [u8]>),
 }
 
+/// 目标不存在时允许创建；现有目标必须是普通可写文件。检查不创建或截断文件。
+pub fn ensure_writable_regular_target(path: &std::path::Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.is_file() && metadata.file_attributes() & 0x400 == 0
+    };
+    #[cfg(not(windows))]
+    let regular = metadata.is_file();
+    if regular {
+        if metadata.permissions().readonly() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "document is read-only",
+            ))
+        } else {
+            // 仅打开现有文件检查当前用户的写权限，不创建或截断文件。
+            std::fs::OpenOptions::new().write(true).open(path).map(drop)
+        }
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "document must be a regular file",
+        ))
+    }
+}
+
 /// Publish complete bytes in an existing, authorized parent directory.
 /// A successful return includes file sync and, on Unix, parent-directory sync.
 /// Other platforms retain their existing directory-sync limitations.

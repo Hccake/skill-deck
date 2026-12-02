@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { AppError } from '@/bindings';
+import { formatCapabilityError } from './format-capability-error';
 
 const MAX_GIT_ERROR_DETAILS_CHARS = 2_000;
 
@@ -132,23 +133,15 @@ export function formatAppError(error: AppError, t: TFunction): string {
     case 'unsafePath':
     case 'unsafeSourceLink':
       return t('addSkill.error.storageUnsupported');
-    case 'capabilityUnavailable':
-      if (error.data.capability === 'installedSkillContentWrite' || error.data.capability === 'installedSkillCopy') return t(`mutation.result.errors.${error.data.capability}`);
-      if (error.data.capability === 'dependencyContentTarget') return t('mutation.result.errors.dependencyContentTarget', { path: error.data.path });
-      if (error.data.capability === 'libraryContentTarget') return t('mutation.result.errors.libraryContentTarget', { path: error.data.path });
-      if (error.data.capability === 'installedSkillFormat') return t('mutation.result.errors.installedSkillFormat', { path: error.data.path });
-      if (error.data.capability === 'sharedSkillLinkSource') return t('mutation.result.errors.sharedSkillLinkSource', { path: error.data.path });
-      if (error.data.capability === 'eveSingleFile') return t('mutation.result.errors.eveSingleFile', { path: error.data.path });
-      if (error.data.capability === 'installedSkillSourceAmbiguous') return t('mutation.result.errors.installedSkillSourceAmbiguous', { path: error.data.path });
-      if (error.data.capability === 'sourceDirectoryLinks') return t('addSkill.source.error.acquisitionReason.directoryLinksUnsupported');
-      if (error.data.capability === 'sourceSessionCapacity') return t('mutation.result.errors.sourceContentCapacity');
-      if (error.data.capability === 'payloadSessionCapacity') return t('mutation.result.errors.preparedContentCapacity');
-      if (error.kind === 'capabilityUnavailable'
-        && (error.data.capability === 'runtimeMaintenancePending'
-          || error.data.capability === 'runtimeMaintenanceFailed')) {
+    case 'capabilityUnavailable': {
+      const message = formatCapabilityError(error.data.capability, error.data.path, t);
+      if (message !== undefined) return message;
+      if (error.data.capability === 'runtimeMaintenancePending'
+        || error.data.capability === 'runtimeMaintenanceFailed') {
         return t('addSkill.error.runtimeMaintenance');
       }
       return t('addSkill.error.storageUnsupported');
+    }
     case 'selfCopy':
       return t('addSkill.error.selfCopy');
     case 'libraryReferenceConflict':

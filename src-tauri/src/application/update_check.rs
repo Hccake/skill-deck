@@ -97,12 +97,26 @@ where
         context: &crate::environment::types::SkillLocationRef,
         skills: &mut [crate::core::skill::InstalledSkill],
     ) -> Result<(), AppError> {
+        let names = skills
+            .iter_mut()
+            .filter_map(|skill| {
+                if skill.maintenance_error.is_some() {
+                    skill.can_run_update = Some(false);
+                    skill.can_check_for_updates = Some(false);
+                    skill.can_check_automatically = Some(false);
+                    skill.comparison_fingerprint = None;
+                    None
+                } else {
+                    Some(skill.name.clone())
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
         let records = self
             .subjects
-            .snapshot_installed_records(
-                context,
-                skills.iter().map(|skill| skill.name.clone()).collect(),
-            )
+            .snapshot_installed_records(context, names)
             .await?;
         let records = records
             .into_iter()
@@ -110,9 +124,6 @@ where
             .collect::<BTreeMap<_, _>>();
         for skill in skills {
             if skill.maintenance_error.is_some() {
-                skill.can_run_update = Some(false);
-                skill.can_check_for_updates = Some(false);
-                skill.can_check_automatically = Some(false);
                 continue;
             }
             match records.get(&skill.name) {

@@ -214,8 +214,8 @@ importers:
         specifier: ^3.8.4
         version: 3.8.4(@types/node@24.10.12)(supports-color@8.1.1)(typescript@5.9.3)
       skills:
-        specifier: 1.9.1
-        version: 1.9.1
+        specifier: 1.10.0
+        version: 1.10.0
       tw-animate-css:
         specifier: ^1.4.0
         version: 1.4.0
@@ -4752,8 +4752,8 @@ packages:
   sisteransi@1.0.5:
     resolution: {integrity: sha512-bLGGlR1QxBcynn2d5YmDX4MGjlZvy2MRBDRNHLJ8VI6l6+9FUiyTFNJ0IveOSP0bcXgVDPRcfGqA0pjaqUpfVg==}
 
-  skills@1.9.1:
-    resolution: {integrity: sha512-apCGOld13FyVhv3282T/PmDKdtaH/UI5idOGvzAfhOEsFu5lR5ih+oaYk8QbruH8Zyxh2DgBJORnnmOpz5s1Rw==}
+  skills@1.10.0:
+    resolution: {integrity: sha512-GCi3k1IoaJuRlra9ebby+ANYphAnkBiehRm6ql+FIGA33pM6cLGTWLyrzC+Pxt5HIT95q5o92niW8B0oKWM2fQ==}
     engines: {node: '>=22.20.0'}
     hasBin: true
 
@@ -10383,7 +10383,7 @@ snapshots:
 
   sisteransi@1.0.5: {}
 
-  skills@1.9.1:
+  skills@1.10.0:
     dependencies:
       nostics: 1.4.0
       tar: 7.5.22

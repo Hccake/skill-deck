@@ -55,7 +55,7 @@ impl LockRepository {
         let primary = self.io.observe(&target.primary).await?;
         if let Some(bytes) = primary.bytes.as_deref() {
             return Ok(ParsedLockSnapshot {
-                document: LosslessLockDocument::parse(bytes)?,
+                document: LosslessLockDocument::parse_scoped(bytes, target.schema)?,
                 primary,
             });
         }
@@ -71,11 +71,12 @@ impl LockRepository {
                 primary,
             });
         };
-        let document = LosslessLockDocument::parse(&bytes)?;
         Ok(ParsedLockSnapshot {
             document: match target.schema {
-                LockSchema::Global => document,
-                LockSchema::Project => convert_legacy_project_document(document)?,
+                LockSchema::Global => LosslessLockDocument::parse_scoped(&bytes, target.schema)?,
+                LockSchema::Project => {
+                    convert_legacy_project_document(LosslessLockDocument::parse(&bytes)?)?
+                }
             },
             primary,
         })
@@ -191,6 +192,56 @@ mod tests {
 
     fn read_json(path: &Path) -> Value {
         serde_json::from_slice(&fs::read(path).expect("read lock")).expect("parse lock")
+    }
+
+    #[tokio::test]
+    async fn legacy_global_read_is_pure_and_history_save_uses_current_format() {
+        for version in [1, 2] {
+            let temp = tempdir().unwrap();
+            let path = temp.path().join(".skill-lock.json");
+            let original = json!({"version":version,"lastSelectedAgents":["codex"],"futureRoot":true,"skills":{
+                "demo":{"source":"owner/repo","sourceType":"github","contentHash":"old","installMode":"copy","future":7}
+            }});
+            let bytes = serde_json::to_vec(&original).unwrap();
+            write(&path, &bytes);
+            let target = LockTarget {
+                primary: locator(&path),
+                legacy: None,
+                schema: LockSchema::Global,
+            };
+            let repository = LockRepository::new(EnvironmentLockIo::Native);
+            let document = repository
+                .read_document(&target)
+                .await
+                .unwrap()
+                .into_value();
+            assert_eq!(document["version"], 3);
+            assert_eq!(document["skills"]["demo"]["source"], "owner/repo");
+            assert_eq!(document["skills"]["demo"]["skillFolderHash"], "");
+            assert!(document["skills"]["demo"].get("contentHash").is_none());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let mut transaction = repository
+                .begin(
+                    target,
+                    LockMutationTargets {
+                        root_fields: vec!["lastSelectedAgents".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            let mut external = original;
+            external["futureRoot"] = json!({"external":true});
+            write(&path, &serde_json::to_vec(&external).unwrap());
+            transaction
+                .replace_root("lastSelectedAgents", json!(["claude-code"]))
+                .unwrap();
+            transaction.commit().await.unwrap();
+            let saved = read_json(&path);
+            assert_eq!(saved["version"], 3);
+            assert_eq!(saved["skills"], document["skills"]);
+            assert_eq!(saved["lastSelectedAgents"], json!(["claude-code"]));
+            assert_eq!(saved["futureRoot"], json!({"external":true}));
+        }
     }
 
     #[tokio::test]

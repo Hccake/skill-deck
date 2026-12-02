@@ -76,41 +76,7 @@ impl LockExpectedState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum LockEntryMutation {
-    Replace {
-        key: String,
-        replacement: Value,
-    },
-    Remove {
-        key: String,
-    },
-    MoveAndReplace {
-        from: String,
-        to: String,
-        replacement: Value,
-    },
-}
-
-impl LockEntryMutation {
-    #[cfg(test)]
-    pub fn target_key(&self) -> &str {
-        match self {
-            Self::Replace { key, .. } | Self::Remove { key } => key,
-            Self::MoveAndReplace { to, .. } => to,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn replacement(&self) -> Option<&Value> {
-        match self {
-            Self::Replace { replacement, .. } | Self::MoveAndReplace { replacement, .. } => {
-                Some(replacement)
-            }
-            Self::Remove { .. } => None,
-        }
-    }
-}
+pub use environment_engine::lock::EntryMutation as LockEntryMutation;
 
 #[derive(Debug, Clone)]
 pub struct PreparedLockMutation {
@@ -144,12 +110,19 @@ impl PreparedLockMutation {
 
     #[cfg(test)]
     pub fn skill_name(&self) -> &str {
-        self.entry.target_key()
+        match &self.entry {
+            LockEntryMutation::Replace { key, .. } | LockEntryMutation::Remove { key } => key,
+            LockEntryMutation::MoveAndReplace { to, .. } => to,
+        }
     }
 
     #[cfg(test)]
     pub fn replacement(&self) -> Option<&Value> {
-        self.entry.replacement()
+        match &self.entry {
+            LockEntryMutation::Replace { replacement, .. }
+            | LockEntryMutation::MoveAndReplace { replacement, .. } => Some(replacement),
+            LockEntryMutation::Remove { .. } => None,
+        }
     }
 }
 
@@ -215,27 +188,12 @@ where
 }
 
 fn engine_mutation(prepared: &PreparedLockMutation) -> environment_engine::lock::LockMutation {
-    use environment_engine::lock::{EntryMutation, LockMutation};
+    use environment_engine::lock::LockMutation;
 
     LockMutation {
         project_conversion: prepared.expected.project_conversion.clone(),
         schema: prepared.schema,
-        entry: match &prepared.entry {
-            LockEntryMutation::Replace { key, replacement } => EntryMutation::Replace {
-                key: key.clone(),
-                replacement: replacement.clone(),
-            },
-            LockEntryMutation::Remove { key } => EntryMutation::Remove { key: key.clone() },
-            LockEntryMutation::MoveAndReplace {
-                from,
-                to,
-                replacement,
-            } => EntryMutation::MoveAndReplace {
-                from: from.clone(),
-                to: to.clone(),
-                replacement: replacement.clone(),
-            },
-        },
+        entry: prepared.entry.clone(),
         root_replacements: prepared.root_replacements.clone(),
         expected_entries: prepared
             .expected
@@ -295,8 +253,7 @@ where
         .await?
         .bytes
     {
-        ensure_supported_schema(&bytes, schema)?;
-        return LosslessLockDocument::parse(&bytes);
+        return LosslessLockDocument::parse_scoped(&bytes, schema);
     }
     let Some(legacy) = legacy_target else {
         return Ok(LosslessLockDocument::empty(schema));
@@ -308,28 +265,12 @@ where
     else {
         return Ok(LosslessLockDocument::empty(schema));
     };
-    let document = LosslessLockDocument::parse(&bytes)?;
     match schema {
-        LockSchema::Global => Ok(document),
-        LockSchema::Project => convert_legacy_project_document(document),
+        LockSchema::Global => LosslessLockDocument::parse_scoped(&bytes, schema),
+        LockSchema::Project => {
+            convert_legacy_project_document(LosslessLockDocument::parse(&bytes)?)
+        }
     }
-}
-
-fn ensure_supported_schema(bytes: &[u8], schema: LockSchema) -> Result<(), AppError> {
-    let value: Value = serde_json::from_slice(bytes)?;
-    let version = value
-        .get("version")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| AppError::ConfigurationCorrupted {
-            message: "lock version is missing".to_string(),
-        })?;
-    let supported = schema.current_version();
-    if version > supported {
-        return Err(AppError::ConfigurationCorrupted {
-            message: format!("lock schema version {version} is newer than {supported}"),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -344,6 +285,62 @@ mod tests {
     use crate::storage::atomic_document::{
         AtomicDocumentIo, DocumentCommitReceipt, DocumentSnapshot, DocumentWriteFailure, IoFuture,
     };
+
+    #[tokio::test]
+    async fn legacy_global_planning_and_commit_share_current_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".skill-lock.json");
+        let original = br#"{"version":2,"skills":{"demo":{"source":"owner/repo","contentHash":"old"},"other":{"source":"kept","installMode":"copy"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let target = ResourceLocator {
+            environment: EnvironmentRef::Native,
+            native_path: path.to_string_lossy().into_owned(),
+        };
+        let io = Arc::new(crate::environment::native::atomic_file::NativeAtomicDocumentIo);
+        let document = load_lock_document(io.as_ref(), &target, None, LockSchema::Global)
+            .await
+            .unwrap();
+        assert_eq!(document.version().unwrap(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut expected =
+            LockExpectedState::capture(&document, ["demo", "other"], std::iter::empty::<&str>());
+        let committer = LockPlanCommitter::new(io);
+        let receipt = committer
+            .commit(PreparedLockMutation {
+                target: target.clone(),
+                legacy_target: None,
+                schema: LockSchema::Global,
+                entry: LockEntryMutation::Remove { key: "demo".into() },
+                root_replacements: BTreeMap::new(),
+                expected: expected.clone(),
+            })
+            .await
+            .unwrap();
+        expected.advance(&receipt);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 3);
+        assert_eq!(
+            saved["skills"]["other"],
+            json!({"source":"kept","installMode":"copy","skillFolderHash":""})
+        );
+        committer
+            .commit(PreparedLockMutation {
+                target,
+                legacy_target: None,
+                schema: LockSchema::Global,
+                entry: LockEntryMutation::Remove {
+                    key: "other".into(),
+                },
+                root_replacements: BTreeMap::new(),
+                expected,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()["skills"],
+            json!({})
+        );
+    }
 
     #[derive(Default)]
     struct FakeIo {

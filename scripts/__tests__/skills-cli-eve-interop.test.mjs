@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { EOL, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
@@ -83,18 +83,52 @@ async function createFixture(t) {
   return { root, home, project, source };
 }
 
-function cliEnvironment(home) {
+function cliEnvironment(home, inherited = process.env) {
+  const essentials = new Set([
+    "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR", "TMPDIR", "TEMP", "TMP",
+    "LANG", "LC_ALL", "TZ",
+  ]);
   return {
-    ...process.env,
+    ...Object.fromEntries(Object.entries(inherited).filter(([name]) => essentials.has(name.toUpperCase()))),
     HOME: home,
     USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_STATE_HOME: join(home, ".local", "state"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+    APPDATA: join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
+    CODEX_HOME: join(home, ".codex"),
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+    GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
     DISABLE_TELEMETRY: "1",
     DO_NOT_TRACK: "1",
     FORCE_COLOR: "0",
     NO_COLOR: "1",
   };
 }
+
+test("CLI subprocesses cannot inherit developer Agent paths or credentials", async (t) => {
+  const fixture = await createFixture(t);
+  const env = cliEnvironment(fixture.home, {
+    ...process.env,
+    CODEX_HOME: join(fixture.root, "outside"),
+    CLAUDE_CONFIG_DIR: join(fixture.root, "outside"),
+    XDG_CONFIG_HOME: join(fixture.root, "outside"),
+    GITHUB_TOKEN: "test-token",
+    NODE_OPTIONS: "--trace-warnings",
+    AI_AGENT: "codex",
+  });
+  const result = run(process.execPath, ["-e", "console.log(JSON.stringify(process.env))"], { env });
+  const child = JSON.parse(result.stdout);
+  assert.equal(child.CODEX_HOME, join(fixture.home, ".codex"));
+  assert.equal(child.CLAUDE_CONFIG_DIR, join(fixture.home, ".claude"));
+  assert.equal(child.XDG_CONFIG_HOME, join(fixture.home, ".config"));
+  assert.equal(child.GITHUB_TOKEN, undefined);
+  assert.equal(child.NODE_OPTIONS, undefined);
+  assert.equal(child.AI_AGENT, undefined);
+});
 
 function runSkills(fixture, args) {
   return run(process.execPath, [skillsBinary, ...args], {
@@ -135,7 +169,7 @@ test("uses the pinned Vercel Skills CLI", () => {
     env: cliEnvironment(join(repoRoot, ".tmp-skills-cli-home")),
   });
 
-  assert.equal(result.stdout.trim(), "1.9.1");
+  assert.equal(result.stdout.trim(), "1.10.0");
 });
 
 test("defaults to a private copy for one explicit Agent without creating a canonical installation", async (t) => {
@@ -150,6 +184,32 @@ test("defaults to a private copy for one explicit Agent without creating a canon
   );
   assert.equal(await pathExists(join(fixture.project, ".agents", "skills", skillName)), false);
   assert.ok((await readProjectLock(fixture.project)).skills[skillName]);
+});
+
+test("CLI preserves old global sources and converts their records when saving", async (t) => {
+  const fixture = await createFixture(t);
+  const lockPath = join(fixture.home, ".local", "state", "skills", ".skill-lock.json");
+  await mkdir(join(fixture.home, ".claude"), { recursive: true });
+  for (const version of [1, 2]) {
+    await writeJson(lockPath, {
+      version,
+      futureRoot: { keep: true },
+      skills: {
+        missing: { source: "owner/repo", sourceType: "github", contentHash: "obsolete", future: true },
+        invalid: { source: "owner/repo", sourceType: "github", skillFolderHash: 42 },
+        known: { source: "owner/repo", sourceType: "github", skillFolderHash: "tree", installMode: "copy" },
+      },
+    });
+    runSkills(fixture, ["add", fixture.source, "--skill", skillName, "--agent", "claude-code", "--global", "--copy", "--yes"]);
+    const lock = JSON.parse(await readFile(lockPath, "utf8"));
+    assert.equal(lock.version, 3);
+    assert.deepEqual(lock.skills.missing, { source: "owner/repo", sourceType: "github", skillFolderHash: "", future: true });
+    assert.equal(lock.skills.invalid.skillFolderHash, "");
+    assert.equal(lock.skills.known.skillFolderHash, "tree");
+    assert.equal(lock.skills.known.installMode, "copy");
+    assert.deepEqual(lock.futureRoot, { keep: true });
+    assert.ok(lock.skills[skillName]);
+  }
 });
 
 test("copies into two private-only Agent directories without creating a canonical installation", async (t) => {
@@ -228,19 +288,21 @@ test("replays Eve placement when updating from an offline Git source", async (t)
   const fixture = await createFixture(t);
   const gitSource = join(fixture.root, "source-repository.git");
   await writeSkill(gitSource, "version one");
-  run("git", ["init"], { cwd: gitSource });
-  run("git", ["config", "user.email", "skill-deck@example.invalid"], { cwd: gitSource });
-  run("git", ["config", "user.name", "Skill Deck Test"], { cwd: gitSource });
-  run("git", ["add", "."], { cwd: gitSource });
-  run("git", ["commit", "-m", "fixture: version one"], { cwd: gitSource });
+  await writeFile(join(gitSource, ".gitattributes"), "* -text\n", "utf8");
+  const git = (args) => run("git", args, { cwd: gitSource, env: cliEnvironment(fixture.home) });
+  git(["init"]);
+  git(["config", "user.email", "skill-deck@example.invalid"]);
+  git(["config", "user.name", "Skill Deck Test"]);
+  git(["add", "."]);
+  git(["commit", "-m", "fixture: version one"]);
 
   installFrom(fixture, pathToFileURL(gitSource).href, {
     subagents: ["root", "builder"],
   });
 
   await writeSkill(gitSource, "version two");
-  run("git", ["add", "."], { cwd: gitSource });
-  run("git", ["commit", "-m", "fixture: version two"], { cwd: gitSource });
+  git(["add", "."]);
+  git(["commit", "-m", "fixture: version two"]);
   runSkills(fixture, ["update", "--project", "--yes"]);
 
   const lock = await readProjectLock(fixture.project);
@@ -248,7 +310,7 @@ test("replays Eve placement when updating from an offline Git source", async (t)
   for (const target of [undefined, "builder"]) {
     assert.equal(
       await readFile(join(eveSkillPath(fixture.project, target), "payload.txt"), "utf8"),
-      `version two${EOL}`,
+      "version two\n",
     );
   }
 });

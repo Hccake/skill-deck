@@ -3,3 +3,5 @@ allowBuilds:
   esbuild: true
   geckodriver: false
   msw: true
+minimumReleaseAgeExclude:
+  - skills@1.10.0

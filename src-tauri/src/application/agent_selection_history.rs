@@ -172,6 +172,11 @@ mod tests {
             serde_json::json!({"global":["legacy"],"project":["legacy"]})
         );
         assert_eq!(value["futureField"], serde_json::json!({"enabled": true}));
+        assert_eq!(value["version"], 3);
+        assert_eq!(
+            value["skills"]["demo"],
+            serde_json::json!({"source":"owner/repo","sourceType":"github","skillFolderHash":"","installMode":"copy","future":7})
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -200,8 +205,8 @@ mod tests {
         io.write_atomic(
             &target.primary,
             serde_json::to_vec(&serde_json::json!({
-                "version": 3,
-                "skills": {},
+                "version": 1,
+                "skills": {"demo":{"source":"owner/repo","sourceType":"github","contentHash":"obsolete","installMode":"copy","future":7}},
                 "defaultTargetAgents": {"global": ["legacy"], "project": ["legacy"]},
                 "lastSelectedAgents": ["codex"],
                 "futureField": {"enabled": true}
@@ -214,16 +219,52 @@ mod tests {
             session: Box::new(session.clone()),
             workspace: workspace.clone(),
         };
+        let before: serde_json::Value = serde_json::from_slice(&io.read(&target.primary).await?)?;
+        assert_eq!(before["version"], 1);
         write_last_selected_agents_with_io(io, target, &["claude-code".to_string()]).await?;
         let io = EnvironmentLockIo::ActiveWsl {
-            session: Box::new(session),
-            workspace,
+            session: Box::new(session.clone()),
+            workspace: workspace.clone(),
         };
         let locator = ResourceLocator {
             environment,
             native_path: format!("{root}/skills-lock.json"),
         };
-        let value = serde_json::from_slice(&io.read(&locator).await?)?;
+        let bytes = io.read(&locator).await?;
+        for mode in ["464", "600"] {
+            let mut command = crate::background_process::tokio_command("wsl.exe");
+            command.args([
+                "--distribution",
+                distro_name,
+                "--exec",
+                "chmod",
+                mode,
+                &locator.native_path,
+            ]);
+            command.kill_on_drop(true);
+            let status = tokio::time::timeout(std::time::Duration::from_secs(15), command.status())
+                .await
+                .expect("chmod timed out")?;
+            assert!(status.success());
+            if mode == "464" {
+                let failure = write_last_selected_agents_with_io(
+                    EnvironmentLockIo::ActiveWsl {
+                        session: Box::new(session.clone()),
+                        workspace: workspace.clone(),
+                    },
+                    global_lock_target(locator.clone()),
+                    &["codex".into()],
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(failure, AppError::CapabilityUnavailable { capability, path }
+                    if capability == "documentNotWritable" && path.as_deref() == Some(locator.native_path.as_str()))
+                );
+                assert_eq!(io.read(&locator).await?, bytes);
+            }
+        }
+        let value = serde_json::from_slice(&bytes)?;
         Ok((initial, value))
     }
 

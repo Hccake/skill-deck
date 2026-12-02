@@ -1834,6 +1834,7 @@ async fn execute_document_write(
             .map_err(|error| error.to_string())?;
         return Ok(request_id);
     }
+    let target_path = preparation.path.clone();
     let result = tokio::task::spawn_blocking(move || {
         environment_engine::document::write_document_atomic(
             PathBuf::from(preparation.path).as_path(),
@@ -1859,8 +1860,24 @@ async fn execute_document_write(
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Err(environment_engine::document::DocumentWriteError::InvalidTarget) => {
-            send_error(&writer, request_id, "invalidTarget", "documentWrite")
+        Err(
+            error @ (environment_engine::document::DocumentWriteError::InvalidTarget
+            | environment_engine::document::DocumentWriteError::NotWritable),
+        ) => {
+            let code = if error == environment_engine::document::DocumentWriteError::NotWritable {
+                "documentNotWritable"
+            } else {
+                "documentNotRegular"
+            };
+            writer
+                .send_control(WireRecord::Control(Envelope {
+                    request_id,
+                    message: Message::Error {
+                        code: code.into(),
+                        phase: "beforePublish".into(),
+                        parameters: vec![("path".into(), target_path)],
+                    },
+                }))
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -1988,6 +2005,7 @@ async fn execute_document_remove(
             .map_err(|error| error.to_string())?;
         return Ok(request_id);
     }
+    let target_path = request.path.clone();
     let result = tokio::task::spawn_blocking(move || {
         environment_engine::document::remove_document_if_revision(
             PathBuf::from(request.path).as_path(),
@@ -2014,6 +2032,19 @@ async fn execute_document_remove(
             send_error(&writer, request_id, "invalidTarget", "documentRemove")
                 .await
                 .map_err(|error| error.to_string())?
+        }
+        Err(environment_engine::document::DocumentWriteError::NotWritable) => {
+            writer
+                .send_control(WireRecord::Control(Envelope {
+                    request_id,
+                    message: Message::Error {
+                        code: "documentNotWritable".into(),
+                        phase: "beforePublish".into(),
+                        parameters: vec![("path".into(), target_path)],
+                    },
+                }))
+                .await
+                .map_err(|error| error.to_string())?;
         }
         Err(environment_engine::document::DocumentWriteError::Io { phase, publication }) => {
             send_error(

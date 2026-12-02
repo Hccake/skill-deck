@@ -573,6 +573,14 @@ impl PreparedUnitExecutor for WslPreparedUnitExecutor {
                     parameters,
                     message,
                 } => Err(match code.as_str() {
+                    "documentNotWritable" | "documentNotRegular" => {
+                        mutation_parameter(&parameters, "path")
+                            .map(|path| AppError::CapabilityUnavailable {
+                                capability: code.clone(),
+                                path: Some(path.into()),
+                            })
+                            .unwrap_or_else(invalid_mutation_response)
+                    }
                     "staleTarget" => AppError::StaleTarget,
                     "stalePayload" => AppError::StalePayload,
                     "deadlineExceeded" => AppError::WslCommandTimedOut,
@@ -838,7 +846,7 @@ mod windows_worker_mutation_tests {
 
     #[tokio::test]
     #[ignore = "requires Windows with a WSL 2 distribution"]
-    async fn real_wsl2_worker_executes_and_acknowledges_one_remove_transaction() {
+    async fn real_wsl2_worker_preserves_linked_lock_and_commits_global_conversion() {
         let distro =
             std::env::var("SKILL_DECK_TEST_WSL_DISTRO").unwrap_or_else(|_| "Ubuntu".to_string());
         let fixture = format!(
@@ -882,6 +890,23 @@ mod windows_worker_mutation_tests {
         let environment = EnvironmentRef::Wsl {
             distro_name: distro.clone(),
         };
+        run_fixture(&distro, "set -eu; chmod 700 \"$1\"; printf '%s' '{\"version\":2,\"skills\":{\"demo\":{\"source\":\"owner/repo\",\"contentHash\":\"obsolete\"},\"kept\":{\"source\":\"other/repo\",\"future\":7}}}' > \"$1/lock.json\"; chmod 500 \"$1\"", &fixture).await;
+        let lock_target = ResourceLocator {
+            environment: environment.clone(),
+            native_path: format!("{fixture}/lock.json"),
+        };
+        let lock_io = crate::environment::wsl::operations::atomic_file::WslAtomicDocumentIo::new(
+            workspace.clone(),
+        );
+        let document = crate::storage::lock_plan::load_lock_document(
+            &lock_io,
+            &lock_target,
+            None,
+            crate::core::lossless_lock::LockSchema::Global,
+        )
+        .await
+        .unwrap();
+        assert_eq!(document.version().unwrap(), 3);
         let unit = ExecutionUnit {
             id: "remove-demo".to_string(),
             skill_name: "demo".to_string(),
@@ -898,14 +923,25 @@ mod windows_worker_mutation_tests {
             primary_entry: Some(PreparedEntryMutation {
                 key: key.clone(),
                 destination: ResourceLocator {
-                    environment,
+                    environment: environment.clone(),
                     native_path: destination.clone(),
                 },
                 action: PreparedEntryAction::Remove,
                 reader_agent_ids: Vec::new(),
             }),
             additional_entries: Vec::new(),
-            lock_mutation: None,
+            lock_mutation: Some(crate::storage::lock_plan::PreparedLockMutation {
+                target: lock_target.clone(),
+                legacy_target: None,
+                schema: crate::core::lossless_lock::LockSchema::Global,
+                entry: crate::storage::lock_plan::LockEntryMutation::Remove { key: "demo".into() },
+                root_replacements: BTreeMap::new(),
+                expected: crate::storage::lock_plan::LockExpectedState::capture(
+                    &document,
+                    ["demo"],
+                    std::iter::empty::<&str>(),
+                ),
+            }),
             expected_targets: vec![ExpectedTargetEntry {
                 key,
                 fingerprint,
@@ -930,18 +966,76 @@ mod windows_worker_mutation_tests {
                 .kind,
             crate::environment::wsl::operations::entry::PosixEntryKind::Missing
         );
-        run_fixture(&distro, "chmod 700 \"$1\"", &fixture).await;
+        run_fixture(&distro, "set -eu; chmod 700 \"$1\"; mv \"$1/lock.json\" \"$1/real.json\"; ln -s \"$1/real.json\" \"$1/lock.json\"", &fixture).await;
+        let prepared = executor
+            .prepare(&unit, &BTreeMap::new(), CancellationSignal::default())
+            .await
+            .unwrap();
+        let failure = executor
+            .execute(
+                prepared,
+                unit.lock_mutation.as_ref(),
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, crate::error::AppError::CapabilityUnavailable { capability, path }
+            if capability == "documentNotRegular" && path.as_deref() == Some(lock_target.native_path.as_str()))
+        );
+        run_fixture(&distro, "set -eu; test -L \"$1/lock.json\"; test -f \"$1/demo/SKILL.md\"; rm \"$1/lock.json\"; mv \"$1/real.json\" \"$1/lock.json\"", &fixture).await;
 
         let prepared = executor
             .prepare(&unit, &BTreeMap::new(), CancellationSignal::default())
             .await
             .unwrap();
+        run_fixture(&distro, "chmod 464 \"$1/lock.json\"", &fixture).await;
+        let failure = executor
+            .execute(
+                prepared,
+                unit.lock_mutation.as_ref(),
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, crate::error::AppError::CapabilityUnavailable { capability, path }
+            if capability == "documentNotWritable" && path.as_deref() == Some(lock_target.native_path.as_str()))
+        );
+        run_fixture(
+            &distro,
+            "set -eu; test -f \"$1/demo/SKILL.md\"; chmod 600 \"$1/lock.json\"",
+            &fixture,
+        )
+        .await;
+        let prepared = executor
+            .prepare(&unit, &BTreeMap::new(), CancellationSignal::default())
+            .await
+            .unwrap();
         let receipt = executor
-            .execute(prepared, None, CancellationSignal::default())
+            .execute(
+                prepared,
+                unit.lock_mutation.as_ref(),
+                CancellationSignal::default(),
+            )
             .await
             .unwrap();
 
         assert!(receipt.warnings.is_empty());
+        use crate::storage::atomic_document::AtomicDocumentIo;
+        let bytes = lock_io
+            .observe(&lock_target, 4096)
+            .await
+            .unwrap()
+            .bytes
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["version"], 3);
+        assert!(saved["skills"].get("demo").is_none());
+        assert_eq!(
+            saved["skills"]["kept"],
+            serde_json::json!({"source":"other/repo","future":7,"skillFolderHash":""})
+        );
         assert!(matches!(
             inspect_entries(&workspace, &[destination], None)
                 .await

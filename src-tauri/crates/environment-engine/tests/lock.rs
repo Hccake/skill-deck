@@ -3,6 +3,205 @@ use std::collections::BTreeMap;
 use environment_engine::lock::{apply, EntryMutation, LockError, LockMutation, LockSchema};
 use serde_json::json;
 
+fn replace_fixture_entry(
+    schema: LockSchema,
+    bytes: &[u8],
+    key: &str,
+    replacement: serde_json::Value,
+) -> serde_json::Value {
+    let current = environment_engine::lock::read_document(bytes, schema).unwrap();
+    let applied = apply(
+        Some(bytes),
+        None,
+        &LockMutation {
+            project_conversion: None,
+            schema,
+            entry: EntryMutation::Replace {
+                key: key.into(),
+                replacement,
+            },
+            root_replacements: BTreeMap::new(),
+            expected_entries: BTreeMap::from([(key.into(), Some(current["skills"][key].clone()))]),
+            expected_roots: BTreeMap::from([("version".into(), Some(current["version"].clone()))]),
+        },
+    )
+    .unwrap();
+    serde_json::from_slice(&applied.bytes).unwrap()
+}
+
+#[test]
+fn global_replacement_clears_known_optional_fields_and_keeps_future_data() {
+    let saved = replace_fixture_entry(
+        LockSchema::Global,
+        include_bytes!("../../../tests/fixtures/locks/cli-global-v3-future.json"),
+        "toolkit",
+        json!({"source":"owner/new-repo","sourceType":"github","sourceUrl":"https://github.com/owner/new-repo","skillFolderHash":"new-hash","installedAt":"then","updatedAt":"now"}),
+    );
+    let entry = &saved["skills"]["toolkit"];
+    assert_eq!(entry["source"], "owner/new-repo");
+    assert!(entry.get("pluginName").is_none());
+    assert_eq!(entry["cliOnlyFlag"], true);
+    assert_eq!(entry["futureEntry"]["revision"], 3);
+    assert_eq!(saved["skills"]["review"]["futureEntry"]["keep"], true);
+    assert_eq!(saved["futureRoot"]["schema"], 7);
+    assert_eq!(saved["futureArray"][1]["nested"], true);
+}
+
+#[test]
+fn project_replacement_clears_known_optional_fields_and_keeps_future_data() {
+    let saved = replace_fixture_entry(
+        LockSchema::Project,
+        include_bytes!("../../../tests/fixtures/locks/cli-project-v1-future.json"),
+        "toolkit",
+        json!({"source":"owner/new-repo","sourceType":"github","sourceUrl":"https://github.com/owner/new-repo","computedHash":"new-hash","skillPath":"skills/toolkit"}),
+    );
+    let entry = &saved["skills"]["toolkit"];
+    assert_eq!(entry["computedHash"], "new-hash");
+    for field in ["remoteHash", "subagents", "pluginName"] {
+        assert!(entry.get(field).is_none());
+    }
+    assert_eq!(entry["cliOnlyFlag"], true);
+    assert_eq!(entry["futureEntry"]["revision"], 4);
+    assert_eq!(saved["skills"]["review"]["futureEntry"]["keep"], true);
+    assert_eq!(saved["futureRoot"]["schema"], 8);
+}
+
+#[test]
+fn replacing_well_known_records_clears_source_fields_and_keeps_extensions() {
+    for (schema, bytes) in [
+        (
+            LockSchema::Global,
+            include_bytes!("../../../tests/fixtures/locks/cli-v1.5.22-global-well-known.json")
+                .as_slice(),
+        ),
+        (
+            LockSchema::Project,
+            include_bytes!("../../../tests/fixtures/locks/cli-v1.5.22-project-well-known.json")
+                .as_slice(),
+        ),
+    ] {
+        let saved = replace_fixture_entry(
+            schema,
+            bytes,
+            "ce:review",
+            json!({
+                "source":"owner/repo", "sourceType":"github", "sourceUrl":"https://github.com/owner/repo", "skillPath":"skills/review"
+            }),
+        );
+        let entry = &saved["skills"]["ce:review"];
+        assert!(entry.get("sourceBaseUrl").is_none());
+        assert!(entry.get("wellKnownDigest").is_none());
+        assert_eq!(entry["futureEntry"]["keep"], true);
+    }
+}
+
+#[test]
+fn legacy_project_reads_and_commits_reject_the_same_invalid_versions() {
+    for version in [0, 4] {
+        let root = json!({"version":version,"skills":{}});
+        assert!(environment_engine::lock::convert_legacy_project_document(root.clone()).is_err());
+        assert!(apply(
+            None,
+            Some(&serde_json::to_vec(&root).unwrap()),
+            &LockMutation {
+                project_conversion: None,
+                schema: LockSchema::Project,
+                entry: EntryMutation::Remove {
+                    key: "missing".into()
+                },
+                root_replacements: BTreeMap::new(),
+                expected_entries: BTreeMap::from([("missing".into(), None)]),
+                expected_roots: BTreeMap::from([("version".into(), Some(json!(1)))]),
+            }
+        )
+        .is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_write_guard_honors_effective_permissions_without_modifying_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lock.json");
+    std::fs::write(&path, b"original").unwrap();
+    for mode in [0o464, 0o446] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let result = environment_engine::atomic_document::ensure_writable_regular_target(&path);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    environment_engine::atomic_document::ensure_writable_regular_target(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+}
+
+#[test]
+fn global_reads_reject_damaged_and_future_formats() {
+    for document in [
+        json!({"skills":{}}),
+        json!({"version":0,"skills":{}}),
+        json!({"version":4,"skills":{}}),
+        json!({"version":2,"skills":{"demo":null}}),
+        json!({"version":3,"skills":{"demo":42}}),
+    ] {
+        assert!(
+            environment_engine::lock::read_document(
+                &serde_json::to_vec(&document).unwrap(),
+                LockSchema::Global,
+            )
+            .is_err(),
+            "{document}"
+        );
+    }
+}
+
+#[test]
+fn global_legacy_records_are_normalized_before_an_entry_commit() {
+    for version in [1, 2] {
+        let original = json!({"version":version,"lastSelectedAgents":["codex"],"futureRoot":true,"skills":{
+            "selected":{"source":"owner/repo","sourceType":"github","contentHash":"obsolete"},
+            "invalid":{"source":"other/repo","skillFolderHash":42,"contentHash":"obsolete","future":7},
+            "known":{"source":"kept/repo","skillFolderHash":"tree","installMode":"copy","installedAt":"then","updatedAt":"now"}
+        }});
+        let mutation = LockMutation {
+            project_conversion: None,
+            schema: LockSchema::Global,
+            entry: EntryMutation::Remove {
+                key: "selected".into(),
+            },
+            root_replacements: BTreeMap::new(),
+            expected_entries: BTreeMap::from([(
+                "selected".into(),
+                Some(json!({
+                    "source":"owner/repo","sourceType":"github","skillFolderHash":""
+                })),
+            )]),
+            expected_roots: BTreeMap::from([("version".into(), Some(json!(3)))]),
+        };
+        let result = apply(
+            Some(&serde_json::to_vec(&original).unwrap()),
+            None,
+            &mutation,
+        )
+        .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&result.bytes).unwrap();
+        assert_eq!(saved["version"], 3);
+        assert!(saved["skills"].get("selected").is_none());
+        assert_eq!(
+            saved["skills"]["invalid"],
+            json!({"source":"other/repo","skillFolderHash":"","future":7})
+        );
+        assert_eq!(saved["skills"]["known"], original["skills"]["known"]);
+        assert_eq!(saved["lastSelectedAgents"], json!(["codex"]));
+        assert_eq!(saved["futureRoot"], true);
+        assert_eq!(result.receipt.roots["version"], Some(json!(3)));
+    }
+}
+
 #[test]
 fn project_conversion_saves_all_hashes_with_the_selected_operation() {
     use environment_engine::lock::ProjectLockConversion;

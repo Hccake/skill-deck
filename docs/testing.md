@@ -64,7 +64,7 @@ Rust 单元测试使用 `MockRuntime` 构建 Tauri 应用时，测试夹具只�
 
 ### 第三方 CLI 安装兼容
 
-兼容测试使用锁定的 `skills@1.9.1` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 验证读取、受限操作、移除及 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。
+兼容测试使用锁定的 `skills@1.10.0` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 验证读取、受限操作、移除及 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。CLI 子进程只继承必要的系统环境，Home、XDG 与 Agent 配置目录指向测试目录，Git 配置和网络凭据保持隔离；遥测关闭。真实 CLI 用例同时核对旧全局记录保存后的转换结果。
 
 旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 
@@ -93,6 +93,16 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_ins
 全局内容摘要回归分别验证历史双算法比较与新写入的当前算法。库私有记录保持原算法。缓存回归验证同源摘要复用、名称匹配、Environment 隔离、迟到响应及 v2/v3 状态迁移后的等待时间保留。
 
 Windows Native 执行相同转换和维护用例；首个读取与保存流程通过后，运行真实 WSL 用例 `real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit`，校验当前 CLI 安装摘要、历史记录转换及 Worker 原子提交，再扩展其他维护流程。Worker 来自本轮源码。macOS 由质量工作流或实际设备执行相同共享测试及原生流程，其他平台的结果不能替代 macOS 验证。
+
+### 全局记录与 lock 写入保护
+
+列表回归通过真实临时目录验证正常与损坏记录共存、整份 JSON 无法解析及无效版本，检查已安装内容、来源、读取状态和更新资格。条目替换的字段清理、未知字段保留及冲突用例直接调用共享引擎或实际提交接口。旧项目路径的读取与提交使用相同版本校验。
+
+全局 v1/v2 用例覆盖只读浏览、来源展示、缺失及非字符串摘要、未知字段保留、最近 Agent 选择、维护提交、批量回执和损坏/未来格式。原子提交回归覆盖普通文件、末级链接、悬空链接、只读文件、无关 `.bak` 文件和目录回退。Unix 权限回归使用所有者不可写而组或其他用户可写的 `0464`、`0446` 权限模式，确认当前用户被系统拒绝写入时，记录字节保持不变；这些用例需要以普通用户运行。旧路径迁移分别验证只读文件与文件链接，确认新路径保存当前项目格式，旧记录及其链接保持原样。
+
+Windows Native 另外验证 junction 与文件共享占用。文件符号链接用例需要系统授予创建权限，使用 `#[ignore]` 标记；有权限时显式运行 `external_lock_links_are_preserved_at_commit`、`native_lock_io_preserves_links_and_their_targets` 和 `linked_legacy_lock_can_migrate_without_replacing_the_source_link`，缺少权限时记录未验证，junction 结果不能代替文件符号链接结果。
+
+真实 WSL 定向入口为 `wsl_history_round_trip_preserves_unowned_global_fields` 和 `real_wsl2_worker_preserves_linked_lock_and_commits_global_conversion`，分别通过文档写入与目录事务验证旧全局记录转换。目标是链接或当前用户没有写权限时，写入被拒绝，目录仍可回退；调整文件后可以再次提交，错误信息保留具体原因和路径。中英文错误格式化用例同时覆盖普通弹窗与批量结果。使用本轮源码生成的 Worker；macOS 继续由现有质量任务执行共享规则和 Native 用例。
 
 ### HTTP、时间与外部进程
 

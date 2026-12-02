@@ -352,6 +352,12 @@ fn write_catalog_document(
             crate::document::DocumentWriteError::Io { .. } => {
                 LibraryError::Io(std::io::Error::other("failed to write Library catalog"))
             }
+            crate::document::DocumentWriteError::NotWritable => {
+                LibraryError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Library catalog is not writable",
+                ))
+            }
         })
 }
 

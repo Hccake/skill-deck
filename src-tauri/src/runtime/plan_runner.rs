@@ -8,7 +8,7 @@ use crate::application::mutation::executor::{MutationFuture, MutationPlanExecuto
 use crate::application::mutation::plan::{MutationPlan, RuntimeRevisions};
 use crate::application::mutation::result::{ErrorReport, MutationUnitResult, MutationUnitStatus};
 use crate::core::mutation::CancellationSignal;
-use crate::environment::native::atomic_file::NativeAtomicDocumentIo;
+use crate::environment::lock_io::{require_native_lock_target, NativeLockDocumentIo};
 use crate::environment::native::materialize::{
     NativePreparedEntryExecutor, NativePreparedUnitExecutor,
 };
@@ -25,7 +25,7 @@ use crate::runtime::recovery::{RuntimeRecoveryGraph, RuntimeRecoveryService};
 use crate::storage::atomic_document::{AtomicDocumentIo, DocumentWriteFailure};
 use crate::storage::lock_plan::{LockCommitReceipt, LockPlanCommitter, PreparedLockMutation};
 
-pub struct RuntimeLockCommitter<I = NativeAtomicDocumentIo> {
+pub struct RuntimeLockCommitter<I = NativeLockDocumentIo> {
     io: Arc<I>,
 }
 
@@ -38,7 +38,7 @@ impl Default for RuntimeLockCommitter {
 impl RuntimeLockCommitter {
     pub fn new() -> Self {
         Self {
-            io: Arc::new(NativeAtomicDocumentIo),
+            io: Arc::new(NativeLockDocumentIo),
         }
     }
 }
@@ -64,25 +64,7 @@ where
                     AppError::StaleEnvironment,
                 ));
             }
-            if mutation.schema == environment_engine::lock::LockSchema::Project
-                && mutation
-                    .expected
-                    .root_snapshots
-                    .get("version")
-                    .and_then(|snapshot| snapshot.value())
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(2)
-            {
-                environment_engine::lock::ensure_regular_target(std::path::Path::new(
-                    &mutation.target.native_path,
-                ))
-                .map_err(|error| {
-                    DocumentWriteFailure::not_published(AppError::UnsafePath {
-                        path: mutation.target.native_path.clone(),
-                        reason: error.to_string(),
-                    })
-                })?;
-            }
+            require_native_lock_target(&mutation.target)?;
             LockPlanCommitter::new(Arc::clone(&self.io))
                 .commit(mutation.clone())
                 .await
@@ -574,25 +556,179 @@ mod tests {
         assert_eq!(fs::read(destination.join("SKILL.md")).unwrap(), b"new");
     }
 
+    #[tokio::test]
+    async fn read_only_legacy_lock_can_migrate_to_a_new_project_lock() {
+        migrate_read_only_legacy_lock(false).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "requires Windows file-symlink privilege")]
+    async fn linked_legacy_lock_can_migrate_without_replacing_the_source_link() {
+        migrate_read_only_legacy_lock(true).await;
+    }
+
+    async fn migrate_read_only_legacy_lock(linked: bool) {
+        let temp = tempdir().unwrap();
+        let target_path = temp.path().join("skills-lock.json");
+        let legacy_path = temp.path().join(".agents/.skill-lock.json");
+        fs::create_dir(legacy_path.parent().unwrap()).unwrap();
+        let backing = if linked {
+            temp.path().join("external-lock.json")
+        } else {
+            legacy_path.clone()
+        };
+        let original = br#"{"version":3,"futureRoot":true,"skills":{"demo":{"source":"owner/repo","sourceType":"github","skillFolderHash":"tree","future":7}}}"#;
+        fs::write(&backing, original).unwrap();
+        if linked {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&backing, &legacy_path).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&backing, &legacy_path).unwrap();
+        }
+        let writable = fs::metadata(&backing).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&backing, readonly).unwrap();
+        let locator = |path: &std::path::Path| ResourceLocator {
+            environment: EnvironmentRef::Native,
+            native_path: path.to_string_lossy().into_owned(),
+        };
+        let target = locator(&target_path);
+        let legacy = locator(&legacy_path);
+        let mut document = crate::storage::lock_plan::load_lock_document(
+            &crate::environment::native::atomic_file::NativeAtomicDocumentIo,
+            &target,
+            Some(&legacy),
+            LockSchema::Project,
+        )
+        .await
+        .unwrap();
+        document
+            .convert_project_hashes(BTreeMap::from([("demo".into(), String::new())]))
+            .unwrap();
+        let mutation = PreparedLockMutation {
+            target,
+            legacy_target: Some(legacy),
+            schema: LockSchema::Project,
+            entry: crate::storage::lock_plan::LockEntryMutation::Replace {
+                key: "new".into(),
+                replacement: serde_json::json!({"source":"other/repo","computedHash":""}),
+            },
+            root_replacements: BTreeMap::new(),
+            expected: LockExpectedState::capture(&document, ["new"], std::iter::empty::<&str>()),
+        };
+        let result = RuntimeLockCommitter::new().commit(&mutation).await;
+        let still_readonly = fs::metadata(&backing).unwrap().permissions().readonly();
+        fs::set_permissions(&backing, writable).unwrap();
+        result.unwrap();
+        assert!(still_readonly);
+        assert_eq!(fs::read(&backing).unwrap(), original);
+        if linked {
+            assert_eq!(fs::read_link(legacy_path).unwrap(), backing);
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(target_path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["futureRoot"], true);
+        assert_eq!(saved["skills"]["demo"]["future"], 7);
+        assert_eq!(saved["skills"]["demo"]["source"], "owner/repo");
+        assert_eq!(saved["skills"]["new"]["source"], "other/repo");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "requires Windows file-symlink privilege")]
+    async fn external_lock_links_are_preserved_at_commit() {
+        for (schema, version) in [
+            (LockSchema::Global, 3),
+            (LockSchema::Project, 1),
+            (LockSchema::Project, 2),
+        ] {
+            let temp = tempdir().unwrap();
+            let target = temp.path().join("skills-lock.json");
+            let external = temp.path().join("store.json");
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"version": version, "skills": {}})).unwrap();
+            fs::write(&external, &bytes).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&external, &target).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&external, &target).unwrap();
+            let mutation = PreparedLockMutation {
+                target: ResourceLocator {
+                    environment: EnvironmentRef::Native,
+                    native_path: target.to_string_lossy().into_owned(),
+                },
+                legacy_target: None,
+                schema,
+                entry: crate::storage::lock_plan::LockEntryMutation::Replace {
+                    key: "demo".into(),
+                    replacement: serde_json::json!({"computedHash":"new"}),
+                },
+                root_replacements: BTreeMap::new(),
+                expected: LockExpectedState::capture(
+                    &LosslessLockDocument::parse(&bytes).unwrap(),
+                    ["demo"],
+                    std::iter::empty::<&str>(),
+                ),
+            };
+            assert!(RuntimeLockCommitter::new().commit(&mutation).await.is_err());
+            assert_eq!(fs::read_link(target).unwrap(), external);
+            assert_eq!(fs::read(external).unwrap(), bytes);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn external_link_to_a_v2_lock_is_preserved_at_commit() {
+    async fn lock_replaced_by_a_link_after_read_is_preserved() {
+        use crate::storage::atomic_document::{DocumentSnapshot, IoFuture};
+        struct LinkAfterRead<I> {
+            inner: Arc<I>,
+            external: std::path::PathBuf,
+        }
+        impl<I: AtomicDocumentIo> AtomicDocumentIo for LinkAfterRead<I> {
+            fn observe<'a>(
+                &'a self,
+                target: &'a ResourceLocator,
+                max_bytes: u64,
+            ) -> IoFuture<'a, Result<DocumentSnapshot, AppError>> {
+                Box::pin(async move {
+                    let snapshot = self.inner.observe(target, max_bytes).await?;
+                    fs::rename(&target.native_path, &self.external)?;
+                    std::os::unix::fs::symlink(&self.external, &target.native_path)?;
+                    Ok(snapshot)
+                })
+            }
+            fn replace<'a>(
+                &'a self,
+                target: &'a ResourceLocator,
+                expected: DocumentSnapshot,
+                bytes: Vec<u8>,
+            ) -> IoFuture<'a, Result<DocumentSnapshot, DocumentWriteFailure>> {
+                self.inner.replace(target, expected, bytes)
+            }
+            fn remove<'a>(
+                &'a self,
+                target: &'a ResourceLocator,
+                expected: DocumentSnapshot,
+            ) -> IoFuture<'a, Result<(), DocumentWriteFailure>> {
+                self.inner.remove(target, expected)
+            }
+        }
         let temp = tempdir().unwrap();
-        let target = temp.path().join("skills-lock.json");
-        let external = temp.path().join("store.json");
-        let bytes = br#"{"version":2,"skills":{}}"#;
-        fs::write(&external, bytes).unwrap();
-        std::os::unix::fs::symlink(&external, &target).unwrap();
+        let path = temp.path().join("lock.json");
+        let external = temp.path().join("external.json");
+        let bytes = br#"{"version":3,"skills":{}}"#;
+        fs::write(&path, bytes).unwrap();
         let mutation = PreparedLockMutation {
             target: ResourceLocator {
                 environment: EnvironmentRef::Native,
-                native_path: target.to_string_lossy().into_owned(),
+                native_path: path.to_string_lossy().into_owned(),
             },
             legacy_target: None,
-            schema: LockSchema::Project,
+            schema: LockSchema::Global,
             entry: crate::storage::lock_plan::LockEntryMutation::Replace {
                 key: "demo".into(),
-                replacement: serde_json::json!({"computedHash":"new"}),
+                replacement: serde_json::json!({"source":"new"}),
             },
             root_replacements: BTreeMap::new(),
             expected: LockExpectedState::capture(
@@ -601,9 +737,53 @@ mod tests {
                 std::iter::empty::<&str>(),
             ),
         };
-        assert!(RuntimeLockCommitter::new().commit(&mutation).await.is_err());
-        assert_eq!(fs::read_link(target).unwrap(), external);
+        let io = LinkAfterRead {
+            inner: RuntimeLockCommitter::new().io,
+            external: external.clone(),
+        };
+        assert!(RuntimeLockCommitter::with_io(Arc::new(io))
+            .commit(&mutation)
+            .await
+            .is_err());
+        assert_eq!(fs::read_link(path).unwrap(), external);
         assert_eq!(fs::read(external).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn lock_junctions_are_preserved_at_commit() {
+        for schema in [LockSchema::Global, LockSchema::Project] {
+            let temp = tempdir().unwrap();
+            let external = temp.path().join("external");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("keep"), b"untouched").unwrap();
+            let target = temp.path().join("skills-lock.json");
+            junction::create(&external, &target).unwrap();
+            let mutation = PreparedLockMutation {
+                target: ResourceLocator {
+                    environment: EnvironmentRef::Native,
+                    native_path: target.to_string_lossy().into_owned(),
+                },
+                legacy_target: None,
+                schema,
+                entry: crate::storage::lock_plan::LockEntryMutation::Remove { key: "demo".into() },
+                root_replacements: BTreeMap::new(),
+                expected: LockExpectedState::capture(
+                    &LosslessLockDocument::empty(schema),
+                    ["demo"],
+                    std::iter::empty::<&str>(),
+                ),
+            };
+            let failure = RuntimeLockCommitter::new()
+                .commit(&mutation)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failure.error, AppError::CapabilityUnavailable { capability, .. } if capability == "documentNotRegular")
+            );
+            assert!(junction::exists(&target).unwrap());
+            assert_eq!(fs::read(external.join("keep")).unwrap(), b"untouched");
+        }
     }
 
     #[tokio::test]

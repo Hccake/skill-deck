@@ -100,7 +100,7 @@ pub struct SkillReadStatus {
     pub omitted_count: u32,
 }
 
-const MAX_PUBLIC_READ_ISSUES: usize = 256;
+pub(crate) const MAX_PUBLIC_READ_ISSUES: usize = 256;
 
 #[derive(Default)]
 struct SkillReadIssueCollector {

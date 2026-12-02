@@ -1034,7 +1034,7 @@ enum WslWorkflow {
 }
 
 #[tokio::test]
-#[ignore = "requires Windows, a matching Worker, and skills@1.9.1 in the target WSL distribution"]
+#[ignore = "requires Windows, a matching Worker, and skills@1.10.0 in the target WSL distribution"]
 async fn real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit() {
     run_wsl_update(WslWorkflow::ProjectConversion).await;
 }
@@ -1045,7 +1045,7 @@ async fn run_wsl_update(workflow: WslWorkflow) {
     let node = std::env::var("SKILL_DECK_TEST_WSL_NODE")
         .expect("set the target distribution Node executable");
     let cli = std::env::var("SKILL_DECK_TEST_WSL_CLI")
-        .expect("set the target distribution skills@1.9.1 cli.mjs");
+        .expect("set the target distribution skills@1.10.0 cli.mjs");
     let runtime = Arc::new(WslRuntime::for_wsl_test());
     let session = runtime
         .connect(&distro)
@@ -1094,9 +1094,9 @@ fi
 if [ "$6" = eve ]; then
   mkdir -p agent/subagents/research agent/subagents/writer
   printf '%s\n' '{"dependencies":{"eve":"*"}}' > package.json
-  HOME="$root/home" USERPROFILE="$root/home" GIT_CONFIG_GLOBAL="$root/home/gitconfig" GIT_CONFIG_NOSYSTEM=1 DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 "$node" "$cli" add "$public" --skill alpha --agent eve --subagent research writer --yes
+  env -i PATH="$PATH" HOME="$root/home" USERPROFILE="$root/home" XDG_CONFIG_HOME="$root/home/.config" XDG_STATE_HOME="$root/home/.local/state" XDG_DATA_HOME="$root/home/.local/share" XDG_CACHE_HOME="$root/home/.cache" CODEX_HOME="$root/home/.codex" CLAUDE_CONFIG_DIR="$root/home/.claude" GIT_CONFIG_GLOBAL="$root/home/gitconfig" GIT_CONFIG_NOSYSTEM=1 DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 "$node" "$cli" add "$public" --skill alpha --agent eve --subagent research writer --yes
 else
-  HOME="$root/home" USERPROFILE="$root/home" GIT_CONFIG_GLOBAL="$root/home/gitconfig" GIT_CONFIG_NOSYSTEM=1 DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 "$node" "$cli" add "$public" --skill alpha --agent codebuddy --yes
+  env -i PATH="$PATH" HOME="$root/home" USERPROFILE="$root/home" XDG_CONFIG_HOME="$root/home/.config" XDG_STATE_HOME="$root/home/.local/state" XDG_DATA_HOME="$root/home/.local/share" XDG_CACHE_HOME="$root/home/.cache" CODEX_HOME="$root/home/.codex" CLAUDE_CONFIG_DIR="$root/home/.claude" GIT_CONFIG_GLOBAL="$root/home/gitconfig" GIT_CONFIG_NOSYSTEM=1 DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 "$node" "$cli" add "$public" --skill alpha --agent codebuddy --yes
 fi
 "#, &[root.clone(), node, cli, mapped.clone(), remote.source(), if eve { "eve".into() } else { "private".into() }, historical]).await.unwrap();
 

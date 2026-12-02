@@ -336,6 +336,22 @@ fn document_write_response_failure(
     expected: &str,
 ) -> DocumentWriteFailure {
     match message {
+        environment_protocol::Message::Error {
+            code,
+            phase,
+            parameters,
+        } if matches!(code.as_str(), "documentNotWritable" | "documentNotRegular") => {
+            DocumentWriteFailure::not_published_at(
+                document_write_phase(&phase),
+                AppError::CapabilityUnavailable {
+                    capability: code,
+                    path: parameters
+                        .into_iter()
+                        .find(|(key, _)| key == "path")
+                        .map(|(_, value)| value),
+                },
+            )
+        }
         environment_protocol::Message::Error { code, phase, .. } if code == "documentConflict" => {
             DocumentWriteFailure::not_published_at(
                 document_write_phase(&phase),
@@ -413,6 +429,28 @@ mod tests {
     use super::document_write_response_failure;
     use crate::error::AppError;
     use crate::storage::atomic_document::{PublicationState, WritePhase};
+
+    #[test]
+    fn worker_document_target_errors_keep_the_reason_and_path() {
+        for code in ["documentNotWritable", "documentNotRegular"] {
+            let failure = document_write_response_failure(
+                environment_protocol::Message::Error {
+                    code: code.into(),
+                    phase: "beforePublish".into(),
+                    parameters: vec![("path".into(), "/project/skills-lock.json".into())],
+                },
+                "DocumentWritten",
+            );
+            assert_eq!(failure.publication, PublicationState::NotPublished);
+            assert_eq!(
+                failure.error,
+                AppError::CapabilityUnavailable {
+                    capability: code.into(),
+                    path: Some("/project/skills-lock.json".into()),
+                }
+            );
+        }
+    }
 
     #[test]
     fn document_conflict_maps_to_stale_target() {
