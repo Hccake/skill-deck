@@ -1351,6 +1351,13 @@ mod tests {
                 matches!(result, Err(AppError::CapabilityUnavailable { ref capability, .. }) if capability == "sourceDirectoryLinks"),
                 "{path}: {result:?}"
             );
+            let resolved = selected
+                .resolve_saved_skill_path(&discovery, "demo", path, CancellationSignal::default())
+                .await;
+            assert!(
+                matches!(resolved, Err(AppError::CapabilityUnavailable { ref capability, .. }) if capability == "sourceDirectoryLinks"),
+                "{path}: {resolved:?}"
+            );
         }
         selected
             .ensure_saved_path(&discovery, "real/demo", CancellationSignal::default())
@@ -1400,6 +1407,36 @@ mod tests {
             .await
             .unwrap();
         let acquisition = SelectedPayloadAcquisitionService::new(manager.clone());
+        assert_eq!(
+            acquisition
+                .resolve_saved_skill_path(&discovery, "deep", folder, CancellationSignal::default())
+                .await
+                .unwrap(),
+            format!("{folder}/SKILL.md")
+        );
+        assert!(
+            matches!(acquisition.resolve_saved_skill_path(&discovery, "previous-name", folder, CancellationSignal::default()).await, Err(AppError::UpstreamSkillNameChanged { actual_name, .. }) if actual_name == "deep")
+        );
+        let cancelled = CancellationSignal::default();
+        cancelled.cancel();
+        assert_eq!(
+            acquisition
+                .resolve_saved_skill_path(&discovery, "deep", folder, cancelled)
+                .await,
+            Err(AppError::MutationCancelled)
+        );
+        fs::create_dir_all(source.path().join("unreadable/SKILL.md")).unwrap();
+        assert!(matches!(
+            acquisition
+                .resolve_saved_skill_path(
+                    &discovery,
+                    "deep",
+                    "unreadable",
+                    CancellationSignal::default()
+                )
+                .await,
+            Err(AppError::Io { .. })
+        ));
         acquisition
             .ensure_saved_path(&discovery, folder, CancellationSignal::default())
             .await

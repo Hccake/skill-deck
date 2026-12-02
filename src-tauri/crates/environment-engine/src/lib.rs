@@ -7,6 +7,7 @@ pub mod directory;
 pub mod document;
 pub mod entry;
 pub mod git_ref;
+pub mod git_source;
 pub mod inspection;
 pub mod library;
 pub mod linux_mutation;

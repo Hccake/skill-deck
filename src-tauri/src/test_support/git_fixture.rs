@@ -52,13 +52,13 @@ impl SkillTreeFixture {
         .expect("write root Skill");
     }
 
-    pub(crate) fn add_internal_skill(&self, name: &str) {
+    pub(crate) fn add_internal_skill(&self, name: &str, marker: &str) {
         let directory = self.work.join(name);
         fs::create_dir_all(&directory).expect("create internal Skill directory");
         fs::write(
             directory.join("SKILL.md"),
             format!(
-                "---\nname: {name}\ndescription: internal test skill\nmetadata:\n  internal: true\n---\n"
+                "---\nname: {name}\ndescription: internal test skill\nmetadata:\n  internal: {marker}\n---\n"
             ),
         )
         .expect("write internal Skill");
@@ -337,6 +337,31 @@ impl BareSkillRepo {
         run_git(&self.work, &["mv", previous, "relocation-intermediate"]);
         run_git(&self.work, &["mv", "relocation-intermediate", next]);
         self.publish_worktree("relocate skill");
+    }
+
+    pub(crate) fn add_submodule(&self, source: &str, path: &str) {
+        run_git(
+            &self.work,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--",
+                source,
+                path,
+            ],
+        );
+        self.publish_worktree("add submodule");
+    }
+
+    pub(crate) fn add_shadow_skill(&self, name: &str) {
+        let document = format!("---\nname: {name}\ndescription: shadow content\n---\n");
+        fs::write(self.work.join("SKILL.md"), &document).unwrap();
+        let mirror = self.work.join(".mirror").join(name);
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("SKILL.md"), document).unwrap();
+        self.publish_worktree("add same-name source directories");
     }
 }
 

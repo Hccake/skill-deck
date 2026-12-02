@@ -22,6 +22,215 @@ use tokio_util::codec::FramedRead;
 use wsl_environment_worker::file_sha256;
 
 #[tokio::test]
+async fn submodule_inspection_bounds_output_and_cleans_up_after_timeout_or_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (mode, expected) in [
+        ("invalid", "sourceSubmodulesIncomplete"),
+        ("oversized", "sourceSubmodulesIncomplete"),
+        ("failure", "gitFailed"),
+        ("timeout", "deadlineExceeded"),
+        ("cancel", "cancelled"),
+        ("pipe-timeout-out", "deadlineExceeded"),
+        ("pipe-timeout-err", "deadlineExceeded"),
+        ("pipe-cancel-out", "cancelled"),
+        ("pipe-cancel-err", "cancelled"),
+    ] {
+        let binary = env!("CARGO_BIN_EXE_wsl-environment-worker");
+        let home = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let pid_file = tools.path().join("submodule.pid");
+        let descendant_pid_file = tools.path().join("descendant.pid");
+        let cancel = mode.contains("cancel");
+        let inherited_pipe = mode.starts_with("pipe-");
+        let git = tools.path().join("git");
+        // 只替换 Git 进程边界，实际运行 Worker、协议、时限和来源清理。
+        std::fs::write(
+            &git,
+            r#"#!/bin/sh
+revision=0123456789abcdef0123456789abcdef01234567
+for last; do :; done
+for arg; do
+  case "$arg" in
+    ls-remote) printf '%s\trefs/heads/main\n' "$revision"; exit 0 ;;
+    init) /bin/mkdir -p "$last"; exit 0 ;;
+    rev-parse) printf '%s\n' "$revision"; exit 0 ;;
+    submodule)
+      printf '%s\n' "$$" > "$SKILL_DECK_TEST_PID"
+      case "$SKILL_DECK_TEST_STATUS" in
+        invalid) printf '%s\n' 'unexpected status'; exit 0 ;;
+        failure) exit 42 ;;
+        oversized)
+          i=0
+          while [ "$i" -lt 8000 ]; do
+            printf ' %s vendor/module (main)\n' "$revision"
+            i=$((i+1))
+          done
+          exit 0 ;;
+        timeout|cancel) exec /bin/sleep 30 ;;
+        pipe-*)
+          case "$SKILL_DECK_TEST_STATUS" in
+            *-out) /bin/sleep 4 2>/dev/null & ;;
+            *-err) /bin/sleep 4 >/dev/null & ;;
+          esac
+          printf '%s\n' "$!" > "$SKILL_DECK_TEST_DESCENDANT_PID"
+          exit 0 ;;
+      esac ;;
+  esac
+done
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(binary)
+            .env("WSL_DISTRO_NAME", "Ubuntu")
+            .env("HOME", home.path())
+            .env("PATH", tools.path())
+            .env("SKILL_DECK_TEST_PID", &pid_file)
+            .env("SKILL_DECK_TEST_DESCENDANT_PID", &descendant_pid_file)
+            .env("SKILL_DECK_TEST_STATUS", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let worker_pid = child.id().unwrap();
+        let (writer, writer_task) = environment_protocol::spawn_writer(child.stdin.take().unwrap());
+        let mut reader = FramedRead::new(child.stdout.take().unwrap(), codec());
+        writer
+            .send_control(WireRecord::Control(Envelope {
+                request_id: 1,
+                message: Message::Handshake {
+                    build_id: file_sha256(std::path::Path::new(binary)).unwrap(),
+                },
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), next_message(&mut reader))
+                .await
+                .unwrap()
+                .message,
+            Message::HandshakeResult { .. }
+        ));
+        writer
+            .send_control(WireRecord::Control(Envelope {
+                request_id: 2,
+                message: Message::AcquireGitSource {
+                    request: environment_protocol::GitSourceRequest {
+                        url: "file:///fixture.git".into(),
+                        git_ref: Some("main".into()),
+                        proxy: None,
+                        deadline_millis: if mode.contains("timeout") {
+                            1500
+                        } else {
+                            10_000
+                        },
+                    },
+                },
+            }))
+            .await
+            .unwrap();
+        if cancel {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                        let main_exited =
+                            !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists();
+                        if !inherited_pipe || (main_exited && descendant_pid_file.exists()) {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            writer
+                .send_control(WireRecord::Control(Envelope {
+                    request_id: 3,
+                    message: Message::Cancel {
+                        target_request_id: 2,
+                    },
+                }))
+                .await
+                .unwrap();
+        }
+        // 主进程取消来源请求后不再等待业务响应；Worker 负责结束任务并清理来源。
+        let response = if cancel {
+            None
+        } else {
+            Some(
+                timeout(Duration::from_secs(10), next_message(&mut reader))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let git_pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let source_prefix = format!("skill-deck-discovery-worker-{worker_pid}-");
+        let cleaned = timeout(Duration::from_secs(2), async {
+            loop {
+                let source_exists = std::fs::read_dir("/tmp").unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&source_prefix)
+                });
+                let descendant_stopped = std::fs::read_to_string(&descendant_pid_file)
+                    .ok()
+                    .is_none_or(|pid| {
+                        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+                        stat.is_err()
+                            || stat.is_ok_and(|stat| {
+                                stat.rsplit_once(") ")
+                                    .is_some_and(|(_, state)| state.starts_with('Z'))
+                            })
+                    });
+                if !source_exists
+                    && !std::path::Path::new(&format!("/proc/{git_pid}")).exists()
+                    && descendant_stopped
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        writer
+            .send_control(WireRecord::Control(Envelope {
+                request_id: 4,
+                message: Message::Shutdown,
+            }))
+            .await
+            .unwrap();
+        drop(writer);
+        writer_task.await.unwrap().unwrap();
+        assert!(timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        if let Some(response) = response {
+            assert!(
+                matches!(response, Envelope { request_id: 2, message: Message::Error { ref code, .. } } if code == expected),
+                "{mode}: {response:?}"
+            );
+        }
+        assert!(
+            cleaned.is_ok(),
+            "{mode}: cancelled or failed source remained active"
+        );
+    }
+}
+
+#[tokio::test]
 async fn worker_binary_handshakes_observes_home_and_shuts_down() {
     let binary = env!("CARGO_BIN_EXE_wsl-environment-worker");
     let build_id = file_sha256(std::path::Path::new(binary)).unwrap();

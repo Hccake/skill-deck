@@ -63,6 +63,8 @@ GitHub 简写中，`owner/repo@v1.2.3`、`owner/repo@1.2` 及完整 40 位 SHA �
 
 来源解析、发现顺序和记录格式的兼容约束见[skills CLI 参考与兼容](./skills-cli-reference.md#来源解析与发现)。
 
+内部标记接受 `metadata.internal: true`、字符串 `"true"` 和 `"1"`，其他值按公开 Skill 处理。该标记只用于来源候选筛选，已安装的内部 Skill 继续显示并按原有规则管理。
+
 ### Well-known 与直接下载
 
 普通 HTTP 或 HTTPS 地址先按 Well-known 来源解析：

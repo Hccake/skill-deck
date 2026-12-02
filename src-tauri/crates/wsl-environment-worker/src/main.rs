@@ -995,22 +995,32 @@ async fn execute_business_request(
             send_payload_result(request_id, result, request.cancelled, writer).await?;
         }
         Message::AcquireGitSource { request: intent } => {
-            let result = sources
-                .lock()
-                .await
-                .acquire_git(
-                    GitSourceOptions {
-                        url: intent.url,
-                        git_ref: intent.git_ref,
-                        proxy: intent.proxy,
-                        deadline: Duration::from_millis(intent.deadline_millis),
-                    },
-                    Arc::clone(&request.cancelled),
-                )
-                .await;
-            if request.cancelled.load(Ordering::Acquire) {
-                return Ok(request_id);
-            }
+            let result = {
+                let mut manager = sources.lock().await;
+                let result = manager
+                    .acquire_git(
+                        GitSourceOptions {
+                            url: intent.url,
+                            git_ref: intent.git_ref,
+                            proxy: intent.proxy,
+                            deadline: Duration::from_millis(intent.deadline_millis),
+                        },
+                        Arc::clone(&request.cancelled),
+                    )
+                    .await;
+                if request.cancelled.load(Ordering::Acquire) {
+                    if let Ok(source) = result {
+                        if let Err(error) = manager.release(source.id) {
+                            eprintln!(
+                                "Failed to release cancelled Git source {}: {error}",
+                                source.id
+                            );
+                        }
+                    }
+                    return Ok(request_id);
+                }
+                result
+            };
             send_source_result(
                 &writer,
                 request_id,
@@ -2242,6 +2252,16 @@ async fn send_source_error(
     error: SourceError,
 ) -> Result<(), String> {
     let (code, phase, parameters) = match error {
+        SourceError::InvalidGitInput(error) => (
+            match error {
+                environment_engine::git_source::GitSourceInputError::Url => "gitSourceUrlInvalid",
+                environment_engine::git_source::GitSourceInputError::Reference => {
+                    "gitSourceRefInvalid"
+                }
+            },
+            "git",
+            Vec::new(),
+        ),
         SourceError::GitUnavailable { message } => (
             "gitUnavailable",
             "git",
@@ -2262,6 +2282,7 @@ async fn send_source_error(
         SourceError::Cancelled => ("cancelled", "source", Vec::new()),
         SourceError::MissingSource => ("staleSource", "source", Vec::new()),
         SourceError::DirectoryLinksUnsupported => ("sourceDirectoryLinks", "source", Vec::new()),
+        SourceError::SubmodulesIncomplete => ("sourceSubmodulesIncomplete", "source", Vec::new()),
         SourceError::InvalidLocalSource
         | SourceError::InvalidRelativePath
         | SourceError::InvalidInventory => ("invalidSource", "source", Vec::new()),

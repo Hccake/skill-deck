@@ -463,7 +463,7 @@ mod tests {
                 format!(
                     "---\nname: {name}\ndescription: Demo\n{}---\n",
                     if internal {
-                        "metadata:\n  internal: true\n"
+                        "metadata:\n  internal: \"1\"\n"
                     } else {
                         ""
                     }
@@ -537,11 +537,11 @@ mod tests {
                 ),
                 (
                     "private/SKILL.md",
-                    "---\nname: private\ndescription: Demo\nmetadata:\n  internal: true\n---\n",
+                    "---\nname: private\ndescription: Demo\nmetadata:\n  internal: \"true\"\n---\n",
                 ),
                 (
                     "private-other/SKILL.md",
-                    "---\nname: private-other\ndescription: Demo\nmetadata:\n  internal: true\n---\n",
+                    "---\nname: private-other\ndescription: Demo\nmetadata:\n  internal: \"true\"\n---\n",
                 ),
             ] {
                 writer
@@ -555,10 +555,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_entry_hides_internal_candidates_unless_explicitly_selected() {
+        let source = tempfile::tempdir().unwrap();
+        write_visibility_fixture(source.path());
+        let service = SourceDiscoveryService::with_git_transport(
+            sessions(),
+            Arc::new(UnavailableGitSourceTransport),
+        );
+        for (selection, expected) in [
+            (
+                SourceSelectionIntent {
+                    wildcard_requested: true,
+                    explicit_skill_names: vec![],
+                },
+                BTreeSet::from(["public"]),
+            ),
+            (
+                SourceSelectionIntent {
+                    wildcard_requested: false,
+                    explicit_skill_names: vec!["private".into()],
+                },
+                BTreeSet::from(["private", "public"]),
+            ),
+        ] {
+            let result = service
+                .discover_with_selection(
+                    EnvironmentRef::Native,
+                    source.path().to_string_lossy().into_owned(),
+                    selection,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(names(&result), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn git_entry_applies_explicit_internal_visibility() {
         let fixture = SkillTreeFixture::new(&["public"]);
-        fixture.add_internal_skill("private");
-        fixture.add_internal_skill("private-other");
+        fixture.add_internal_skill("private", "\"true\"");
+        fixture.add_internal_skill("private-other", "\"1\"");
         let service = SourceDiscoveryService::with_git_transport(
             sessions(),
             Arc::new(DeterministicGitTransport::for_fixture(&fixture)),

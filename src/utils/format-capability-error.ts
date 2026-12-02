@@ -22,6 +22,10 @@ export function formatCapabilityError(
       return t(`mutation.result.errors.${capability}`);
     case 'sourceDirectoryLinks':
       return t('addSkill.source.error.acquisitionReason.directoryLinksUnsupported');
+    case 'gitSourceUrlInvalid':
+    case 'gitSourceRefInvalid':
+    case 'sourceSubmodulesIncomplete':
+      return t(`addSkill.source.error.acquisitionReason.${capability}`);
     case 'sourceSessionCapacity':
       return t('mutation.result.errors.sourceContentCapacity');
     case 'payloadSessionCapacity':

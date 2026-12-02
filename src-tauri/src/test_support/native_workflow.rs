@@ -4534,6 +4534,141 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_update_prefers_saved_path_over_same_name_root_and_mirror() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        fixture.remote.add_shadow_skill("alpha");
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let before = read_json(&lock_path).unwrap();
+        let service = fixture.update_service();
+        let prepared = service
+            .prepare(
+                &UpdateRequest {
+                    context: fixture.context(),
+                    skill_names: vec!["alpha".into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            prepared.preview.blocked.is_empty(),
+            "{:?}",
+            prepared.preview
+        );
+        assert_eq!(prepared.preview.skills.len(), 1);
+        assert!(serde_json::to_value(&prepared.preview.skills[0]).unwrap()["pathChange"].is_null());
+        let selected = prepared
+            .preview
+            .skills
+            .iter()
+            .flat_map(|skill| &skill.targets)
+            .filter_map(|target| target.selectable_entry_id.clone())
+            .collect::<Vec<_>>();
+        let result = service
+            .execute_prepared(prepared, &selected, CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert!(
+            result.skills[0].mutation.as_ref().unwrap().error.is_none(),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read(fixture.project_path.join(".custom/skills/alpha/SKILL.md")).unwrap(),
+            fs::read(fixture.remote.work.join("skills/alpha/SKILL.md")).unwrap()
+        );
+        let after = read_json(&lock_path).unwrap();
+        assert_eq!(
+            after["skills"]["alpha"]["skillPath"],
+            before["skills"]["alpha"]["skillPath"]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_submodule_failure_preserves_installation_and_allows_an_independent_source() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        let healthy = FileBareSkillRepo::new(&["beta"]);
+        fixture.remote.publish_change("beta");
+        let healthy_commit = crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap();
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let mut before = read_json(&lock_path).unwrap();
+        before["skills"]["beta"]["ref"] = json!(healthy_commit);
+        before["skills"]["beta"]["refKind"] = json!("commit");
+        fs::write(&lock_path, serde_json::to_vec(&before).unwrap()).unwrap();
+        let before_bytes = fs::read(&lock_path).unwrap();
+        let alpha_path = fixture.project_path.join(".custom/skills/alpha/SKILL.md");
+        let alpha_before = fs::read(&alpha_path).unwrap();
+        fixture
+            .remote
+            .add_submodule(&healthy.local_source(), "vendor/dependency");
+        let checked = fixture
+            .check_service()
+            .check(&UpdateCheckRequest {
+                context: fixture.context(),
+                mode: UpdateCheckMode::Force,
+                selection: UpdateCheckSelection::Skills(vec![SkillIdentity {
+                    context: fixture.context(),
+                    skill_name: "alpha".into(),
+                }]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            checked.skills[0].status,
+            SkillUpdateCheckStatus::CannotCheck
+        );
+        let service = fixture.update_service();
+        let prepared = service
+            .prepare(
+                &UpdateRequest {
+                    context: fixture.context(),
+                    skill_names: vec!["alpha".into(), "beta".into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 1, "{:?}", prepared.preview);
+        assert_eq!(prepared.preview.skills[0].skill_name, "beta");
+        assert_eq!(prepared.preview.blocked.len(), 1);
+        assert!(
+            matches!(&prepared.preview.blocked[0].error, AppError::CapabilityUnavailable { capability, .. } if capability == "sourceSubmodulesIncomplete")
+        );
+        assert_eq!(fs::read(&lock_path).unwrap(), before_bytes);
+        assert_eq!(fs::read(&alpha_path).unwrap(), alpha_before);
+        let selected = prepared
+            .preview
+            .skills
+            .iter()
+            .flat_map(|skill| &skill.targets)
+            .filter_map(|target| target.selectable_entry_id.clone())
+            .collect::<Vec<_>>();
+        let result = service
+            .execute_prepared(prepared, &selected, CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert!(
+            result
+                .skills
+                .iter()
+                .any(|skill| skill.skill_identity.skill_name == "beta"
+                    && skill
+                        .mutation
+                        .as_ref()
+                        .is_some_and(|mutation| mutation.error.is_none())),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&alpha_path).unwrap(), alpha_before);
+        let after = read_json(&lock_path).unwrap();
+        assert_eq!(after["skills"]["alpha"], before["skills"]["alpha"]);
+        assert_eq!(
+            fs::read(fixture.project_path.join(".custom/skills/beta/SKILL.md")).unwrap(),
+            fs::read(fixture.remote.work.join("skills/beta/SKILL.md")).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn native_update_relocates_unchanged_content_and_preserves_local_copies() {
         for new_folder in ["tools/one/two/three/four/five/six/alpha", "skills/Alpha"] {
             let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;

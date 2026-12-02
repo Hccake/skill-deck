@@ -211,6 +211,15 @@ fn map_git_error(
     operation: &str,
     timeout: Duration,
 ) -> AppError {
+    if matches!(
+        code,
+        "gitSourceUrlInvalid" | "gitSourceRefInvalid" | "sourceSubmodulesIncomplete"
+    ) {
+        return AppError::CapabilityUnavailable {
+            capability: code.into(),
+            path: None,
+        };
+    }
     if code == "deadlineExceeded" {
         return AppError::GitTimeout {
             timeout_secs: u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX),
@@ -336,6 +345,97 @@ mod windows_wsl2_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires Windows with a matching WSL 2 Worker"]
+    async fn real_wsl2_submodules_block_content_but_allow_probes_and_local_sources() {
+        let distro =
+            std::env::var("SKILL_DECK_TEST_WSL_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
+        let fixture = format!(
+            "/tmp/skill-deck-submodule-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let _cleanup = FixtureCleanup {
+            distro: distro.clone(),
+            fixture: fixture.clone(),
+        };
+        run_fixture_command(&distro, r#"set -eu
+root=$1
+mkdir -p "$root"
+git init -b main "$root"
+git -C "$root" config user.email test@example.com
+git -C "$root" config user.name 'Skill Deck Test'
+git -C "$root" config commit.gpgsign false
+printf '%s\n' '---' 'name: submodule-test' 'description: Test' '---' > "$root/SKILL.md"
+git -C "$root" add .
+git -C "$root" commit -m initial
+revision=$(git -C "$root" rev-parse HEAD)
+git -C "$root" update-index --add --cacheinfo "160000,$revision,vendor/dependency"
+printf '%s\n' '[submodule "dependency"]' 'path = vendor/dependency' 'url = ssh://example.invalid/missing.git' > "$root/.gitmodules"
+git -C "$root" add .gitmodules
+git -C "$root" commit -m submodule
+"#, &fixture).await;
+        let runtime = WslRuntime::for_wsl_test();
+        let workspace = runtime.workspace(&distro).unwrap();
+        let session = runtime.connect(&distro).await.unwrap();
+        let revision = super::probe_wsl_git_ref(
+            &workspace,
+            &fixture,
+            None,
+            None,
+            Duration::from_secs(30),
+            CancellationSignal::default(),
+        )
+        .await
+        .unwrap();
+        for reference in [None, Some(format!("commit:{revision}"))] {
+            assert_eq!(
+                super::probe_wsl_git_ref(
+                    &workspace,
+                    &fixture,
+                    reference.as_deref(),
+                    None,
+                    Duration::from_secs(30),
+                    CancellationSignal::default()
+                )
+                .await
+                .unwrap(),
+                revision
+            );
+            let result = super::acquire_wsl_source_native(
+                workspace.clone(),
+                &session,
+                super::WslAcquisitionSource::Git {
+                    url: fixture.clone(),
+                    git_ref: reference,
+                },
+                Duration::from_secs(30),
+                None,
+                CancellationSignal::default(),
+            )
+            .await;
+            assert_eq!(
+                result.err(),
+                Some(crate::error::AppError::CapabilityUnavailable {
+                    capability: "sourceSubmodulesIncomplete".into(),
+                    path: None
+                })
+            );
+        }
+        let local = super::acquire_wsl_source_native(
+            workspace,
+            &session,
+            super::WslAcquisitionSource::Local {
+                native_path: fixture.clone(),
+            },
+            Duration::from_secs(30),
+            None,
+            CancellationSignal::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(local.native_root(), fixture);
+    }
+
+    #[tokio::test]
     #[ignore = "requires Windows with an Ubuntu WSL 2 distribution"]
     async fn real_wsl2_worker_completes_git_scan_payload_and_release() {
         let distro =
@@ -383,6 +483,38 @@ git -C "$root" branch release
         let runtime = WslRuntime::for_wsl_test();
         let workspace = runtime.workspace(&distro).unwrap();
         let session = runtime.connect(&distro).await.unwrap();
+        for (url, reference, capability) in [
+            ("--invalid", None, "gitSourceUrlInvalid"),
+            (fixture.as_str(), Some("--invalid"), "gitSourceRefInvalid"),
+        ] {
+            let acquired = super::acquire_wsl_source_native(
+                workspace.clone(),
+                &session,
+                super::WslAcquisitionSource::Git {
+                    url: url.into(),
+                    git_ref: reference.map(str::to_string),
+                },
+                Duration::from_secs(30),
+                None,
+                CancellationSignal::default(),
+            )
+            .await;
+            let probed = super::probe_wsl_git_ref(
+                &workspace,
+                url,
+                reference,
+                None,
+                Duration::from_secs(30),
+                CancellationSignal::default(),
+            )
+            .await;
+            let expected = crate::error::AppError::CapabilityUnavailable {
+                capability: capability.into(),
+                path: None,
+            };
+            assert_eq!(acquired.err(), Some(expected.clone()));
+            assert_eq!(probed, Err(expected));
+        }
         let azure_source = crate::core::parse_source(
             "https://dev.azure.com/org/project/_git/skills?version=GTrelease&path=/one/two/three/four/five/six/deep",
         ).unwrap();

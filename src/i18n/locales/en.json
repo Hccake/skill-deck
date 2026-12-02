@@ -1715,6 +1715,9 @@
         "scopeNotFound": "No Skills were found for {{scopePath}} on {{rootUrl}}. Check the scoped address; the root catalog was not used.",
         "acquisitionFailed": "The source could not be read. Well-known failed: {{wellKnownReason}}; direct download failed: {{downloadReason}}",
         "acquisitionReason": {
+          "gitSourceUrlInvalid": "The repository address is invalid.",
+          "gitSourceRefInvalid": "The branch, tag, or commit is invalid.",
+          "sourceSubmodulesIncomplete": "The repository's submodule content is incomplete, so this source cannot be read. Fetch the complete repository locally, then import it from the local directory.",
           "notFound": "not found",
           "authenticationRequired": "authentication required",
           "timeout": "request timed out",

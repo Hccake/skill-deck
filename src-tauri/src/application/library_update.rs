@@ -928,15 +928,28 @@ mod tests {
 
     #[tokio::test]
     async fn library_update_relocation_keeps_member_identity_and_commits_the_new_path() {
-        verify_library_reference_update(false).await;
+        verify_library_reference_update(LibrarySourceChange::Relocate).await;
     }
 
     #[tokio::test]
     async fn library_pinned_update_keeps_original_commit_after_branch_advances() {
-        verify_library_reference_update(true).await;
+        verify_library_reference_update(LibrarySourceChange::AdvancePinned).await;
     }
 
-    async fn verify_library_reference_update(pinned: bool) {
+    #[tokio::test]
+    async fn library_update_prefers_saved_path_over_same_name_root_and_mirror() {
+        verify_library_reference_update(LibrarySourceChange::AddDuplicate).await;
+    }
+
+    enum LibrarySourceChange {
+        Relocate,
+        AdvancePinned,
+        AddDuplicate,
+    }
+
+    async fn verify_library_reference_update(change: LibrarySourceChange) {
+        let pinned = matches!(change, LibrarySourceChange::AdvancePinned);
+        let relocated = matches!(change, LibrarySourceChange::Relocate);
         use crate::application::source_evidence::SourceEvidenceCoordinator;
         use crate::application::source_evidence_provider::RuntimeSourceEvidenceDetector;
         use crate::application::source_snapshot_reuse::SourceSnapshotReuseIndex;
@@ -960,8 +973,10 @@ mod tests {
                 .await
                 .unwrap();
             remote.publish_change("alpha");
-        } else {
+        } else if relocated {
             remote.relocate_skill("skills/alpha", "tools/alpha");
+        } else {
+            remote.add_shadow_skill("alpha");
         }
         let transport = Arc::new(CountingGitTransport::for_repo_with_public_source(
             &remote,
@@ -1004,7 +1019,7 @@ mod tests {
             prepared.preview
         );
         let preview = serde_json::to_value(&prepared.preview).unwrap();
-        if pinned {
+        if !relocated {
             assert!(prepared.preview.path_changes.is_none());
         } else {
             assert_eq!(preview["pathChanges"][0]["skillName"], "alpha");
@@ -1033,17 +1048,17 @@ mod tests {
             serde_json::from_value(library.skills[0].source_record.clone()).unwrap();
         assert_eq!(
             source.skill_path.as_deref(),
-            Some(if pinned {
-                "skills/alpha/SKILL.md"
-            } else {
+            Some(if relocated {
                 "tools/alpha/SKILL.md"
+            } else {
+                "skills/alpha/SKILL.md"
             })
         );
         if pinned {
             assert_eq!(source.ref_name.as_deref(), Some(commit.as_str()));
             assert_eq!(source.ref_kind, Some(crate::models::GitRefKind::Commit));
-            assert_eq!(library.skills[0].description, "v1 test skill");
         }
+        assert_eq!(library.skills[0].description, "v1 test skill");
         let check = crate::application::update_check::LibraryUpdateCheckService::new(
             crate::application::update_records::LibraryUpdateRecordProvider::new(repository),
             evidence,

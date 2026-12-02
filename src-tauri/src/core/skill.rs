@@ -15,8 +15,19 @@ use specta::Type;
 /// 对应 CLI: Skill (types.ts:42-49)
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_internal")]
     pub internal: bool,
+}
+
+fn deserialize_internal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_yaml::Value::Bool(value) => value,
+        serde_yaml::Value::String(value) => matches!(value.as_str(), "true" | "1"),
+        _ => false,
+    })
 }
 
 /// SKILL.md frontmatter 结构
@@ -404,6 +415,41 @@ Content here.
             "\u{feff}---\ndescription: Toolkit\n---\n",
         ] {
             assert!(parse_skill_md_content(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn internal_metadata_uses_cli_boolean_and_string_semantics() {
+        for (value, internal) in [
+            ("true", true),
+            ("\"true\"", true),
+            ("\"1\"", true),
+            ("false", false),
+            ("\"false\"", false),
+            ("\"0\"", false),
+            ("\"\"", false),
+            ("\"True\"", false),
+            ("\"TRUE\"", false),
+            ("\" true \"", false),
+            ("1", false),
+            ("0", false),
+            ("null", false),
+            ("[]", false),
+            ("{}", false),
+        ] {
+            let content = format!(
+                "---\nname: demo\ndescription: Demo\nmetadata:\n  internal: {value}\n---\nbody"
+            );
+            let parsed = parse_skill_md_content(&content)
+                .unwrap_or_else(|error| panic!("{value}: {error:?}"));
+            assert_eq!(parsed.metadata.unwrap().internal, internal, "{value}");
+        }
+        for metadata in ["", "metadata: {}\n"] {
+            let content = format!("---\nname: demo\ndescription: Demo\n{metadata}---\nbody");
+            assert!(!parse_skill_md_content(&content)
+                .unwrap()
+                .metadata
+                .is_some_and(|value| value.internal));
         }
     }
 

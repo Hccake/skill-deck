@@ -49,8 +49,9 @@ struct FragmentRefResult {
 }
 
 // Lazy regex patterns for looks_like_git_source
-static GITHUB_PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^/[^/]+/[^/]+(?:\.git)?(?:/tree/[^/]+(?:/.*)?)?/?$").unwrap());
+static GITHUB_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^/[^/]+/[^/]+(?:\.git)?(?:/(?:tree|blob)/[^/]+(?:/.*)?)?/?$").unwrap()
+});
 static GITLAB_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/.+?/[^/]+(?:\.git)?(?:/-/tree/[^/]+(?:/.*)?)?/?$").unwrap());
 static GIT_URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.git(?:$|\?|/)").unwrap());
@@ -81,7 +82,10 @@ fn looks_like_git_source(input: &str) -> bool {
         if host == "github.com" || host == "www.github.com" {
             return GITHUB_PATH_RE.is_match(path);
         }
-        if host == "gitlab.com" || host.contains("gitlab") {
+        if mirrored_repo_path(path).is_some() {
+            return true;
+        }
+        if is_gitlab_url(&parsed) {
             return GITLAB_PATH_RE.is_match(path);
         }
         // 通用 .git URL
@@ -121,18 +125,18 @@ fn parse_fragment_ref(input: &str) -> FragmentRefResult {
                 git_ref: if git_ref.is_empty() {
                     None
                 } else {
-                    Some(decode_fragment(git_ref))
+                    Some(decode_url_component(git_ref))
                 },
                 skill_filter: if skill.is_empty() {
                     None
                 } else {
-                    Some(decode_fragment(skill))
+                    Some(decode_url_component(skill))
                 },
             }
         } else {
             FragmentRefResult {
                 input_without_fragment: before.to_string(),
-                git_ref: Some(decode_fragment(fragment)),
+                git_ref: Some(decode_url_component(fragment)),
                 skill_filter: None,
             }
         }
@@ -145,7 +149,7 @@ fn parse_fragment_ref(input: &str) -> FragmentRefResult {
     }
 }
 
-fn decode_fragment(value: &str) -> String {
+fn decode_url_component(value: &str) -> String {
     urlencoding::decode(value)
         .map(|value| value.into_owned())
         .unwrap_or_else(|_| value.to_string())
@@ -291,30 +295,40 @@ fn parse_local_path(input: &str) -> Result<ParsedSource, AppError> {
     Ok(ParsedSource::local(path.to_path_buf()))
 }
 
-/// 检查 URL 原始路径中是否包含 `..` 遍历段（在 URL 规范化之前）
-fn url_has_path_traversal(url_str: &str) -> bool {
-    if let Some(idx) = url_str.find("://") {
-        let after_scheme = &url_str[idx + 3..];
-        let path_start = after_scheme.find('/').unwrap_or(after_scheme.len());
-        let path = &after_scheme[path_start..];
-        for segment in path.split('/') {
-            if segment == ".." {
-                return true;
-            }
-        }
-    }
-    false
+/// 按 URL 的分隔符规则提取原始路径，保留归一化前的路径证据。
+fn raw_url_path(input: &str) -> Option<&str> {
+    let (scheme, authority_and_path) = input.split(['?', '#']).next()?.split_once("://")?;
+    let start = if matches!(scheme, "http" | "https") {
+        authority_and_path.find(['/', '\\'])
+    } else {
+        authority_and_path.find('/')
+    }?;
+    Some(&authority_and_path[start..])
+}
+
+/// 在 URL 归一化消除点路径前检查原始路径，只解码一次。
+fn url_has_unsafe_path(input: &str) -> bool {
+    let path = raw_url_path(input).or_else(|| {
+        input
+            .split(['?', '#'])
+            .next()?
+            .strip_prefix("git@")?
+            .split_once(':')
+            .map(|(_, path)| path)
+    });
+    path.is_some_and(|path| {
+        // 无效 UTF-8 不应掩盖其他片段中的编码分隔符、父目录或控制字符。
+        let decoded = urlencoding::decode_binary(path.as_bytes());
+        decoded
+            .split(|byte| matches!(byte, b'/' | b'\\'))
+            .any(|segment| segment == b"..")
+            || decoded.iter().any(u8::is_ascii_control)
+    })
 }
 
 /// 解析 URL
 fn parse_url(input: &str) -> Result<ParsedSource, AppError> {
-    let raw_path = input
-        .split(['?', '#'])
-        .next()
-        .and_then(|value| value.split_once("://"))
-        .and_then(|(_, authority_and_path)| authority_and_path.split_once('/'))
-        .map(|(_, path)| path)
-        .unwrap_or_default();
+    let raw_path = raw_url_path(input).unwrap_or_default();
     let azure_repos = raw_path.split('/').any(|segment| segment == "_git");
     if azure_repos {
         // URL 解析会先归一化点路径；在此保留并检查原始路径证据。
@@ -322,9 +336,9 @@ fn parse_url(input: &str) -> Result<ParsedSource, AppError> {
             validate_azure_path(segment, true)?;
         }
     }
-    if url_has_path_traversal(input) {
+    if raw_path.contains('\\') || url_has_unsafe_path(input) {
         return Err(AppError::InvalidSource {
-            value: format!("Unsafe URL: \"{}\" contains path traversal segments", input),
+            value: "Unsafe repository URL path".into(),
         });
     }
 
@@ -352,11 +366,32 @@ fn parse_url(input: &str) -> Result<ParsedSource, AppError> {
 
     // GitHub URL
     if host == "github.com" || host == "www.github.com" {
-        return parse_github_url(input, &url);
+        return parse_github_url(&url);
+    }
+
+    if let Some(parts) = mirrored_repo_path(url.path()) {
+        let mut repository = url.clone();
+        repository.set_path(parts.get(1).unwrap().as_str());
+        repository.set_query(None);
+        repository.set_fragment(None);
+        return Ok(ParsedSource {
+            source_type: SourceType::Git,
+            url: repository.to_string(),
+            git_ref: parts
+                .get(2)
+                .map(|value| decode_url_component(value.as_str())),
+            subpath: parts
+                .get(3)
+                .map(|value| sanitize_subpath(&decode_url_component(value.as_str())))
+                .transpose()?,
+            local_path: None,
+            ref_kind: None,
+            skill_filter: None,
+        });
     }
 
     // GitLab URL
-    if host == "gitlab.com" || host.contains("gitlab") {
+    if is_gitlab_url(&url) {
         return parse_gitlab_url(input, &url);
     }
 
@@ -533,6 +568,11 @@ fn is_hosted_artifact_url(url: &Url) -> bool {
 
 /// 解析 Git URL (git@github.com:owner/repo.git)
 fn parse_git_url(input: &str) -> Result<ParsedSource, AppError> {
+    if url_has_unsafe_path(input) {
+        return Err(AppError::InvalidSource {
+            value: "Unsafe repository URL path".into(),
+        });
+    }
     let mut result = ParsedSource {
         source_type: SourceType::Git,
         url: input.to_string(),
@@ -555,9 +595,11 @@ fn parse_git_url(input: &str) -> Result<ParsedSource, AppError> {
         let parts = path.split('/').collect::<Vec<_>>();
         if parts.len() >= 4 && parts[2] == "tree" && !parts[3].is_empty() {
             result.url = input[..input.find("/tree/").unwrap()].to_string();
-            result.git_ref = Some(decode_fragment(parts[3]));
+            result.git_ref = Some(decode_url_component(parts[3]));
             if parts.len() > 4 {
-                result.subpath = Some(sanitize_subpath(&parts[4..].join("/"))?);
+                result.subpath = Some(sanitize_subpath(&decode_url_component(
+                    &parts[4..].join("/"),
+                ))?);
             }
         }
     }
@@ -565,7 +607,7 @@ fn parse_git_url(input: &str) -> Result<ParsedSource, AppError> {
 }
 
 /// 解析 GitHub URL
-fn parse_github_url(_input: &str, url: &Url) -> Result<ParsedSource, AppError> {
+fn parse_github_url(url: &Url) -> Result<ParsedSource, AppError> {
     let path = url.path().trim_start_matches('/');
     let parts: Vec<&str> = path.split('/').collect();
 
@@ -583,9 +625,9 @@ fn parse_github_url(_input: &str, url: &Url) -> Result<ParsedSource, AppError> {
 
     // 检查是否有 /tree/branch/path 或 /blob/branch/path
     if parts.len() > 3 && (parts[2] == "tree" || parts[2] == "blob") {
-        result.git_ref = Some(parts[3].to_string());
+        result.git_ref = Some(decode_url_component(parts[3]));
         if parts.len() > 4 {
-            let sub = parts[4..].join("/");
+            let sub = decode_url_component(&parts[4..].join("/"));
             result.subpath = Some(sanitize_subpath(&sub)?);
         }
     }
@@ -593,44 +635,25 @@ fn parse_github_url(_input: &str, url: &Url) -> Result<ParsedSource, AppError> {
     Ok(result)
 }
 
-/// 解析 GitLab URL
+fn is_gitlab_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host == "gitlab.com" || host.contains("gitlab") || url.path().contains("/-/tree/")
+}
+
+/// 捕获镜像中的完整仓库前缀、引用和子路径；保留嵌入 URL 的双斜杠。
+fn mirrored_repo_path(path: &str) -> Option<regex::Captures<'_>> {
+    static GITHUB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^((?i:/(?:.*?/)?(?:https?://?)?(?:www\.)?github\.com)/[^/]+/[^/]+?)(?:/tree/([^/]+)(?:/(.+?))?)?/?$").unwrap()
+    });
+    static GITLAB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^((?i:/(?:.*?/)?(?:https?://?)?(?:www\.)?gitlab\.com)/[^/]+(?:/[^/]+)*?/[^/]+?)(?:/-/tree/([^/]+)(?:/(.+?))?)?/?$").unwrap()
+    });
+    GITHUB.captures(path).or_else(|| GITLAB.captures(path))
+}
+
+/// 保留自建仓库的协议、端口和认证信息，页面参数不进入仓库路径。
 fn parse_gitlab_url(input: &str, url: &Url) -> Result<ParsedSource, AppError> {
-    let path = url.path().trim_start_matches('/');
-
-    // GitLab 使用 /-/tree/branch/path 格式
-    if let Some(tree_pos) = path.find("/-/tree/") {
-        let repo_path = &path[..tree_pos];
-        let after_tree = &path[tree_pos + 8..]; // "/-/tree/" 长度为 8
-        let parts: Vec<&str> = after_tree.split('/').collect();
-
-        let base_url = format!(
-            "https://{}/{}",
-            url.host_str().unwrap_or("gitlab.com"),
-            repo_path
-        );
-        let mut result = ParsedSource {
-            source_type: SourceType::GitLab,
-            url: base_url,
-            subpath: None,
-            local_path: None,
-            git_ref: None,
-            ref_kind: None,
-            skill_filter: None,
-        };
-
-        if !parts.is_empty() {
-            result.git_ref = Some(parts[0].to_string());
-            if parts.len() > 1 {
-                let sub = parts[1..].join("/");
-                result.subpath = Some(sanitize_subpath(&sub)?);
-            }
-        }
-
-        return Ok(result);
-    }
-
-    // 简单 GitLab URL
-    Ok(ParsedSource {
+    let mut result = ParsedSource {
         source_type: SourceType::GitLab,
         url: input.to_string(),
         subpath: None,
@@ -638,7 +661,20 @@ fn parse_gitlab_url(input: &str, url: &Url) -> Result<ParsedSource, AppError> {
         git_ref: None,
         ref_kind: None,
         skill_filter: None,
-    })
+    };
+    if let Some((repository, selection)) = url.path().split_once("/-/tree/") {
+        let mut repository_url = url.clone();
+        repository_url.set_path(repository);
+        repository_url.set_query(None);
+        repository_url.set_fragment(None);
+        result.url = repository_url.to_string();
+        let (reference, subpath) = selection.split_once('/').unwrap_or((selection, ""));
+        result.git_ref = Some(decode_url_component(reference));
+        if !subpath.is_empty() {
+            result.subpath = Some(sanitize_subpath(&decode_url_component(subpath))?);
+        }
+    }
+    Ok(result)
 }
 
 /// 解析 GitHub shorthand (owner/repo, owner/repo/path, owner/repo@skill)
@@ -698,19 +734,19 @@ fn parse_github_shorthand(input: &str) -> Result<ParsedSource, AppError> {
     Ok(result)
 }
 
-/// 校验 subpath 不含路径遍历攻击
-/// 与 CLI sanitizeSubpath() 行为一致
+/// 仓库内路径使用 POSIX 相对路径语义，不按当前系统解释盘符或分隔符。
 pub fn sanitize_subpath(subpath: &str) -> Result<String, AppError> {
-    let normalized = subpath.replace('\\', "/");
-    for segment in normalized.split('/') {
-        if segment == ".." {
-            return Err(AppError::InvalidSource {
-                value: format!(
-                    "Unsafe subpath: \"{}\" contains path traversal segments",
-                    subpath
-                ),
-            });
-        }
+    let bytes = subpath.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if subpath.starts_with('/')
+        || subpath.contains('\\')
+        || drive
+        || bytes.iter().any(u8::is_ascii_control)
+        || subpath.split('/').any(|segment| segment == "..")
+    {
+        return Err(AppError::InvalidSource {
+            value: "Unsafe repository-relative path".into(),
+        });
     }
     Ok(subpath.to_string())
 }
@@ -780,6 +816,130 @@ mod tests {
     }
 
     #[test]
+    fn web_source_rejects_backslashes_before_url_normalization() {
+        for input in [
+            r"https://github.com\owner\repo\tree\main\..\other",
+            r"https://git.corp.test\group\..\team/repo/-/tree/main/skills/review",
+            r"https://mirror.test\prefix\..\github.com/team/repo/tree/main/skills/review",
+            r"https://dev.azure.com\org\project/_git/repo?version=GBmain",
+            r"https://git.corp.test/group/repo/-/tree/main/skills\review",
+        ] {
+            assert!(
+                parse_source(input).is_err(),
+                "accepted rewritten URL: {input}"
+            );
+        }
+        let local = parse_source(r"C:\Code\skills\review").unwrap();
+        assert_eq!(local.source_type, SourceType::Local);
+        assert_eq!(
+            local.local_path,
+            Some(std::path::PathBuf::from(r"C:\Code\skills\review"))
+        );
+        let download = r"https://github.com/owner/repo/archive/main.zip?label=C:\Code";
+        let parsed = parse_source(download).unwrap();
+        assert_eq!(parsed.source_type, SourceType::Download);
+        assert_eq!(parsed.url, download);
+    }
+
+    #[test]
+    fn repository_web_paths_decode_once_and_reject_unsafe_paths_before_normalization() {
+        for prefix in [
+            "https://github.com/team/repo/tree/",
+            "https://github.com/team/repo/blob/",
+            "https://git.corp.test/group/repo/-/tree/",
+            "https://mirror.test/github.com/team/repo/tree/",
+            "ssh://git@github.com/team/repo/tree/",
+            "git@github.com:team/repo/tree/",
+        ] {
+            let parsed = parse_source(&format!(
+                "{prefix}feature%2Freview/%E4%B8%AD%E6%96%87%20A/%252e%252e"
+            ))
+            .unwrap();
+            assert_eq!(
+                parsed.git_ref.as_deref(),
+                Some("feature/review"),
+                "{prefix}"
+            );
+            assert_eq!(parsed.subpath.as_deref(), Some("中文 A/%2e%2e"), "{prefix}");
+            for path in [
+                "../secret",
+                "%2e%2e/secret",
+                "%2E./secret",
+                "a%2f..%2fsecret",
+                "%2fetc",
+                "C:%2fsecret",
+                "%5c%5cserver%5cshare",
+                "%5c%5c?%5cC:%5csecret",
+                "a%5c..%5csecret",
+                "a%00b",
+                "a%0ab",
+                "a%7fb",
+                "skills/%2e%2e/%FF",
+                "%FF/%2e%2e/secret",
+                "%FF/%00secret",
+            ] {
+                let input = format!("{prefix}main/{path}");
+                assert!(
+                    parse_source(&input).is_err(),
+                    "accepted unsafe path: {input}"
+                );
+            }
+        }
+        for input in [
+            "https://github.com/team/repo/%2e%2e/other/tree/main/skills",
+            "https://git.corp.test/group/../repo/-/tree/main",
+        ] {
+            assert!(parse_source(input).is_err(), "{input}");
+        }
+        let invalid_escape =
+            parse_source("https://github.com/team/repo/tree/main/percent%zz").unwrap();
+        assert_eq!(invalid_escape.subpath.as_deref(), Some("percent%zz"));
+    }
+
+    #[test]
+    fn mirrored_repositories_keep_transport_host_and_fragment_selection() {
+        for (input, repository, reference, subpath) in [
+            ("https://mirror.test/prefix/github.com/team/repo/tree/main/skills/demo#other@demo", "https://mirror.test/prefix/github.com/team/repo", "main", Some("skills/demo")),
+            ("https://mirror.test/https://github.com/team/repo/tree/feature%2Fx/Skills%20A#@demo", "https://mirror.test/https://github.com/team/repo", "feature/x", Some("Skills A")),
+            ("http://mirror.test:8080/https://gitlab.com/group/sub/repo/-/tree/main/skills/demo?ref_type=heads#@demo", "http://mirror.test:8080/https://gitlab.com/group/sub/repo", "main", Some("skills/demo")),
+            ("https://mirror.test/gitlab.com/group/sub/repo.git#release@demo", "https://mirror.test/gitlab.com/group/sub/repo.git", "release", None),
+        ] {
+            let parsed = parse_source(input).unwrap();
+            assert_eq!(parsed.source_type, SourceType::Git, "{input}");
+            assert_eq!(parsed.url, repository);
+            assert_eq!(parsed.git_ref.as_deref(), Some(reference));
+            assert_eq!(parsed.subpath.as_deref(), subpath);
+            assert_eq!(parsed.skill_filter.as_deref(), Some("demo"));
+        }
+        for input in [
+            "https://example.com/docs/github.com",
+            "https://github.com.fake.test/team/repo",
+            "https://example.com/help/tree/main",
+        ] {
+            assert_eq!(
+                parse_source(input).unwrap().source_type,
+                SourceType::WellKnown
+            );
+        }
+    }
+
+    #[test]
+    fn gitlab_tree_preserves_origin_and_decodes_selection_once() {
+        for (input, repository, reference, subpath) in [
+            ("http://git.corp.test:8080/group/team/repo/-/tree/main/skills/review?ref_type=heads#other@review", "http://git.corp.test:8080/group/team/repo", "main", "skills/review"),
+            ("https://gitlab.corp.test:8443/group/repo/-/tree/feature%2Freview/Skills%20A?ref_type=heads#other@review", "https://gitlab.corp.test:8443/group/repo", "feature/review", "Skills A"),
+            ("https://git.corp.test/group/repo/-/tree/main/%252e%252e#@review", "https://git.corp.test/group/repo", "main", "%2e%2e"),
+        ] {
+            let parsed = parse_source(input).unwrap();
+            assert_eq!(parsed.source_type, SourceType::GitLab, "{input}");
+            assert_eq!(parsed.url, repository);
+            assert_eq!(parsed.git_ref.as_deref(), Some(reference));
+            assert_eq!(parsed.subpath.as_deref(), Some(subpath));
+            assert_eq!(parsed.skill_filter.as_deref(), Some("review"));
+        }
+    }
+
+    #[test]
     fn version_selection_and_explicit_fragments_have_distinct_meanings() {
         for suffix in [
             "v1.2.3",
@@ -796,6 +956,11 @@ mod tests {
             ("owner/repo/sub@1.2.3", None, Some("1.2.3")),
             ("owner/repo#@1.2.3", None, Some("1.2.3")),
             ("owner/repo@1.2.3#main", Some("main"), Some("1.2.3")),
+            (
+                "https://github.com/team/repo/blob/main/skills/review/SKILL.md#other@review",
+                Some("main"),
+                Some("review"),
+            ),
             (
                 "github:owner/repo#release%40next@code%23review",
                 Some("release@next"),

@@ -1126,13 +1126,6 @@ fn project_skill_snapshot_with_documents(
         let Some(frontmatter) = documents.get(&fact_id) else {
             continue;
         };
-        if frontmatter
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.internal)
-        {
-            continue;
-        }
         let root = &plan.read_plan.roots[fact.root_index as usize]
             .locator
             .native_path;
@@ -1916,7 +1909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_skill_projection_resolves_only_observed_entries() {
+    async fn direct_skill_projection_keeps_internal_skills_and_resolves_only_observed_entries() {
         use crate::environment::wsl::WslRuntime;
 
         let temp = tempfile::tempdir().unwrap();
@@ -1949,7 +1942,7 @@ mod tests {
             std::fs::create_dir_all(private_root.join(&skill_name)).unwrap();
             std::fs::write(
                 private_root.join(&skill_name).join("SKILL.md"),
-                format!("---\nname: {skill_name}\ndescription: Skill {index}\n---\n"),
+                format!("---\nname: {skill_name}\ndescription: Skill {index}\nmetadata:\n  internal: {}\n---\n", ["true", "\"true\"", "\"1\"", "false"][index % 4]),
             )
             .unwrap();
 

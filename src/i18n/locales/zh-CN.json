@@ -1715,6 +1715,9 @@
         "scopeNotFound": "{{rootUrl}} 的 {{scopePath}} 下没有可用 Skill。请检查 scoped 地址；Skill Deck 未使用站点根目录 catalog。",
         "acquisitionFailed": "无法读取该来源。Well-known 读取失败：{{wellKnownReason}}；直接下载失败：{{downloadReason}}",
         "acquisitionReason": {
+          "gitSourceUrlInvalid": "仓库地址无效。",
+          "gitSourceRefInvalid": "分支、标签或提交信息无效。",
+          "sourceSubmodulesIncomplete": "仓库的子模块内容尚未完整获取，暂时无法读取此来源。可先在本地获取完整仓库，再从本地目录导入。",
           "notFound": "未找到内容",
           "authenticationRequired": "需要认证",
           "timeout": "请求超时",

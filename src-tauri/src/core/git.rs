@@ -82,26 +82,92 @@ pub(crate) fn clone_repo_with_progress_options<F>(
 where
     F: Fn(CloneProgress),
 {
-    let started_at = std::time::Instant::now();
-    if let Some(commit) = git_ref.and_then(environment_engine::git_ref::pinned_commit) {
-        return fetch_commit(
-            url,
-            commit,
-            &on_progress,
-            &cancellation,
-            proxy,
-            timeout,
-            display_timeout_secs,
-        );
-    }
-
-    // 发送连接中状态
+    validate_git_source_args(url, git_ref)?;
+    let started_at = Instant::now();
     on_progress(CloneProgress {
         phase: ClonePhase::Connecting,
         elapsed_secs: 0,
         timeout_secs: display_timeout_secs,
         message: None,
     });
+    let result = acquire_repository(
+        url,
+        git_ref,
+        &on_progress,
+        &cancellation,
+        proxy,
+        timeout.saturating_sub(started_at.elapsed()),
+        display_timeout_secs,
+    )
+    .and_then(|cloned| {
+        let mut command = source_git_command(proxy);
+        command
+            .arg("-C")
+            .arg(&cloned.repo_path)
+            .args(["submodule", "status", "--recursive"]);
+        let output = execute_with_timeout_and_progress(
+            &mut command,
+            timeout.saturating_sub(started_at.elapsed()),
+            &on_progress,
+            &cancellation,
+        )?;
+        if !output.success {
+            return Err(classify_git_command_error(
+                &output,
+                url,
+                "inspect submodules",
+            ));
+        }
+        if output.stdout_truncated
+            || !environment_engine::git_source::submodules_complete(&output.stdout)
+        {
+            return Err(AppError::CapabilityUnavailable {
+                capability: "sourceSubmodulesIncomplete".into(),
+                path: None,
+            });
+        }
+        Ok(cloned)
+    })
+    .map_err(|error| match error {
+        AppError::GitTimeout { .. } => AppError::GitTimeout {
+            timeout_secs: display_timeout_secs.try_into().unwrap_or(u32::MAX),
+        },
+        error => error,
+    });
+    on_progress(match &result {
+        Ok(_) => CloneProgress {
+            phase: ClonePhase::Done,
+            elapsed_secs: started_at.elapsed().as_secs(),
+            timeout_secs: display_timeout_secs,
+            message: None,
+        },
+        Err(error) => build_error_progress(started_at, display_timeout_secs, error),
+    });
+    result
+}
+
+/// 取得仓库和实际引用；公开获取入口随后检查内容完整性并发布终态进度。
+fn acquire_repository<F: Fn(CloneProgress)>(
+    url: &str,
+    git_ref: Option<&str>,
+    on_progress: &F,
+    cancellation: &CancellationSignal,
+    proxy: Option<&str>,
+    timeout: Duration,
+    display_timeout_secs: u64,
+) -> Result<CloneResult, AppError> {
+    let started_at = std::time::Instant::now();
+    if let Some(commit) = git_ref.and_then(environment_engine::git_ref::pinned_commit) {
+        return fetch_commit(
+            url,
+            commit,
+            on_progress,
+            cancellation,
+            proxy,
+            timeout,
+            display_timeout_secs,
+        );
+    }
 
     // 创建临时目录
     let temp_dir = TempDir::new().map_err(|e| AppError::GitCloneFailed {
@@ -123,7 +189,7 @@ where
     cmd.arg("--").arg(url).arg(&repo_path);
 
     // 执行克隆
-    let result = execute_with_timeout_and_progress(&mut cmd, timeout, &on_progress, &cancellation);
+    let result = execute_with_timeout_and_progress(&mut cmd, timeout, on_progress, cancellation);
 
     match result {
         Ok(output) => {
@@ -145,20 +211,14 @@ where
                         let output = execute_with_timeout_and_progress(
                             &mut command,
                             remaining,
-                            &on_progress,
-                            &cancellation,
+                            on_progress,
+                            cancellation,
                         )?;
                         if !output.success {
                             return Err(classify_git_command_error(&output, url, "checkout ref"));
                         }
                     }
                 }
-                on_progress(CloneProgress {
-                    phase: ClonePhase::Done,
-                    elapsed_secs: output.elapsed_secs,
-                    timeout_secs: display_timeout_secs,
-                    message: None,
-                });
                 let ref_revision = compute_local_ref_revision(&repo_path);
                 let resolved_ref = if let Some(reference) =
                     git_ref.filter(|reference| reference.starts_with("refs/"))
@@ -174,8 +234,8 @@ where
                     let output = execute_with_timeout_and_progress(
                         &mut command,
                         remaining,
-                        &on_progress,
-                        &cancellation,
+                        on_progress,
+                        cancellation,
                     )?;
                     if output.success {
                         Some(output.stdout.trim().to_string())
@@ -206,28 +266,31 @@ where
                         return fetch_commit(
                             url,
                             commit,
-                            &on_progress,
-                            &cancellation,
+                            on_progress,
+                            cancellation,
                             proxy,
                             timeout.saturating_sub(started_at.elapsed()),
                             display_timeout_secs,
                         );
                     }
                 }
-                on_progress(CloneProgress {
-                    phase: ClonePhase::Error,
-                    elapsed_secs: output.elapsed_secs,
-                    timeout_secs: display_timeout_secs,
-                    message: Some(error.to_string()),
-                });
                 Err(error)
             }
         }
-        Err(e) => {
-            on_progress(build_error_progress(started_at, display_timeout_secs, &e));
-            Err(e)
-        }
+        Err(error) => Err(error),
     }
+}
+
+fn validate_git_source_args(url: &str, reference: Option<&str>) -> Result<(), AppError> {
+    use environment_engine::git_source::{validate_git_source, GitSourceInputError};
+    validate_git_source(url, reference).map_err(|error| AppError::CapabilityUnavailable {
+        capability: match error {
+            GitSourceInputError::Url => "gitSourceUrlInvalid",
+            GitSourceInputError::Reference => "gitSourceRefInvalid",
+        }
+        .into(),
+        path: None,
+    })
 }
 
 fn fetch_commit<F: Fn(CloneProgress)>(
@@ -244,7 +307,7 @@ fn fetch_commit<F: Fn(CloneProgress)>(
     let commit = commit.to_ascii_lowercase();
     for arguments in [
         vec!["init", "--quiet"],
-        vec!["remote", "add", "origin", url],
+        vec!["remote", "add", "--", "origin", url],
         vec!["fetch", "--depth", "1", "--progress", "origin", &commit],
         vec!["checkout", "--detach", "FETCH_HEAD"],
     ] {
@@ -343,7 +406,6 @@ struct CommandOutput {
     stdout: String,
     stdout_truncated: bool,
     stderr: String,
-    elapsed_secs: u64,
 }
 
 struct RetainedOutput {
@@ -459,6 +521,10 @@ where
         return Err(AppError::MutationCancelled);
     }
 
+    if timeout.is_zero() {
+        return Err(AppError::GitTimeout { timeout_secs: 0 });
+    }
+
     let start = std::time::Instant::now();
     let deadline = start + timeout;
     let mut child = cmd.spawn().map_err(|e| AppError::GitCloneFailed {
@@ -562,7 +628,6 @@ where
         stdout,
         stdout_truncated,
         stderr,
-        elapsed_secs: start.elapsed().as_secs(),
     })
 }
 
@@ -667,6 +732,7 @@ pub(crate) fn probe_remote_ref_revision_options(
     proxy: Option<&str>,
     timeout: Duration,
 ) -> Result<String, AppError> {
+    validate_git_source_args(url, git_ref)?;
     let started = Instant::now();
     if let Some(commit) = git_ref.and_then(environment_engine::git_ref::pinned_commit) {
         return fetch_commit(
@@ -1202,7 +1268,6 @@ mod tests {
             status_code: Some(128),
             stdout: String::new(),
             stderr: "Some random error".to_string(),
-            elapsed_secs: 0,
         };
         let err = classify_git_command_error(&output, "https://example.com", "clone");
         assert!(matches!(
@@ -1419,6 +1484,23 @@ mod tests {
         assert_eq!(
             normalize_git_object_id(&format!("{}z", "d".repeat(39))),
             None
+        );
+    }
+
+    #[test]
+    fn exhausted_acquisition_budget_reports_the_configured_timeout() {
+        let result = clone_repo_with_progress_options(
+            "file:///unused.git",
+            None,
+            |_| {},
+            CancellationSignal::default(),
+            None,
+            Duration::ZERO,
+            30,
+        );
+        assert_eq!(
+            result.err(),
+            Some(AppError::GitTimeout { timeout_secs: 30 })
         );
     }
 

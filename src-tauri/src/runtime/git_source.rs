@@ -139,6 +139,48 @@ mod tests {
     }
 
     #[test]
+    fn invalid_git_arguments_are_rejected_before_any_process_starts() {
+        let transport = ProcessGitTransport::preserving_existing_config();
+        let cancelled = CancellationSignal::default();
+        cancelled.cancel();
+        for (url, reference, capability) in [
+            ("--config=private", None, "gitSourceUrlInvalid"),
+            (
+                "file:///unused.git",
+                Some("--upload-pack=private"),
+                "gitSourceRefInvalid",
+            ),
+            (
+                "file:///unused.git",
+                Some("refs/heads/-private"),
+                "gitSourceRefInvalid",
+            ),
+            ("file:///unused.git", Some(""), "gitSourceRefInvalid"),
+            (
+                "https://secret@host.test/repo\nother",
+                None,
+                "gitSourceUrlInvalid",
+            ),
+        ] {
+            let expected = AppError::CapabilityUnavailable {
+                capability: capability.into(),
+                path: None,
+            };
+            let cloned = transport.clone_source(
+                url,
+                reference,
+                &|_| panic!("invalid input emitted progress"),
+                cancelled.clone(),
+            );
+            assert_eq!(cloned.err(), Some(expected.clone()));
+            assert_eq!(
+                transport.probe_ref_revision(url, reference, cancelled.clone()),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
     fn process_transport_clones_and_probes_a_local_file_remote() {
         let remote = BareSkillRepo::new(&["skills/alpha"]);
         let transport = ProcessGitTransport::preserving_existing_config();
@@ -167,6 +209,78 @@ mod tests {
             .probe_ref_revision(&source, Some("main"), CancellationSignal::default())
             .expect("probe changed revision");
         assert_ne!(changed_revision, initial_revision);
+    }
+
+    #[test]
+    fn incomplete_submodules_block_content_but_allow_revision_probes() {
+        let remote = BareSkillRepo::new(&["alpha"]);
+        let child = BareSkillRepo::new(&["dependency"]);
+        remote.add_submodule(&child.local_source(), "vendor/dependency");
+        let transport = ProcessGitTransport::preserving_existing_config();
+        let url = remote.local_source();
+        let revision = transport
+            .probe_ref_revision(&url, None, CancellationSignal::default())
+            .unwrap();
+        for reference in [
+            "main".to_string(),
+            format!("commit:{revision}"),
+            revision.clone(),
+        ] {
+            assert_eq!(
+                transport
+                    .probe_ref_revision(&url, Some(&reference), CancellationSignal::default())
+                    .unwrap(),
+                revision
+            );
+            let phases = std::sync::Mutex::new(Vec::new());
+            let result = transport.clone_source(
+                &url,
+                Some(&reference),
+                &|progress| phases.lock().unwrap().push(progress.phase),
+                CancellationSignal::default(),
+            );
+            assert_eq!(
+                result.err(),
+                Some(AppError::CapabilityUnavailable {
+                    capability: "sourceSubmodulesIncomplete".into(),
+                    path: None
+                }),
+                "{reference}"
+            );
+            let phases = phases.into_inner().unwrap();
+            assert!(!phases
+                .iter()
+                .any(|phase| matches!(phase, crate::core::ClonePhase::Done)));
+            assert!(matches!(
+                phases.last(),
+                Some(crate::core::ClonePhase::Error)
+            ));
+        }
+    }
+
+    #[test]
+    fn gitmodules_without_recorded_submodules_does_not_block_content() {
+        let remote = BareSkillRepo::new(&["alpha"]);
+        std::fs::write(
+            remote.work.join(".gitmodules"),
+            "[submodule \"unused\"]\npath = vendor/unused\nurl = ../unused.git\n",
+        )
+        .unwrap();
+        remote.publish_worktree("unused submodule configuration");
+        let phases = std::sync::Mutex::new(Vec::new());
+        let result = ProcessGitTransport::preserving_existing_config()
+            .clone_source(
+                &remote.local_source(),
+                None,
+                &|progress| phases.lock().unwrap().push(progress.phase),
+                CancellationSignal::default(),
+            )
+            .unwrap();
+        assert!(result.repo_path.join("skills/alpha/SKILL.md").is_file());
+        assert!(matches!(
+            phases.into_inner().unwrap().last(),
+            Some(crate::core::ClonePhase::Done)
+        ));
     }
 
     #[test]

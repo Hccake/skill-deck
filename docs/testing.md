@@ -62,6 +62,18 @@ Rust 单元测试使用 `MockRuntime` 构建 Tauri 应用时，测试夹具只�
 
 需要保持字节稳定的 Git 夹具通过 `.gitattributes` 和显式写入控制换行符。哈希测试应说明是否包含可执行权限等元数据；目标平台无法表达某项元数据时，为不同平台分别准备测试样例。平台验收使用对应操作系统原生创建的检出或测试仓库。
 
+### 来源识别与 Git 内容完整性
+
+`core::source_parser` 通过实际输入验证自建 GitLab、镜像站点、查询参数、fragment、编码引用及仓库相对路径；预期结果分别断言实际仓库地址、引用、目录和 Skill 选择。路径用例同时覆盖解码一次、归一化前的父目录跳转、反斜杠与混合分隔符、Windows 盘符与 UNC 形式，协议路径按相同规则在各平台运行。
+
+`environment-engine` 的 `git_source` 测试维护共享参数和子模块状态规则。`runtime::git_source` 与 Worker 的 `tests/source.rs` 使用真实离线 Git 仓库，验证普通分支、固定提交、SHA 回退、引用查询、未初始化子模块、无对应 gitlink 的 `.gitmodules` 和失败清理。子模块状态检查复用已有有界输出、超时和取消执行器；输出截断及异常状态不能作为完整内容。
+
+Worker 的 `tests/stdio.rs` 通过真实协议与受控 Git 进程验证输出超限、异常状态、超时和取消，同时覆盖主进程仍在运行，以及主进程已经退出、后代仍持有 stdout 或 stderr 的情形。用例在 Worker 退出之前核对相关进程已停止、失败或取消的临时来源已清理。
+
+Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` 与 `real_wsl2_submodules_block_content_but_allow_probes_and_local_sources` 的 `--ignored` 用例，使用当前源码对应的 Worker 验证参数拒绝、子模块错误传递、独立提交查询及本地目录读取。
+
+来源工作流另验证 Git、Local、Well-known 和下载来源对字符串内部标记的筛选，已安装列表保留内部 Skill。直接安装和库更新的保存路径回归包含同名根目录与镜像目录、深层路径、迁移、歧义、名称变化、读取失败、目录链接和取消；独立来源组失败时，其他来源仍可准备，失败项的文件和记录保持原样。
+
 ### 第三方 CLI 安装兼容
 
 兼容测试使用锁定的 `skills@1.10.0` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 验证读取、受限操作、移除及 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。CLI 子进程只继承必要的系统环境，Home、XDG 与 Agent 配置目录指向测试目录，Git 配置和网络凭据保持隔离；遥测关闭。真实 CLI 用例同时核对旧全局记录保存后的转换结果。

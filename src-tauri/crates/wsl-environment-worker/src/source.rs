@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use environment_engine::git_source::{validate_git_source, GitSourceInputError};
 use environment_engine::payload::source_metadata_fingerprint;
 #[cfg(target_os = "linux")]
 use environment_engine::source_inventory::{
@@ -22,6 +23,7 @@ use environment_protocol::{SourceScanRequest, SourceScanResponse};
 
 const GIT_STDERR_LIMIT: usize = 256 * 1024;
 const GIT_STDOUT_LIMIT: usize = 1024;
+const SUBMODULE_STATUS_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSourceOptions {
@@ -42,6 +44,8 @@ pub struct OpenedSource {
 
 #[derive(Debug)]
 pub enum SourceError {
+    InvalidGitInput(GitSourceInputError),
+    SubmodulesIncomplete,
     InvalidManagedBase,
     InvalidLocalSource,
     InvalidRelativePath,
@@ -224,15 +228,17 @@ impl SourceManager {
         options: GitSourceOptions,
         cancelled: Arc<AtomicBool>,
     ) -> Result<OpenedSource, SourceError> {
-        if options.url.is_empty() || options.deadline.is_zero() {
-            return Err(SourceError::GitFailed {
-                exit_code: None,
-                stderr: "invalid Git source request".to_string(),
-            });
+        validate_git_source(&options.url, options.git_ref.as_deref())
+            .map_err(SourceError::InvalidGitInput)?;
+        if options.deadline.is_zero() {
+            return Err(SourceError::DeadlineExceeded);
         }
         if cancelled.load(Ordering::Acquire) {
             return Err(SourceError::Cancelled);
         }
+        let started = std::time::Instant::now();
+        let deadline = options.deadline;
+        let mut options = options;
         let id = self.allocate_id()?;
         let managed_root = self.managed_base.join(format!(
             "skill-deck-discovery-worker-{}-{id}",
@@ -242,28 +248,56 @@ impl SourceManager {
             return Err(SourceError::InvalidManagedBase);
         }
         std::fs::create_dir(&managed_root)?;
-        std::fs::write(managed_root.join(".skill-deck-owner"), b"1\n")?;
         let repository = managed_root.join("repo");
-        let (revision, resolved_ref) =
-            match acquire_git_repository(&options, &repository, cancelled).await {
-                Ok(result) => result,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&managed_root);
-                    return Err(error);
-                }
-            };
+        let acquired = async {
+            std::fs::write(managed_root.join(".skill-deck-owner"), b"1\n")?;
+            options.deadline = deadline.saturating_sub(started.elapsed());
+            let (revision, resolved_ref) =
+                acquire_git_repository(&options, &repository, cancelled.clone()).await?;
+            let output = run_git(
+                vec![
+                    "-C".into(),
+                    repository.to_string_lossy().into_owned(),
+                    "submodule".into(),
+                    "status".into(),
+                    "--recursive".into(),
+                ],
+                options.proxy.as_deref(),
+                deadline.saturating_sub(started.elapsed()),
+                cancelled.clone(),
+                SUBMODULE_STATUS_LIMIT,
+            )
+            .await?;
+            let status = std::str::from_utf8(&output.stdout)
+                .map_err(|_| SourceError::SubmodulesIncomplete)?;
+            if output.stdout.len() >= SUBMODULE_STATUS_LIMIT
+                || !environment_engine::git_source::submodules_complete(status)
+            {
+                return Err(SourceError::SubmodulesIncomplete);
+            }
+            let managed_bytes = environment_engine::directory::size_no_follow(&managed_root)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(SourceError::Cancelled);
+            }
+            if started.elapsed() >= deadline {
+                return Err(SourceError::DeadlineExceeded);
+            }
+            Ok((revision, resolved_ref, managed_bytes))
+        }
+        .await;
+        let (revision, resolved_ref, managed_bytes) = match acquired {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&managed_root);
+                return Err(error);
+            }
+        };
         let opened = OpenedSource {
             id,
             root: repository.clone(),
             revision: Some(revision.clone()),
             resolved_ref,
-            managed_bytes: match environment_engine::directory::size_no_follow(&managed_root) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&managed_root);
-                    return Err(error.into());
-                }
-            },
+            managed_bytes,
         };
         self.sources.insert(
             id,
@@ -320,6 +354,7 @@ impl SourceManager {
             None,
             deadline,
             cancelled,
+            GIT_STDOUT_LIMIT,
         )
         .await?;
         parse_revision(&output.stdout)
@@ -391,11 +426,10 @@ pub async fn probe_git(
     options: GitSourceOptions,
     cancelled: Arc<AtomicBool>,
 ) -> Result<String, SourceError> {
-    if options.url.is_empty() || options.deadline.is_zero() {
-        return Err(SourceError::GitFailed {
-            exit_code: None,
-            stderr: "invalid Git probe request".to_string(),
-        });
+    validate_git_source(&options.url, options.git_ref.as_deref())
+        .map_err(SourceError::InvalidGitInput)?;
+    if options.deadline.is_zero() {
+        return Err(SourceError::DeadlineExceeded);
     }
     let mut arguments = vec![
         "ls-remote".to_string(),
@@ -420,6 +454,7 @@ pub async fn probe_git(
             options.proxy.as_deref(),
             options.deadline,
             cancelled.clone(),
+            GIT_STDOUT_LIMIT,
         )
         .await
         {
@@ -490,6 +525,7 @@ async fn acquire_git_repository(
             options.proxy.as_deref(),
             remaining(),
             cancelled.clone(),
+            GIT_STDOUT_LIMIT,
         )
         .await?;
         if output.stdout.len() >= GIT_STDOUT_LIMIT {
@@ -511,10 +547,11 @@ async fn acquire_git_repository(
         options.proxy.as_deref(),
         remaining(),
         cancelled.clone(),
+        GIT_STDOUT_LIMIT,
     )
     .await?;
     for arguments in [
-        vec!["remote", "add", "origin", options.url.as_str()],
+        vec!["remote", "add", "--", "origin", options.url.as_str()],
         vec!["fetch", "--depth", "1", "--progress", "origin", target],
         vec!["checkout", "--detach", "FETCH_HEAD"],
     ] {
@@ -525,6 +562,7 @@ async fn acquire_git_repository(
             options.proxy.as_deref(),
             remaining(),
             cancelled.clone(),
+            GIT_STDOUT_LIMIT,
         )
         .await?;
     }
@@ -539,6 +577,7 @@ async fn acquire_git_repository(
         options.proxy.as_deref(),
         remaining(),
         cancelled,
+        GIT_STDOUT_LIMIT,
     )
     .await?;
     let revision = parse_revision(&output.stdout)?;
@@ -583,6 +622,7 @@ async fn run_git(
     proxy: Option<&str>,
     deadline: Duration,
     cancelled: Arc<AtomicBool>,
+    stdout_limit: usize,
 ) -> Result<GitOutput, SourceError> {
     if deadline.is_zero() {
         return Err(SourceError::DeadlineExceeded);
@@ -590,6 +630,7 @@ async fn run_git(
     if cancelled.load(Ordering::Acquire) {
         return Err(SourceError::Cancelled);
     }
+    let expires_at = tokio::time::Instant::now() + deadline;
     let mut command = Command::new("git");
     command
         .args(["-c", "core.longpaths=true"])
@@ -624,35 +665,42 @@ async fn run_git(
         exit_code: None,
         stderr: "Git stderr is unavailable".to_string(),
     })?;
-    let stdout_task = tokio::spawn(read_prefix(stdout, GIT_STDOUT_LIMIT));
-    let stderr_task = tokio::spawn(read_tail(stderr, GIT_STDERR_LIMIT));
-    let mut wait = Box::pin(child.wait());
-    let mut deadline_sleep = Box::pin(tokio::time::sleep(deadline));
-    let status = loop {
+    // 进程退出和两路输出结束共同构成完成条件，整个过程共用时限和取消信号。
+    let mut completed = Box::pin(async {
+        tokio::try_join!(
+            child.wait(),
+            read_prefix(stdout, stdout_limit),
+            read_tail(stderr, GIT_STDERR_LIMIT),
+        )
+    });
+    let mut deadline_sleep = Box::pin(tokio::time::sleep_until(expires_at));
+    let result = loop {
         tokio::select! {
-            result = &mut wait => break result?,
-            _ = &mut deadline_sleep => {
-                kill_process_group(process_group_id);
-                let _ = wait.await;
-                return Err(SourceError::DeadlineExceeded);
-            }
+            result = &mut completed => break result.map_err(SourceError::Io),
+            _ = &mut deadline_sleep => break Err(SourceError::DeadlineExceeded),
             _ = tokio::time::sleep(Duration::from_millis(25)) => {
                 if cancelled.load(Ordering::Acquire) {
-                    kill_process_group(process_group_id);
-                    let _ = wait.await;
-                    return Err(SourceError::Cancelled);
+                    break Err(SourceError::Cancelled);
                 }
             }
         }
     };
-    let stdout = stdout_task.await.map_err(|_| SourceError::GitFailed {
-        exit_code: status.code(),
-        stderr: "failed to capture Git stdout".to_string(),
-    })??;
-    let stderr = stderr_task.await.map_err(|_| SourceError::GitFailed {
-        exit_code: status.code(),
-        stderr: "failed to capture Git stderr".to_string(),
-    })??;
+    // 取消输出读取会立即关闭管道，不遗留独立的读取任务。
+    drop(completed);
+    let result = result.and_then(|output| {
+        if cancelled.load(Ordering::Acquire) {
+            Err(SourceError::Cancelled)
+        } else if tokio::time::Instant::now() >= expires_at {
+            Err(SourceError::DeadlineExceeded)
+        } else {
+            Ok(output)
+        }
+    });
+    if result.is_err() {
+        kill_process_group(process_group_id);
+        let _ = child.wait().await;
+    }
+    let (status, stdout, stderr) = result?;
     if !status.success() {
         return Err(SourceError::GitFailed {
             exit_code: status.code(),

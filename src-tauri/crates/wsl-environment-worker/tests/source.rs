@@ -28,6 +28,145 @@ fn git(cwd: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
+async fn invalid_git_arguments_fail_before_process_or_managed_source_creation() {
+    use environment_engine::git_source::GitSourceInputError;
+    use wsl_environment_worker::source::{probe_git, SourceError};
+
+    let temp = tempfile::tempdir().unwrap();
+    let managed = temp.path().join("managed");
+    let mut manager = SourceManager::new(managed.clone()).unwrap();
+    for (url, reference, expected) in [
+        ("--private", None, GitSourceInputError::Url),
+        (
+            "file:///unused.git",
+            Some("-private"),
+            GitSourceInputError::Reference,
+        ),
+        (
+            "file:///unused.git",
+            Some("refs/tags/-private"),
+            GitSourceInputError::Reference,
+        ),
+        (
+            "file:///unused.git",
+            Some(""),
+            GitSourceInputError::Reference,
+        ),
+        (
+            "https://private@host.test/repo\nnext",
+            None,
+            GitSourceInputError::Url,
+        ),
+    ] {
+        let options = GitSourceOptions {
+            url: url.into(),
+            git_ref: reference.map(str::to_string),
+            proxy: None,
+            deadline: Duration::from_secs(30),
+        };
+        let cancelled = Arc::new(AtomicBool::new(true));
+        for error in [
+            manager
+                .acquire_git(options.clone(), cancelled.clone())
+                .await
+                .unwrap_err(),
+            probe_git(options, cancelled).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, SourceError::InvalidGitInput(actual) if actual == expected),
+                "{error:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_submodules_are_not_registered_or_downloaded_and_probes_still_work() {
+    use wsl_environment_worker::source::{probe_git, SourceError};
+
+    let temp = tempfile::tempdir().unwrap();
+    let repository = temp.path().join("repository");
+    std::fs::create_dir(&repository).unwrap();
+    git(&repository, &["init", "-b", "main"]);
+    git(&repository, &["config", "user.email", "test@example.com"]);
+    git(&repository, &["config", "user.name", "Skill Deck Test"]);
+    git(&repository, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repository.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repository.join(".gitmodules"),
+        "[submodule \"dependency\"]\npath = vendor/dependency\nurl = ../unused.git\n",
+    )
+    .unwrap();
+    git(&repository, &["add", "."]);
+    git(&repository, &["commit", "-m", "without gitlink"]);
+    let dependency = git(&repository, &["rev-parse", "HEAD"]);
+    let managed = temp.path().join("managed");
+    let mut manager = SourceManager::new(managed.clone()).unwrap();
+    let options = |reference: Option<String>| GitSourceOptions {
+        url: repository.to_string_lossy().into_owned(),
+        git_ref: reference,
+        proxy: None,
+        deadline: Duration::from_secs(30),
+    };
+    let complete = manager
+        .acquire_git(options(None), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    manager.release(complete.id).unwrap();
+    let local = manager.open_local(repository.to_str().unwrap()).unwrap();
+    git(
+        &repository,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{dependency},vendor/dependency"),
+        ],
+    );
+    for url in [
+        "file:///missing-submodule.git",
+        "ssh://example.invalid/missing.git",
+        "../missing.git",
+    ] {
+        std::fs::write(
+            repository.join(".gitmodules"),
+            format!("[submodule \"dependency\"]\npath = vendor/dependency\nurl = {url}\n"),
+        )
+        .unwrap();
+        git(&repository, &["add", ".gitmodules"]);
+        git(&repository, &["commit", "-m", "submodule"]);
+        let revision = git(&repository, &["rev-parse", "HEAD"]);
+        for reference in [
+            None,
+            Some(format!("commit:{revision}")),
+            Some(revision.clone()),
+        ] {
+            assert_eq!(
+                probe_git(options(reference.clone()), Arc::new(AtomicBool::new(false)))
+                    .await
+                    .unwrap(),
+                revision
+            );
+            let error = manager
+                .acquire_git(options(reference), Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, SourceError::SubmodulesIncomplete),
+                "{url}: {error:?}"
+            );
+            assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 0);
+            assert_eq!(manager.root(local.id).unwrap(), repository);
+        }
+    }
+}
+
+#[tokio::test]
 async fn saved_ref_probe_and_checkout_agree_for_branch_tag_name_collisions() {
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("repository");
