@@ -178,14 +178,22 @@ pub(crate) fn extract_archive(
 ) -> Result<(), AppError> {
     match format {
         ArchiveFormat::Zip => extract_zip(bytes, target, limits),
-        ArchiveFormat::Tar => extract_tar(Cursor::new(bytes), target, "tar", limits),
-        ArchiveFormat::TarGz => extract_tar(
-            flate2::read::GzDecoder::new(Cursor::new(bytes)),
-            target,
-            "tar.gz",
-            limits,
-        ),
+        ArchiveFormat::Tar => extract_tar(bytes, target, "tar", limits),
+        ArchiveFormat::TarGz => {
+            // 先限制整条解压流，避免 TAR 解析器在返回首个文件之前读入超量扩展头。
+            let mut expanded = Vec::new();
+            flate2::read::MultiGzDecoder::new(bytes)
+                .take(tar_stream_limit(limits) + 1)
+                .read_to_end(&mut expanded)
+                .map_err(|error| invalid_content("tar.gz", &error))?;
+            extract_tar(&expanded, target, "tar.gz", limits)
+        }
     }
+}
+
+fn tar_stream_limit(limits: ArchiveLimits) -> u64 {
+    // 每项预留一个头块和最多一个填充块，另留两个结束块。
+    limits.max_unpacked_bytes + (limits.max_entries as u64 + 1) * 1024
 }
 
 fn extract_zip(bytes: &[u8], target: &Path, limits: ArchiveLimits) -> Result<(), AppError> {
@@ -224,13 +232,19 @@ fn extract_zip(bytes: &[u8], target: &Path, limits: ArchiveLimits) -> Result<(),
     Ok(())
 }
 
-fn extract_tar<R: Read>(
-    reader: R,
+fn extract_tar(
+    bytes: &[u8],
     target: &Path,
     label: &str,
     limits: ArchiveLimits,
 ) -> Result<(), AppError> {
-    let mut archive = tar::Archive::new(reader);
+    if bytes.len() as u64 > tar_stream_limit(limits) {
+        return Err(archive_too_large());
+    }
+    if !bytes.len().is_multiple_of(512) || !bytes.ends_with(&[0; 1024]) {
+        return Err(invalid_content(label, &"incomplete TAR archive"));
+    }
+    let mut archive = tar::Archive::new(bytes);
     let entries = archive
         .entries()
         .map_err(|error| invalid_content(label, &error))?;
@@ -411,6 +425,46 @@ mod tests {
             ),
             DirectDownloadFailureReason::UnsafeArchive
         );
+    }
+
+    #[test]
+    fn rejects_oversized_tar_metadata_and_truncated_gzip_trailers() {
+        let archive = |padding: usize| {
+            let mut tar = tar::Builder::new(Vec::new());
+            if padding > 0 {
+                tar.append_pax_extensions([("comment", vec![b'a'; padding].as_slice())])
+                    .unwrap();
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "file.txt", &b"x"[..]).unwrap();
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(&tar.into_inner().unwrap()).unwrap();
+            gzip.finish().unwrap()
+        };
+        let unpack = |bytes: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            super::extract_archive(
+                bytes,
+                super::ArchiveFormat::TarGz,
+                dir.path(),
+                super::ArchiveLimits {
+                    max_unpacked_bytes: 4096,
+                    max_entries: 2,
+                },
+            )
+        };
+        let valid = archive(0);
+        unpack(&valid).unwrap();
+        assert!(unpack(&valid[..valid.len() - 4]).is_err());
+        assert!(matches!(
+            unpack(&archive(65536)),
+            Err(AppError::DirectDownloadFailed {
+                reason: DirectDownloadFailureReason::ArchiveTooLarge
+            })
+        ));
     }
 
     #[test]
