@@ -330,7 +330,16 @@ impl HttpTransport {
                 ),
             };
         let builder = if self.follow_redirects {
-            builder
+            builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|from| !allowed_http_transition(from, attempt.url()))
+                {
+                    return attempt.error("insecure redirect");
+                }
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
         } else {
             builder.redirect(reqwest::redirect::Policy::none())
         };
@@ -351,6 +360,10 @@ impl HttpTransport {
     pub(crate) fn shares_client_pool_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.clients, &other.clients)
     }
+}
+
+pub(crate) fn allowed_http_transition(from: &url::Url, to: &url::Url) -> bool {
+    to.scheme() == "https" || (from.scheme() == "http" && to.scheme() == "http")
 }
 
 fn invalid_target() -> HttpTransportError {
@@ -441,6 +454,19 @@ mod tests {
             "test logger was already initialized by another test"
         );
         PRE_CANCEL_LOG_OBSERVED.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn redirect_policy_checks_each_hop_including_an_http_upgrade() {
+        let plain = url::Url::parse("http://site.example/index").unwrap();
+        let secure = url::Url::parse("https://cdn.example/content").unwrap();
+        assert!(super::allowed_http_transition(&plain, &secure));
+        assert!(super::allowed_http_transition(&secure, &secure));
+        assert!(!super::allowed_http_transition(&secure, &plain));
+        assert!(!super::allowed_http_transition(
+            &plain,
+            &url::Url::parse("file:///tmp/content").unwrap()
+        ));
     }
 
     fn direct_client() -> HttpTransport {

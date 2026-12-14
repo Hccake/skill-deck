@@ -319,7 +319,7 @@ fn normalize_wellknown_index(
                     return None;
                 }
                 let artifact = base.join(value.get("url")?.as_str()?).ok()?;
-                if !matches!(artifact.scheme(), "http" | "https") {
+                if !crate::runtime::http_transport::allowed_http_transition(&base, &artifact) {
                     return None;
                 }
                 Some(NormalizedWellKnownEntry::V2 {
@@ -481,7 +481,13 @@ pub(crate) async fn fetch_selected_wellknown_skills_with_client(
     let fetched_index = fetch_index(http, url, cancellation, &operation_id)
         .await
         .map_err(|error| {
-            if matches!(error, AppError::WellKnownScopeNotFound { .. }) {
+            if matches!(
+                error,
+                AppError::WellKnownScopeNotFound { .. }
+                    | AppError::WellKnownSourceFailed {
+                        reason: SourceAcquisitionFailureReason::InvalidContent
+                    }
+            ) {
                 WellKnownFetchError::catalog_established(error)
             } else {
                 WellKnownFetchError::unproven(error)
@@ -947,6 +953,13 @@ async fn fetch_index(
                 return Err(AppError::MutationCancelled);
             }
             Err(HttpTransportError::Settings(error)) => return Err(error.into()),
+            Err(HttpTransportError::Request {
+                stage: "redirect", ..
+            }) => {
+                return Err(AppError::WellKnownSourceFailed {
+                    reason: SourceAcquisitionFailureReason::InvalidContent,
+                });
+            }
             Err(error) => {
                 log::warn!("Well-known index request failed: {error}");
                 transport_failure
@@ -1312,6 +1325,28 @@ mod tests {
         assert_eq!(index.entries.len(), 1);
         assert!(index.catalog_complete);
         assert!(index.member_failures.contains_key("bad"));
+    }
+
+    #[test]
+    fn secure_index_rejects_plain_http_artifacts_without_losing_other_members() {
+        let entry = |name: &str, url: &str| {
+            serde_json::json!({
+                "name":name,"description":"Test","type":"skill-md","url":url,"digest":format!("sha256:{}", "a".repeat(64))
+            })
+        };
+        let raw = serde_json::json!({"$schema":DISCOVERY_SCHEMA_V2,
+            "skills":[entry("bad","http://cdn.example/demo"),entry("good","./good")]});
+        let secure = normalize_wellknown_index(&raw, "https://example.org/index.json").unwrap();
+        assert_eq!(secure.entries.len(), 1);
+        assert_eq!(secure.entries[0].name(), "good");
+        assert!(secure.member_failures.contains_key("bad"));
+        assert_eq!(
+            normalize_wellknown_index(&raw, "http://example.org/index.json")
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
     }
 
     #[test]
