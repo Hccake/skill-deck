@@ -745,16 +745,14 @@ fn locked_skills(
                 .ok_or_else(|| AppError::InvalidSource {
                     value: format!("Skill '{name}' not found in lock file"),
                 })?;
-            facts
-                .lock_document
-                .require_content_writable(&resolved.lock_key)?;
-            let mut skill = locked_skill(name, &resolved.lock_key, facts.lock_schema, &raw)?;
-            skill.record_context = crate::core::InstallationRecordContext::from_lock(
-                facts.lock_schema,
-                &resolved.lock_key,
-                &raw,
-            );
-            Ok(skill)
+            if resolved.lock_key != *name
+                || environment_engine::lock::tracked_git_commit(name, &raw).is_none()
+            {
+                facts
+                    .lock_document
+                    .require_content_writable(&resolved.lock_key)?;
+            }
+            locked_skill(name, &resolved.lock_key, facts.lock_schema, &raw)
         })
         .collect()
 }
@@ -1202,6 +1200,17 @@ fn lock_mutation(
             Value::Object(entry)
         }
     };
+    if locked.record_context.tracked_commit.is_some() {
+        let commit = payload
+            .git_commit
+            .as_deref()
+            .filter(|id| environment_engine::git_ref::is_full_commit(id))
+            .ok_or(AppError::StalePayload)?;
+        if metadata.source != locked.source || metadata.source_type != locked.source_type {
+            return Err(AppError::StalePayload);
+        }
+        replacement["commit"] = json!(commit);
+    }
     if let Some(mode) = facts
         .lock_document
         .entry_snapshot(&locked.lock_key)

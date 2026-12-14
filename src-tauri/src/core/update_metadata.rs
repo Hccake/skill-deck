@@ -13,6 +13,8 @@ pub struct InstallationRecordContext {
     pub format: ContentBaselineFormat,
     pub source_alias: Option<String>,
     pub has_commit: bool,
+    pub tracked_commit: Option<String>,
+    pub scoped_hash: bool,
 }
 
 impl InstallationRecordContext {
@@ -21,6 +23,8 @@ impl InstallationRecordContext {
             format,
             source_alias: None,
             has_commit: false,
+            tracked_commit: None,
+            scoped_hash: false,
         }
     }
 
@@ -39,6 +43,9 @@ impl InstallationRecordContext {
             format,
             source_alias: environment_engine::lock::source_alias(key, entry).map(str::to_owned),
             has_commit: entry.get("commit").is_some(),
+            tracked_commit: environment_engine::lock::tracked_git_commit(key, entry)
+                .map(str::to_owned),
+            scoped_hash: entry.get("computedHashScope").is_some(),
         }
     }
 }
@@ -539,10 +546,12 @@ pub fn normalize_local_lock_entry(entry: &LocalSkillLockEntry) -> NormalizedUpda
 
 pub fn derive_update_capability(metadata: &NormalizedUpdateMetadata) -> UpdateCapability {
     let mut capability = source_capability(metadata);
-    if metadata.record_context.has_commit || metadata.record_context.source_alias.is_some() {
+    let context = &metadata.record_context;
+    let cannot_compare = context.source_alias.is_some() || context.scoped_hash;
+    if cannot_compare || (context.has_commit && context.tracked_commit.is_none()) {
         capability.can_run_update = false;
         capability.reason = Some("unsupportedInstallationMetadata".into());
-        if metadata.record_context.source_alias.is_some() {
+        if cannot_compare {
             capability.can_check_for_updates = false;
             capability.can_check_automatically = false;
         }

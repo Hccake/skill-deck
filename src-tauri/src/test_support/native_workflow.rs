@@ -3171,9 +3171,60 @@ mod update_lifecycle {
                 records.records[0].projection.metadata().unwrap(),
             );
             assert!(capability.can_check_for_updates);
+            assert!(capability.can_run_update, "{capability:?}");
+            let check = UpdateCheckRequest {
+                context: fixture.context(),
+                mode: UpdateCheckMode::Force,
+                selection: UpdateCheckSelection::Skills(vec![SkillIdentity {
+                    context: fixture.context(),
+                    skill_name: "alpha".into(),
+                }]),
+            };
+            let check_service = fixture.check_service();
+            let before = check_service.check(&check).await.unwrap();
+            assert_eq!(
+                before.skills[0].status,
+                SkillUpdateCheckStatus::UpToDate,
+                "{before:#?}"
+            );
+            fixture.remote.publish_change("alpha");
+            let next = crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap();
+            let changed = check_service.check(&check).await.unwrap();
+            assert!(changed.skills[0].has_update, "{changed:#?}");
+            let preview = fixture.prepare(["alpha"]).await;
+            fixture.cancel(preview).await;
+            let path = fixture.project_path.join("skills-lock.json");
+            assert_eq!(read_json(&path).unwrap(), initial);
+            let prepared = fixture.prepare(["alpha"]).await;
             assert!(
-                !capability.can_run_update,
-                "C02 remains a separate iteration"
+                prepared.preview.blocked.is_empty(),
+                "{:?}",
+                prepared.preview
+            );
+            let selected = prepared
+                .preview
+                .skills
+                .iter()
+                .flat_map(|skill| &skill.targets)
+                .filter_map(|target| target.selectable_entry_id.clone())
+                .collect::<Vec<_>>();
+            let result = fixture
+                .update_service()
+                .execute_prepared(prepared, &selected, CancellationSignal::default(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, UpdateOutcome::Succeeded, "{result:#?}");
+            let updated = read_json(&path).unwrap();
+            assert_eq!(updated["skills"]["alpha"]["commit"], next);
+            assert_eq!(
+                updated["skills"]["alpha"]["computedHash"],
+                fixture.remote.portable_hash("alpha")
+            );
+            let checked = check_service.check(&check).await.unwrap();
+            assert_eq!(
+                checked.skills[0].status,
+                SkillUpdateCheckStatus::UpToDate,
+                "{checked:#?}"
             );
             let remove = RemoveService::new(
                 fixture.facts.clone(),
@@ -3208,9 +3259,9 @@ mod update_lifecycle {
             assert_eq!(after["version"], 2);
             assert_eq!(
                 after["skills"]["alpha"]["computedHash"],
-                initial["skills"]["alpha"]["computedHash"]
+                updated["skills"]["alpha"]["computedHash"]
             );
-            assert_eq!(after["skills"]["alpha"]["commit"], commit);
+            assert_eq!(after["skills"]["alpha"]["commit"], next);
         }
     }
 

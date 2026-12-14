@@ -378,6 +378,21 @@ mod tests {
         assert_ne!(plain.1, committed.1);
         assert!(committed.2.can_check_for_updates);
         assert!(!committed.2.can_run_update);
+        let valid = read(2, serde_json::json!({"commit":"b".repeat(40)}));
+        assert!(valid.2.can_run_update && valid.2.can_check_for_updates);
+        for fields in [
+            serde_json::json!({"computedHashScope":"skill-file"}),
+            serde_json::json!({"computedHashScope":"future","commit":"b".repeat(40)}),
+            serde_json::json!({"computedHashScope":null}),
+        ] {
+            let scoped = read(2, fields);
+            assert_ne!(scoped.1, plain.1);
+            assert!(
+                !scoped.2.can_check_for_updates
+                    && !scoped.2.can_check_automatically
+                    && !scoped.2.can_run_update
+            );
+        }
         let alias = read(2, serde_json::json!({"skillName":"original"}));
         assert!(!alias.2.can_check_for_updates);
         assert!(!alias.2.can_run_update);

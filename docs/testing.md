@@ -76,7 +76,7 @@ Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` �
 
 ### 第三方 CLI 安装兼容
 
-兼容测试使用锁定的 `skills@1.10.0` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 验证读取、受限操作、移除及 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。CLI 子进程只继承必要的系统环境，Home、XDG 与 Agent 配置目录指向测试目录，Git 配置和网络凭据保持隔离；遥测关闭。真实 CLI 用例同时核对旧全局记录保存后的转换结果。
+兼容测试使用锁定的 `skills@1.10.0` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 检查更新、取消预览、确认更新、复查和移除，最后验证 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。CLI 子进程只继承必要的系统环境，Home、XDG 与 Agent 配置目录指向测试目录，Git 配置和网络凭据保持隔离；遥测关闭。真实 CLI 用例同时核对旧全局记录保存后的转换结果。
 
 旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 
@@ -100,7 +100,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_planning_a
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_installation_preserves_commit_and_accepts_deck_records -- --ignored
 ```
 
-提交回归覆盖整份转换、未知字段保留、原 lock 并发变化、多个任务的状态推进、部分成功及恢复记录。转换取样后其他未操作目录的编辑不阻断当前操作；本次实际写入目标继续受原有防覆盖检查保护。复制来源不因读取而升级，复制目标保存 v2。带安装提交或外部别名的记录继续遵守当前维护限制。
+提交回归覆盖整份转换、未知字段保留、原 lock 并发变化、多个任务的状态推进、部分成功及恢复记录。转换取样后其他未操作目录的编辑不阻断当前操作；本次实际写入目标继续受原有防覆盖检查保护。复制来源不因读取而升级，复制目标保存 v2。普通 Git 记录在成功写入时更新已有提交。外部别名和声明特殊摘要范围的记录保持写入保护。
 
 全局内容摘要回归分别验证历史双算法比较与新写入的当前算法。库私有记录保持原算法。缓存回归验证同源摘要复用、名称匹配、Environment 隔离、迟到响应及 v2/v3 状态迁移后的等待时间保留。
 

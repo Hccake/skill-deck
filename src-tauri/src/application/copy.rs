@@ -238,13 +238,11 @@ where
             }
         };
         let source_lock_entry = copy_source_record(&loaded.facts, &source.resolved.lock_key);
-        if source_lock_entry
-            .as_ref()
-            .and_then(|entry| {
-                environment_engine::lock::source_alias(&source.resolved.lock_key, entry)
-            })
-            .is_some()
-        {
+        if source_lock_entry.as_ref().is_some_and(|entry| {
+            entry.get("computedHashScope").is_some()
+                || environment_engine::lock::source_alias(&source.resolved.lock_key, entry)
+                    .is_some()
+        }) {
             return Err(AppError::CapabilityUnavailable {
                 capability: "installedSkillCopy".into(),
                 path: None,

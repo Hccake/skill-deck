@@ -453,9 +453,27 @@ fn project_version_is_a_precondition_even_if_only_an_entry_is_written() {
 }
 
 #[test]
+fn global_git_update_advances_the_commit_without_losing_other_fields() {
+    let old = json!({"source":"owner/repo","sourceType":"github","commit":"a".repeat(40),
+        "skillPath":"skills/alpha/SKILL.md","skillFolderHash":"b".repeat(40),"future":1});
+    let bytes = serde_json::to_vec(&json!({"version":3,"skills":{"alpha":old}})).unwrap();
+    let updated = replace_fixture_entry(
+        LockSchema::Global,
+        &bytes,
+        "alpha",
+        json!({"source":"owner/repo","sourceType":"github","commit":"c".repeat(40),
+          "skillPath":"skills/alpha/SKILL.md","skillFolderHash":"d".repeat(40)}),
+    );
+    assert_eq!(updated["skills"]["alpha"]["commit"], "c".repeat(40));
+    assert_eq!(updated["skills"]["alpha"]["future"], 1);
+}
+
+#[test]
 fn protected_records_allow_placement_edits_but_reject_content_replacement() {
     for extension in [
         json!({"commit":"recorded"}),
+        json!({"computedHashScope":"skill-file"}),
+        json!({"computedHashScope":"future","commit":"a".repeat(40)}),
         json!({"skillName":"upstream"}),
     ] {
         let mut entry = json!({"source":"owner/repo","computedHash":"before"});

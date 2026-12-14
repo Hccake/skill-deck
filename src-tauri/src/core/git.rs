@@ -225,7 +225,7 @@ fn acquire_repository<F: Fn(CloneProgress)>(
                 {
                     Some(reference.to_string())
                 } else if let Some(reference) = git_ref {
-                    let mut command = std_command("git");
+                    let mut command = isolated_git_command();
                     command
                         .arg("-C")
                         .arg(&repo_path)
@@ -325,7 +325,7 @@ fn fetch_commit<F: Fn(CloneProgress)>(
             return Err(classify_git_command_error(&output, url, "fetch commit"));
         }
     }
-    let mut command = std_command("git");
+    let mut command = isolated_git_command();
     command
         .arg("-C")
         .arg(temp.path())
@@ -385,8 +385,16 @@ fn apply_clone_env(cmd: &mut Command) {
     }
 }
 
-fn source_git_command(proxy: Option<&str>) -> Command {
+fn isolated_git_command() -> Command {
     let mut command = std_command("git");
+    for variable in environment_engine::git_ref::REPOSITORY_ENV {
+        command.env_remove(variable);
+    }
+    command
+}
+
+fn source_git_command(proxy: Option<&str>) -> Command {
+    let mut command = isolated_git_command();
     command.args(["-c", "core.longpaths=true"]);
     apply_proxy_override(&mut command, proxy);
     apply_clone_env(&mut command);
@@ -646,7 +654,7 @@ pub fn compute_local_tree_sha(repo_path: &Path, folder_path: &str) -> Option<Str
         format!("HEAD:{}", normalized)
     };
 
-    let mut cmd = std_command("git");
+    let mut cmd = isolated_git_command();
     cmd.arg("-C")
         .arg(repo_path)
         .arg("rev-parse")
@@ -661,7 +669,7 @@ pub fn compute_local_tree_sha(repo_path: &Path, folder_path: &str) -> Option<Str
 }
 
 pub fn compute_local_ref_revision(repo_path: &Path) -> Option<String> {
-    let output = std_command("git")
+    let output = isolated_git_command()
         .arg("-C")
         .arg(repo_path)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -680,7 +688,7 @@ pub(crate) fn validate_update_candidate_paths(
     paths: &std::collections::BTreeSet<String>,
     cancellation: &CancellationSignal,
 ) -> Result<(), AppError> {
-    let mut command = std_command("git");
+    let mut command = isolated_git_command();
     command
         .arg("-C")
         .arg(root)
@@ -749,7 +757,7 @@ pub(crate) fn probe_remote_ref_revision_options(
             message: "Missing fetched commit".into(),
         });
     }
-    let mut cmd = std_command("git");
+    let mut cmd = isolated_git_command();
     apply_proxy_override(&mut cmd, proxy);
     cmd.arg("ls-remote")
         .arg("--exit-code")
@@ -1331,6 +1339,24 @@ mod tests {
 
         assert!(rendered.contains(url));
         assert!(rendered.contains(&stderr));
+    }
+
+    #[test]
+    fn source_git_commands_ignore_inherited_repository_location() {
+        let cmd = source_git_command(None);
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name}"
+            );
+        }
     }
 
     #[test]

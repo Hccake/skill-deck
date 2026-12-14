@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::application::git_transport::GitSourceTransport;
 use crate::application::github_access::GithubTreeAccess;
-use crate::application::payload_session::{DiscoverySourceLocation, PayloadSessionManager};
+use crate::application::payload_session::PayloadSessionManager;
 use crate::application::source_acquisition::{
     AcquireSelectedPayloadsRequest, GitSourceDiscovery, InternalSkillVisibility,
     SelectedPayloadAcquisitionService, SourceDiscoveryPolicy,
@@ -403,11 +403,12 @@ impl RuntimeSourceEvidenceDetector {
                 let snapshot = self
                     .payloads
                     .source_snapshot(&discovery.discovery_session)?;
-                let ref_revision =
-                    discovery_ref_revision(snapshot.location()).ok_or_else(|| {
-                        AppError::GitCloneFailed {
-                            message: "cloned source has no resolvable HEAD revision".to_string(),
-                        }
+                let ref_revision = snapshot
+                    .location()
+                    .ref_revision()
+                    .map(str::to_owned)
+                    .ok_or_else(|| AppError::GitCloneFailed {
+                        message: "cloned source has no resolvable HEAD revision".to_string(),
                     })?;
                 (discovery.discovery_session, ref_revision)
             }
@@ -625,13 +626,6 @@ impl GithubTreeAccess for UnavailableGithubAccess {
     }
 }
 
-fn discovery_ref_revision(location: &DiscoverySourceLocation) -> Option<String> {
-    match location {
-        DiscoverySourceLocation::Native { ref_revision, .. }
-        | DiscoverySourceLocation::WslNative { ref_revision, .. } => ref_revision.clone(),
-    }
-}
-
 impl SourceEvidenceDetector for RuntimeSourceEvidenceDetector {
     fn check_started(&self, request: &crate::application::source_evidence::EvidenceCheckRequest) {
         if request.key.remote.provider() == &SourceProvider::Download
@@ -753,6 +747,7 @@ fn evidence_covers_requested_paths(
 
 #[cfg(test)]
 mod tests {
+    use crate::application::payload_session::DiscoverySourceLocation;
     #[tokio::test]
     async fn download_auto_check_never_fetches_and_rate_limit_also_blocks_preparation() {
         use crate::application::skill_source::{SavedSkillSource, SkillSourceModule};
@@ -2190,10 +2185,7 @@ mod tests {
             ref_revision: Some("wsl-revision-1".to_string()),
         };
 
-        assert_eq!(
-            discovery_ref_revision(&location).as_deref(),
-            Some("wsl-revision-1")
-        );
+        assert_eq!(location.ref_revision(), Some("wsl-revision-1"));
     }
 
     #[tokio::test]

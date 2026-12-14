@@ -38,6 +38,16 @@ pub enum DiscoverySourceLocation {
     },
 }
 
+impl DiscoverySourceLocation {
+    pub(crate) fn ref_revision(&self) -> Option<&str> {
+        match self {
+            Self::Native { ref_revision, .. } | Self::WslNative { ref_revision, .. } => {
+                ref_revision.as_deref()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoverySourceDescriptor {
     pub source: String,
@@ -596,6 +606,8 @@ struct SessionRecord {
     retained_source: Option<RetainedDiscoverySource>,
     source_bytes: u64,
     source_optional: bool,
+    // 来源目录可以早于预览释放，提交必须和本次取得的内容一起保留。
+    git_commit: Option<String>,
 }
 
 impl SessionRecord {
@@ -647,6 +659,7 @@ pub struct PinnedPayloadLease {
     key: PayloadStorageKey,
     manifest: SkillPayloadManifest,
     planning_metadata: PayloadPlanningMetadata,
+    pub(crate) git_commit: Option<String>,
 }
 
 impl PinnedPayloadLease {
@@ -796,6 +809,10 @@ impl PayloadSessionManager {
             total_bytes: source_bytes,
             source_bytes,
             source_optional: false,
+            git_commit: retained_source
+                .as_ref()
+                .and_then(|source| source.location().ref_revision())
+                .map(str::to_owned),
             pin_count: 0,
             busy_count: 0,
             pending_payloads: HashMap::new(),
@@ -1367,19 +1384,22 @@ impl PayloadSessionManager {
         {
             return Err(AppError::StalePayload);
         }
-        let planning_metadata = {
+        let (planning_metadata, git_commit) = {
             let mut sessions = lock(&self.inner.sessions)?;
             validate_payload_handle(&sessions, handle, (self.inner.now)())?;
             let session = sessions
                 .get_mut(&handle.session_id)
                 .expect("validated session");
             session.pin_count = session.pin_count.saturating_add(1);
-            session
-                .payloads
-                .get(&handle.skill_path)
-                .expect("validated payload")
-                .planning_metadata
-                .clone()
+            (
+                session
+                    .payloads
+                    .get(&handle.skill_path)
+                    .expect("validated payload")
+                    .planning_metadata
+                    .clone(),
+                session.git_commit.clone(),
+            )
         };
 
         Ok(PinnedPayloadLease {
@@ -1389,6 +1409,7 @@ impl PayloadSessionManager {
             key,
             manifest,
             planning_metadata,
+            git_commit,
         })
     }
 

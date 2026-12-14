@@ -116,7 +116,28 @@ pub fn source_alias<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
 }
 
 pub fn protects_content(key: &str, record: &Value) -> bool {
-    record.get("commit").is_some() || source_alias(key, record).is_some()
+    record.get("commit").is_some()
+        || record.get("computedHashScope").is_some()
+        || source_alias(key, record).is_some()
+}
+
+/// 只有普通 Git 目录安装可以随同一来源的内容一起推进提交。
+pub fn tracked_git_commit<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
+    if !matches!(
+        record.get("sourceType")?.as_str()?,
+        "git" | "github" | "gitlab"
+    ) || record.get("computedHashScope").is_some()
+        || record.get("via").is_some()
+        || record.get("version").is_some()
+        || record.get("eveHash").is_some()
+        || source_alias(key, record).is_some()
+    {
+        return None;
+    }
+    record
+        .get("commit")?
+        .as_str()
+        .filter(|id| crate::git_ref::is_full_commit(id))
 }
 
 fn placement_only(current: &Value, replacement: &Value) -> bool {
@@ -180,7 +201,13 @@ pub fn apply(
         {
             let allowed = match &mutation.entry {
                 EntryMutation::Remove { .. } => true,
-                EntryMutation::Replace { replacement, .. } => placement_only(record, replacement),
+                EntryMutation::Replace { replacement, .. } => {
+                    placement_only(record, replacement)
+                        || (tracked_git_commit(key, record).is_some()
+                            && tracked_git_commit(key, replacement).is_some()
+                            && record.get("source") == replacement.get("source")
+                            && record.get("sourceType") == replacement.get("sourceType"))
+                }
                 EntryMutation::MoveAndReplace { .. } => false,
             };
             if !allowed {

@@ -632,6 +632,9 @@ async fn run_git(
     }
     let expires_at = tokio::time::Instant::now() + deadline;
     let mut command = Command::new("git");
+    for variable in environment_engine::git_ref::REPOSITORY_ENV {
+        command.env_remove(variable);
+    }
     command
         .args(["-c", "core.longpaths=true"])
         .env("LC_ALL", "C")

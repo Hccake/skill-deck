@@ -1072,7 +1072,10 @@ async fn run_wsl_update(workflow: WslWorkflow) {
         .unwrap();
     let historical: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/project-lock-v1-installations.json")).unwrap();
-    let historical = if workflow == WslWorkflow::ProjectConversion {
+    let historical = if matches!(
+        workflow,
+        WslWorkflow::ProjectConversion | WslWorkflow::Relocation | WslWorkflow::PinnedCommit
+    ) {
         String::new()
     } else {
         historical["installations"][if eve { "eve" } else { "private" }].to_string()
@@ -1654,12 +1657,17 @@ printf '%s\n' '---' 'name: code_review' 'description: Deep' 'metadata:' '  inter
         let stored = latest.lock_document.entry_snapshot("alpha");
         let stored = stored.value().unwrap();
         let expected = if workflow == WslWorkflow::PinnedCommit {
+            assert_eq!(stored["commit"], original_commit);
             assert_eq!(stored["ref"], original_commit);
             assert_eq!(stored["refKind"], "commit");
             assert_eq!(stored["installMode"], serde_json::json!({"future":"mode"}));
             assert_eq!(stored["skillPath"], "skills/alpha/SKILL.md");
             format!("{root}/pinned-content.md")
         } else {
+            assert_eq!(
+                stored["commit"],
+                crate::core::compute_local_ref_revision(&remote.work).unwrap()
+            );
             assert_eq!(stored["skillPath"], "tools/alpha/SKILL.md");
             workspace
                 .map_host_path(

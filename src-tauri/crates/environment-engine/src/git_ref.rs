@@ -1,3 +1,17 @@
+/// 获取来源时只使用本次检出的仓库，保留用户的凭据、代理和 SSH 设置。
+pub const REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+];
+
 /// Git 传输内部的已分类引用。`commit:` 仅用于进程适配器之间传递，持久记录保存原值与类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedReference {
