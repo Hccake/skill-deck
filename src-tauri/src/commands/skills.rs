@@ -20,10 +20,6 @@ pub async fn list_skills(
         runtime.agent_selection_targets(),
     )
     .await?;
-    runtime
-        .update_check()
-        .qualify_skills(&context, &mut result.skills)
-        .await?;
     result.library_application = runtime.library_application().read(context).await?;
     Ok(result)
 }

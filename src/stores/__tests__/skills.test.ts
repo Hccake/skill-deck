@@ -130,6 +130,44 @@ describe('skills data store', () => {
     mocks.checkUpdates.mockResolvedValue({ outcome: 'completed', sources: [sourceInfo('source')], skills: [updateInfo('toolkit')] });
   });
 
+  it('reuses complete global data when switching projects but reloads on explicit refresh and invalidation', async () => {
+    const project = (id: string): SkillLocationRef => ({ environment: context.environment, scope: { scope: 'project', project_id: id } });
+    const store = useSkillsDataStore.getState();
+    await store.refreshWorkspace(project('one'));
+    await store.refreshWorkspace(project('two'));
+    expect(mocks.listSkills.mock.calls.map(([target]) => target)).toEqual([context, project('one'), project('two')]);
+    await store.syncSkills(project('two'));
+    expect(mocks.listSkills).toHaveBeenCalledTimes(5);
+    store.invalidateContexts([context]);
+    await store.refreshWorkspace(project('one'));
+    expect(mocks.listSkills).toHaveBeenCalledTimes(7);
+  });
+
+  it('expires global data and keeps project navigation separate across environments', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const project: SkillLocationRef = { environment: context.environment, scope: { scope: 'project', project_id: 'a' } };
+      const store = useSkillsDataStore.getState();
+      await store.refreshWorkspace(project);
+      await store.refreshWorkspace({ ...project, environment: { kind: 'wsl', distro_name: 'Ubuntu' } });
+      expect(mocks.listSkills).toHaveBeenCalledTimes(4);
+      clock.mockReturnValue(31_000);
+      await store.refreshWorkspace(project);
+      expect(mocks.listSkills).toHaveBeenCalledTimes(6);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('retries incomplete global data on project navigation', async () => {
+    mocks.listSkills.mockResolvedValueOnce({ skills: [], agents: [], pathExists: true, readStatus: { complete: false } });
+    const project: SkillLocationRef = { environment: context.environment, scope: { scope: 'project', project_id: 'one' } };
+    const store = useSkillsDataStore.getState();
+    await store.refreshWorkspace(project);
+    await store.refreshWorkspace(project);
+    expect(mocks.listSkills).toHaveBeenCalledTimes(4);
+  });
+
   const force = (names = ['toolkit']) => useSkillsDataStore.getState().forceCheckUpdates(context, selected(context, names));
 
   it('uses the backend automatic eligibility while keeping downloads manually checkable', async () => {
@@ -289,6 +327,17 @@ describe('skills data store', () => {
     batch.resolve(response([updateInfo('alpha'), updateInfo('beta')], { checkedAtEpochMs: 100 }));
     await first;
     expect(snapshot().skills.map((skill) => [skill.name, skill.hasUpdate])).toEqual([['alpha', true], ['beta', false]]);
+  });
+
+  it('clears an older update when the legacy installation no longer matches its recorded content', async () => {
+    setSkills([skill()]);
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', { hasUpdate: true, status: 'updateAvailable' })]));
+    await force();
+    mocks.checkUpdates.mockResolvedValueOnce({ outcome: 'failed', sources: [], skills: [
+      updateInfo('toolkit', { status: 'cannotCheck', reason: 'missingRemoteHash', freshness: 'unavailable', sourceKey: null }),
+    ] });
+    await force();
+    expect(snapshot().skills[0]).toMatchObject({ updateStatus: 'cannotCheck', hasUpdate: false, updateReason: 'missingRemoteHash' });
   });
 
   it('keeps a confirmed inconsistent baseline after a network failure', async () => {

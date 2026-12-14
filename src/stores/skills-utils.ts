@@ -102,7 +102,7 @@ export function mergeUpdateInfo(
     const incomplete = Boolean(update && (update.error || evidence?.error || evidence?.lastAttempt?.failure || (
       update.status === 'cannotCheck' && update.reason === 'upstreamUnavailable'
     ) || ['backingOff', 'coolingDown', 'unavailable'].includes(update.freshness)));
-    const preserve = incomplete && update?.error?.kind !== 'upstreamSkillAmbiguous'
+    const preserve = incomplete && update?.reason !== 'missingRemoteHash' && update?.error?.kind !== 'upstreamSkillAmbiguous'
       && (hasCommittedUpdateComparison(before) || before.updateReason === 'inconsistentContentBaseline');
     return {
       ...skill,

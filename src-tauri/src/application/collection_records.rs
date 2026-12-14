@@ -131,8 +131,9 @@ impl CollectionRecordReader for LockCollectionRecordReader<'_> {
                 .flatten();
             let projection = match raw_record.or(legacy_record).cloned() {
                 Some(record) => {
-                    let context = crate::core::InstallationRecordContext::from_lock(
+                    let context = crate::core::InstallationRecordContext::from_document(
                         self.schema,
+                        self.document,
                         if raw_record.is_some() {
                             &name
                         } else {

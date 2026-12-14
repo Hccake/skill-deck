@@ -67,10 +67,6 @@ fn enrich_environment_skills_from_document(
     let Some(document) = document else {
         return Ok(skills);
     };
-    // 项目 v1 由调用方完成内容摘要转换后再补充列表信息。
-    if schema == LockSchema::Project && document.version()? < schema.current_version() {
-        return Ok(skills);
-    }
     let entries = document.skills();
 
     for skill in &mut skills {
@@ -78,8 +74,12 @@ fn enrich_environment_skills_from_document(
         let Some(value) = entries.get(&resolved.lock_key).cloned() else {
             continue;
         };
-        let record_context =
-            crate::core::InstallationRecordContext::from_lock(schema, &resolved.lock_key, &value);
+        let record_context = crate::core::InstallationRecordContext::from_document(
+            schema,
+            document,
+            &resolved.lock_key,
+            &value,
+        );
         let enriched = match schema {
             LockSchema::Global => serde_json::from_value::<SkillLockEntry>(value)
                 .map(|entry| skill.clone().with_lock_entry(Some(&entry), record_context)),
@@ -126,35 +126,6 @@ mod environment_tests {
     };
     use crate::core::agent_definition::AgentId;
     use crate::core::skill::{InstalledSkill, InstalledSkillLocation};
-
-    struct UnreadableRecords;
-    impl crate::application::update_records::InstalledUpdateRecordSnapshots for UnreadableRecords {
-        fn snapshot_installed_records<'a>(
-            &'a self,
-            _context: &'a crate::environment::types::SkillLocationRef,
-            _names: std::collections::BTreeSet<String>,
-        ) -> crate::application::update_records::UpdateRecordFuture<'a> {
-            Box::pin(async {
-                Err(crate::error::AppError::Json {
-                    message: "invalid installation records".into(),
-                })
-            })
-        }
-    }
-    impl crate::application::source_evidence::SourceEvidenceDetector for UnreadableRecords {
-        fn detect<'a>(
-            &'a self,
-            _request: crate::application::source_evidence::EvidenceDetectionRequest,
-            _previous: Option<crate::application::source_evidence::RemoteEvidenceEntry>,
-            _cancellation: crate::core::mutation::CancellationSignal,
-        ) -> crate::application::source_evidence::EvidenceFuture<'a> {
-            Box::pin(async {
-                Err(crate::error::AppError::Custom {
-                    message: "offline listing".into(),
-                })
-            })
-        }
-    }
 
     async fn read_global_fixture(bytes: &[u8]) -> super::ListSkillsResult {
         use super::*;
@@ -219,17 +190,7 @@ mod environment_tests {
         let bytes_read = read_context_lock(&resolved, EnvironmentLockIo::Native)
             .await
             .unwrap();
-        let mut result = enrich_from_lock_bytes(result, &resolved, bytes_read).unwrap();
-        let updates = crate::application::update_check::UpdateCheckService::new(
-            UnreadableRecords,
-            crate::application::source_evidence::SourceEvidenceCoordinator::new(Arc::new(
-                UnreadableRecords,
-            )),
-        );
-        updates
-            .qualify_skills(&resolved.context, &mut result.skills)
-            .await
-            .unwrap();
+        let result = enrich_from_lock_bytes(result, &resolved, bytes_read).unwrap();
         assert_eq!(
             std::fs::read(lock).unwrap(),
             bytes,
@@ -331,6 +292,66 @@ mod environment_tests {
             git_ref: None,
             ref_kind: None,
             skill_path: None,
+        }
+    }
+
+    #[test]
+    fn project_v1_listing_matches_verified_check_without_loading_the_payload() {
+        use crate::application::collection_records::{
+            CollectionRecordReader, LockCollectionRecordReader,
+        };
+        use crate::core::lossless_lock::LosslessLockDocument;
+        use crate::environment::types::EnvironmentRef;
+        let old = serde_json::json!({"version":1,"skills":{"demo":{
+            "source":"owner/repo","sourceType":"git","sourceUrl":"https://example.com/demo.git",
+            "skillPath":"demo/SKILL.md","computedHash":"a".repeat(64)
+        }}});
+        let raw = serde_json::to_vec(&old).unwrap();
+        let listed = enrich_environment_skills_from_lock(
+            vec![installed_skill(
+                "demo",
+                "Demo",
+                "demo",
+                InstalledSkillLocation::Project,
+                vec![],
+            )],
+            Some(&raw),
+            LockSchema::Project,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(listed.source.as_deref(), Some("owner/repo"));
+        assert_eq!(listed.can_check_for_updates, Some(true));
+        let mut changed = old.clone();
+        changed["skills"]["demo"]["computedHash"] = serde_json::json!("c".repeat(64));
+        let refreshed = enrich_environment_skills_from_lock(
+            vec![listed.clone()],
+            Some(&serde_json::to_vec(&changed).unwrap()),
+            LockSchema::Project,
+        )
+        .unwrap();
+        assert_ne!(
+            listed.comparison_fingerprint,
+            refreshed[0].comparison_fingerprint
+        );
+        for hash in ["b".repeat(64), String::new()] {
+            let mut lock = LosslessLockDocument::parse(&raw).unwrap();
+            lock.convert_project_hashes([("demo".into(), hash.clone())].into())
+                .unwrap();
+            let records = LockCollectionRecordReader::new(
+                &EnvironmentRef::Native,
+                LockSchema::Project,
+                &lock,
+                None,
+            )
+            .load_snapshot(["demo".into()].into())
+            .unwrap();
+            let verified = records.records[0].projection.metadata().unwrap();
+            assert_eq!(
+                listed.comparison_fingerprint,
+                Some(verified.comparison_fingerprint("demo"))
+            );
+            assert_eq!(verified.comparison_baseline().is_some(), !hash.is_empty());
         }
     }
 
@@ -603,7 +624,7 @@ pub async fn list_skills(
     )
     .await
     .map_err(agent_command_error)?;
-    let (mut result, resolved, mut lock_bytes, eve_targets) = match &context.environment {
+    let (mut result, resolved, lock_bytes) = match &context.environment {
         EnvironmentRef::Native => {
             let resolved = ContextResolver::resolve_native(context)?;
             let eve_targets = discover_eve_skill_targets(&resolved, &runtime, None).await?;
@@ -622,14 +643,14 @@ pub async fn list_skills(
                 inspector.as_ref(),
             )
             .await?;
-            (result, resolved, lock_bytes, eve_targets)
+            (result, resolved, lock_bytes)
         }
         EnvironmentRef::Wsl { distro_name } => {
             let distro_name = distro_name.clone();
             let retry_context = context.clone();
             let retry_runtime = runtime.clone();
             let workspace = environment_registry.workspace(&distro_name)?;
-            let (resolved, mut plan, eve_targets) = environment_registry
+            let (resolved, mut plan) = environment_registry
                 .with_session_read_retry(&distro_name, move |session| {
                     let context = retry_context.clone();
                     let runtime = retry_runtime.clone();
@@ -641,7 +662,7 @@ pub async fn list_skills(
                             discover_eve_skill_targets(&resolved, &runtime, Some(&workspace))
                                 .await?;
                         let plan = build_skill_read_plan(&resolved, &runtime, &eve_targets)?;
-                        Ok((resolved, plan, eve_targets))
+                        Ok((resolved, plan))
                     }
                 })
                 .await?;
@@ -680,36 +701,10 @@ pub async fn list_skills(
                 inspector.as_ref(),
             )
             .await?;
-            (result, resolved, lock_bytes, eve_targets)
+            (result, resolved, lock_bytes)
         }
     };
     result.path_base = Some(resolved.path_base(targets).await);
-    if resolved.project.is_some() {
-        if let Some(bytes) = &lock_bytes {
-            let mut document = LosslessLockDocument::parse(bytes)?;
-            let eve_targets = eve_targets
-                .into_iter()
-                .map(|target| crate::models::InstallTargetInfo {
-                    target_id: target.target_id,
-                    agent: target.agent,
-                    display_name: target.display_name,
-                    subagent: target.subagent,
-                    path: target.path,
-                })
-                .collect::<Vec<_>>();
-            crate::application::project_lock_conversion::convert_project_lock(
-                &mut document,
-                &resolved,
-                &runtime,
-                &eve_targets,
-                targets,
-                libraries,
-                environment_registry,
-            )
-            .await?;
-            lock_bytes = Some(document.to_pretty_bytes()?);
-        }
-    }
     enrich_from_lock_bytes(result, &resolved, lock_bytes)
 }
 
@@ -766,12 +761,17 @@ fn enrich_from_lock_bytes(
             .as_ref()
             .map(|project| project.native_path.as_str()),
     )?;
-    if incomplete {
-        for skill in &mut result.skills {
+    for skill in &mut result.skills {
+        if incomplete
+            || skill.maintenance_error.is_some()
+            || !result.direct_names.contains(&skill.name)
+        {
             skill.can_run_update = Some(false);
             skill.can_check_for_updates = Some(false);
             skill.can_check_automatically = Some(false);
             skill.comparison_fingerprint = None;
+        }
+        if incomplete {
             skill
                 .maintenance_error
                 .get_or_insert_with(|| AppError::CapabilityUnavailable {
@@ -784,6 +784,8 @@ fn enrich_from_lock_bytes(
                 skill.update_reason = Some("missingSource".into());
             }
         }
+    }
+    if incomplete {
         let status = result.read_status.get_or_insert_with(|| SkillReadStatus {
             complete: true,
             issues: Vec::new(),

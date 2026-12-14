@@ -34,6 +34,7 @@ export interface ContextSkillSnapshot {
   loading: boolean;
   error: AppError | null;
   requestId: number;
+  loadedAt?: number;
 }
 
 type UpdateCheckIntent = UpdateCheckSelection | { kind: 'all' };
@@ -54,6 +55,8 @@ interface SkillsDataState {
   applyUpdateResult: (context: SkillLocationRef, response: UpdateResponse) => Promise<void>;
   clearNativeGithubProviderCooldown: () => void;
 }
+
+const GLOBAL_REUSE_MS = 30_000;
 
 const emptySession = (): UpdateCheckSession => ({
   active: false, observedSkills: {},
@@ -143,12 +146,13 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
             const observedAt = incoming?.checkedAtEpochMs ?? 0;
             const previousObservedAt = comparisonObservedAt[result.name] ?? 0;
             const newerEvidence = observedAt > previousObservedAt;
-            const definitiveResult = result.error?.kind === 'upstreamSkillAmbiguous' || result.reason === 'inconsistentContentBaseline';
+            const missingHash = result.reason === 'missingRemoteHash';
+            const definitiveResult = missingHash || result.error?.kind === 'upstreamSkillAmbiguous' || result.reason === 'inconsistentContentBaseline';
             if (latestRequest > requestId && !newerEvidence) continue;
             let merged = latestRequest > requestId && previous
               ? { ...result, error: previous.error, freshness: previous.freshness }
               : result;
-            if (previous && (observedAt < previousObservedAt || ((previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && result.status === 'cannotCheck' && !definitiveResult))) {
+            if (previous && !missingHash && (observedAt < previousObservedAt || ((previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && result.status === 'cannotCheck' && !definitiveResult))) {
               merged = { ...merged, hasUpdate: previous.hasUpdate, status: previous.status, reason: previous.reason,
                 pathChange: previous.pathChange,
                 ...(observedAt < previousObservedAt ? { error: previous.error } : {}),
@@ -246,7 +250,7 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           const results = (checks?.results ?? []).filter((update) => result.skills.some((skill) => skill.name === update.name && fingerprint(skill) === (update.comparisonFingerprint ?? '')));
           const skills = sortSkills(mergeUpdateInfo(result.skills, results, { preserveUnmatched: true, previousSkills: previous.skills, sources: checks?.sources }));
           return { snapshots: { ...state.snapshots, [key]: {
-            ...previous, ...result, skills, loading: false, error: null,
+            ...previous, ...result, skills, loading: false, error: null, loadedAt: Date.now(),
             updateCheck: checks ? { ...checks, results } : undefined,
           } } };
         });
@@ -268,8 +272,14 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
     },
     refreshWorkspace: async (context, options = { origin: 'initial' }) => {
       if (context.scope.scope === 'global') return get().refreshContext(context, options);
+      const global = globalContext(context.environment);
+      const snapshot = get().snapshots[contextKey(global)];
+      if (options.origin === 'initial' && snapshot && !snapshot.error && snapshot.readStatus?.complete !== false
+        && (snapshot.loading || (snapshot.loadedAt != null && Date.now() - snapshot.loadedAt < GLOBAL_REUSE_MS))) {
+        return get().refreshContext(context, options);
+      }
       await Promise.all([
-        get().refreshContext(globalContext(context.environment), options.origin === 'selfMutation' ? { origin: 'passive' } : options),
+        get().refreshContext(global, options.origin === 'selfMutation' ? { origin: 'passive' } : options),
         get().refreshContext(context, options),
       ]);
     },

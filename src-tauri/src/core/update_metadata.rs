@@ -15,6 +15,8 @@ pub struct InstallationRecordContext {
     pub has_commit: bool,
     pub tracked_commit: Option<String>,
     pub scoped_hash: bool,
+    #[serde(skip)]
+    legacy_project_id: Option<String>,
 }
 
 impl InstallationRecordContext {
@@ -25,7 +27,25 @@ impl InstallationRecordContext {
             has_commit: false,
             tracked_commit: None,
             scoped_hash: false,
+            legacy_project_id: None,
         }
+    }
+
+    /// 列表和检查按磁盘上的同一条记录关联。检查时换算出的摘要只用于内容比较。
+    pub(crate) fn from_document(
+        schema: crate::core::lossless_lock::LockSchema,
+        document: &crate::core::lossless_lock::LosslessLockDocument,
+        key: &str,
+        entry: &serde_json::Value,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut context = Self::from_lock(schema, key, entry);
+        let original = document.original_value();
+        if schema == crate::core::lossless_lock::LockSchema::Project && original["version"] == 1 {
+            let bytes = serde_json::to_vec(&(key, &original["skills"][key])).expect("JSON record");
+            context.legacy_project_id = Some(format!("project-v1:{:x}", Sha256::digest(bytes)));
+        }
+        context
     }
 
     pub fn from_lock(
@@ -46,6 +66,7 @@ impl InstallationRecordContext {
             tracked_commit: environment_engine::lock::tracked_git_commit(key, entry)
                 .map(str::to_owned),
             scoped_hash: entry.get("computedHashScope").is_some(),
+            legacy_project_id: None,
         }
     }
 }
@@ -68,6 +89,9 @@ pub struct NormalizedUpdateMetadata {
 impl NormalizedUpdateMetadata {
     pub fn comparison_fingerprint(&self, installed_name: &str) -> String {
         use sha2::{Digest, Sha256};
+        if let Some(id) = &self.record_context.legacy_project_id {
+            return id.clone();
+        }
         let value = match crate::core::SourceIdentity::from_metadata(self) {
             Ok(identity) => serde_json::json!([
                 identity.key(),

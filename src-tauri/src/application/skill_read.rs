@@ -62,6 +62,9 @@ impl SkillReadPlan {
 #[serde(rename_all = "camelCase")]
 #[specta(rename_all = "camelCase")]
 pub struct ListSkillsResult {
+    /// 本次扫描中有独立目录的 Skill，供列表判断维护能力。
+    #[serde(skip)]
+    pub(crate) direct_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_base: Option<crate::environment::context_resolver::ScopePathBase>,
     pub skills: Vec<InstalledSkill>,
@@ -772,10 +775,20 @@ pub(crate) async fn project_direct_skill_snapshot(
         }
     }
     let mut excluded = BTreeSet::new();
-    for (id, name, _, fact) in &entries {
+    let mut direct_names = BTreeSet::new();
+    for (id, name, location, fact) in &entries {
         if let Some(owner) = known.owner(name, fact) {
             excluded.insert(id.clone());
             record_reference(name, owner)?;
+        } else if fact.entry_kind == TargetEntryKind::Directory {
+            // 只允许维护实际扫描到且与安装名对应的目录，避免按同名记录操作其他位置。
+            let root = &plan.read_plan.roots[id.0 as usize].locator;
+            let expected = root.join_child(name.as_ref());
+            if locator_comparison_key(location)
+                .is_some_and(|key| Some(key) == locator_comparison_key(&expected))
+            {
+                direct_names.insert(documents[id].name.clone());
+            }
         } else if matches!(
             fact.entry_kind,
             crate::environment::planning::TargetEntryKind::Symlink
@@ -812,6 +825,7 @@ pub(crate) async fn project_direct_skill_snapshot(
         &documents,
         metadata_issues,
     )?;
+    result.direct_names = direct_names;
     for skill in &mut result.skills {
         skill.library_versions =
             references.remove(&SkillDirectoryName::try_from(skill.name.as_str())?);
@@ -1209,6 +1223,7 @@ fn project_skill_snapshot_with_documents(
         .cloned()
         .collect();
     Ok(ListSkillsResult {
+        direct_names: BTreeSet::new(),
         path_base: None,
         skills,
         agents,
@@ -1939,9 +1954,10 @@ mod tests {
             let relative_root = format!(".custom-{index}/skills");
             let private_root = project_root.join(&relative_root);
             let skill_name = format!("skill-{index}");
-            std::fs::create_dir_all(private_root.join(&skill_name)).unwrap();
+            let directory = if index == 0 { "unrelated" } else { &skill_name };
+            std::fs::create_dir_all(private_root.join(directory)).unwrap();
             std::fs::write(
-                private_root.join(&skill_name).join("SKILL.md"),
+                private_root.join(directory).join("SKILL.md"),
                 format!("---\nname: {skill_name}\ndescription: Skill {index}\nmetadata:\n  internal: {}\n---\n", ["true", "\"true\"", "\"1\"", "false"][index % 4]),
             )
             .unwrap();
@@ -1978,6 +1994,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.skills.len(), 20);
+        assert!(!result.direct_names.contains("skill-0"));
+        assert_eq!(result.direct_names.len(), 19);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![20]);
     }
 
@@ -2317,6 +2335,25 @@ done
             Some([AgentId::parse("custom-both").unwrap()].as_slice())
         );
         assert_eq!(*metadata_batches.lock().unwrap(), vec![1]);
+        assert!(result.direct_names.contains("toolkit"));
+
+        // 只剩外部链接时仍可阅读，不能把链接目标当成直接安装。
+        let external = temp.path().join("external");
+        std::fs::rename(&canonical_skill, &external).unwrap();
+        symlink(&external, &canonical_skill).unwrap();
+        let snapshot = inspector.inspect(&plan.read_plan).await.unwrap();
+        let linked = super::project_direct_skill_snapshot(
+            &plan,
+            snapshot,
+            &runtime,
+            libraries.as_ref(),
+            &targets,
+            &metadata,
+        )
+        .await
+        .unwrap();
+        assert_eq!(linked.skills.len(), 1);
+        assert!(linked.direct_names.is_empty());
     }
 
     #[tokio::test]
@@ -2387,6 +2424,7 @@ done
         .unwrap();
         assert_eq!(result.skills.len(), 1);
         let skill = &result.skills[0];
+        assert!(result.direct_names.contains("toolkit"));
         assert_eq!(skill.description, "Direct description");
         assert_eq!(
             skill.canonical_path,

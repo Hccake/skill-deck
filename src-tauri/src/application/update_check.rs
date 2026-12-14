@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::application::collection_records::RecordProjection;
@@ -90,62 +90,6 @@ where
             subjects,
             evidence: UpdateEvidenceModule::new(evidence),
         }
-    }
-
-    pub async fn qualify_skills(
-        &self,
-        context: &crate::environment::types::SkillLocationRef,
-        skills: &mut [crate::core::skill::InstalledSkill],
-    ) -> Result<(), AppError> {
-        let names = skills
-            .iter_mut()
-            .filter_map(|skill| {
-                if skill.maintenance_error.is_some() {
-                    skill.can_run_update = Some(false);
-                    skill.can_check_for_updates = Some(false);
-                    skill.can_check_automatically = Some(false);
-                    skill.comparison_fingerprint = None;
-                    None
-                } else {
-                    Some(skill.name.clone())
-                }
-            })
-            .collect::<BTreeSet<_>>();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let records = self
-            .subjects
-            .snapshot_installed_records(context, names)
-            .await?;
-        let records = records
-            .into_iter()
-            .map(|record| (record.skill_name.clone(), record))
-            .collect::<BTreeMap<_, _>>();
-        for skill in skills {
-            if skill.maintenance_error.is_some() {
-                continue;
-            }
-            match records.get(&skill.name) {
-                Some(record) if matches!(record.state, UpdateRecordState::Source(_)) => {
-                    skill.comparison_fingerprint = record.comparison_fingerprint.clone();
-                }
-                Some(record) if matches!(record.state, UpdateRecordState::Invalid(_)) => {
-                    skill.can_run_update = Some(false);
-                    skill.can_check_for_updates = Some(true);
-                    skill.can_check_automatically =
-                        Some(skill.source_type.as_deref() != Some("download"));
-                    skill.comparison_fingerprint = record.comparison_fingerprint.clone();
-                }
-                _ => {
-                    skill.can_run_update = Some(false);
-                    skill.can_check_for_updates = Some(false);
-                    skill.can_check_automatically = Some(false);
-                    skill.comparison_fingerprint = None;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub async fn check(
