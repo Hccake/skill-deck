@@ -17,6 +17,24 @@ use crate::environment::wsl::WslRuntime;
 use crate::error::AppError;
 use crate::models::InstallTargetInfo;
 
+pub(crate) fn select_legacy_records(
+    document: &mut LosslessLockDocument,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<(), AppError> {
+    if document.version()? == 1 {
+        let mut keys = names.clone();
+        for name in names {
+            keys.insert(
+                SkillDirectoryName::try_from(name.as_str())?
+                    .as_ref()
+                    .to_owned(),
+            );
+        }
+        document.select_for_check(&keys);
+    }
+    Ok(())
+}
+
 /// 读取旧项目记录时验证实际安装内容；转换结果随下一次明确的记录修改保存。
 pub(crate) async fn convert_project_lock(
     document: &mut LosslessLockDocument,
@@ -393,6 +411,16 @@ mod tests {
                     project_id: "project".into(),
                 },
             };
+            let selected = facts
+                .snapshot_for_check(&context, &["demo".to_string()].into())
+                .await
+                .unwrap();
+            assert_eq!(selected.lock_document.skills().len(), 1);
+            assert_eq!(
+                selected.lock_document.skills()["demo"]["computedHash"],
+                vector["expectedPortable"]
+            );
+            assert_eq!(fs::read(project.join("skills-lock.json")).unwrap(), bytes);
             let converted = facts.snapshot(&context).await.unwrap();
             let value = converted.lock_document.into_value();
             assert_eq!(value["version"], 2, "{case}");

@@ -467,6 +467,9 @@ pub struct UpdateSkillResult {
 pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait UpdatePlanner: Send + Sync {
+    /// 同一次预览在获取来源后共享规划数据，离开预览准备流程即释放。
+    type Batch: Default + Sync;
+
     fn inspect_items<'a>(
         &'a self,
         request: &'a UpdateRequest,
@@ -474,6 +477,7 @@ pub trait UpdatePlanner: Send + Sync {
 
     fn build<'a>(
         &'a self,
+        batch: &'a Self::Batch,
         execution: &'a UpdateExecutionRequest,
         payloads: Vec<ValidatedSkillPayload>,
     ) -> UpdateFuture<'a, Result<(PreviewToken, MutationPlan), AppError>>;
@@ -703,6 +707,7 @@ where
             });
         }
         prepared.preview.redirected_download_hosts = hosts.into_iter().collect();
+        let batch = P::Batch::default();
         for (name, inspection) in inspections {
             if cancellation.is_cancelled() {
                 return Err(AppError::MutationCancelled);
@@ -769,7 +774,10 @@ where
                         .map(|entry| entry.entry_id.clone())
                         .collect(),
                 };
-                let (token, plan) = self.planner.build(&execution, vec![payload]).await?;
+                let (token, plan) = self
+                    .planner
+                    .build(&batch, &execution, vec![payload])
+                    .await?;
                 validate_exact_preview(&inspection.token, &token)?;
                 Ok::<_, AppError>((
                     preview,
@@ -1679,6 +1687,7 @@ mod tests {
     }
 
     impl UpdatePlanner for Planner {
+        type Batch = ();
         fn inspect_items<'a>(
             &'a self,
             request: &'a UpdateRequest,
@@ -1718,6 +1727,7 @@ mod tests {
 
         fn build<'a>(
             &'a self,
+            _batch: &'a Self::Batch,
             execution: &'a UpdateExecutionRequest,
             payloads: Vec<ValidatedSkillPayload>,
         ) -> UpdateFuture<'a, Result<(PreviewToken, MutationPlan), AppError>> {
@@ -1850,7 +1860,7 @@ mod tests {
                 },
                 overwrite_private_entries: Vec::new(),
             };
-            let (_, plan) = planner.build(&execution, vec![payload]).await.unwrap();
+            let (_, plan) = planner.build(&(), &execution, vec![payload]).await.unwrap();
             items.push(PreparedUpdateItem {
                 name: name.into(),
                 source_result_id: "source-1".into(),
@@ -2042,6 +2052,7 @@ mod tests {
     }
 
     impl UpdatePlanner for PreparedPlanner {
+        type Batch = ();
         fn inspect_items<'a>(
             &'a self,
             request: &'a UpdateRequest,
@@ -2077,6 +2088,7 @@ mod tests {
 
         fn build<'a>(
             &'a self,
+            _batch: &'a Self::Batch,
             execution: &'a UpdateExecutionRequest,
             payloads: Vec<ValidatedSkillPayload>,
         ) -> UpdateFuture<'a, Result<(PreviewToken, MutationPlan), AppError>> {

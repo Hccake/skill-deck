@@ -79,6 +79,14 @@ impl LosslessLockDocument {
         }
     }
 
+    /// 只读检查在计算旧摘要之前缩小记录范围，原名和旧目录名都参与冲突判断。
+    pub(crate) fn select_for_check(&mut self, keys: &std::collections::BTreeSet<String>) {
+        self.root["skills"]
+            .as_object_mut()
+            .expect("validated skills")
+            .retain(|key, _| keys.contains(key));
+    }
+
     pub fn convert_project_hashes(
         &mut self,
         computed_hashes: std::collections::BTreeMap<String, String>,

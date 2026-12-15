@@ -184,6 +184,22 @@ impl ScopePlanningSnapshotSource for FixtureFacts {
         &'a self,
         context: &'a SkillLocationRef,
     ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
+        self.read_facts(None, context)
+    }
+    fn snapshot_for_check<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+        names: &'a std::collections::BTreeSet<String>,
+    ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
+        self.read_facts(Some(names), context)
+    }
+}
+impl FixtureFacts {
+    fn read_facts<'a>(
+        &'a self,
+        selection: Option<&'a std::collections::BTreeSet<String>>,
+        context: &'a SkillLocationRef,
+    ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
         Box::pin(async move {
             if context != &self.initial.resolved_context.context {
                 return Err(AppError::StaleContext);
@@ -203,6 +219,12 @@ impl ScopePlanningSnapshotSource for FixtureFacts {
                 )
                 .await?
                 .install_targets(&project.native_path);
+            }
+            if let (LockSchema::Project, Some(names)) = (snapshot.lock_schema, selection) {
+                crate::application::project_lock_conversion::select_legacy_records(
+                    &mut snapshot.lock_document,
+                    names,
+                )?;
             }
             crate::application::project_lock_conversion::convert_project_lock(
                 &mut snapshot.lock_document,

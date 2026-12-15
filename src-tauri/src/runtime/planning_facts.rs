@@ -86,10 +86,12 @@ impl RuntimePlanningFactSource {
 
     async fn capture_install(
         &self,
+        selection: Option<&std::collections::BTreeSet<String>>,
         context: &SkillLocationRef,
     ) -> Result<ScopePlanningSnapshot, AppError> {
         install_facts_from_base(
             self.capture_context_base(context).await?,
+            selection,
             self.libraries.as_ref(),
             &self.environments,
         )
@@ -174,7 +176,15 @@ impl ScopePlanningSnapshotSource for RuntimePlanningFactSource {
         &'a self,
         context: &'a SkillLocationRef,
     ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
-        Box::pin(async move { self.capture_install(context).await })
+        Box::pin(async move { self.capture_install(None, context).await })
+    }
+
+    fn snapshot_for_check<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+        names: &'a std::collections::BTreeSet<String>,
+    ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
+        Box::pin(async move { self.capture_install(Some(names), context).await })
     }
 }
 
@@ -407,6 +417,7 @@ fn context_authority_revision(
 
 async fn install_facts_from_base(
     base: CapturedBase,
+    selection: Option<&std::collections::BTreeSet<String>>,
     libraries: &dyn crate::application::skill_libraries::SkillLibraryRepository,
     environments: &Arc<WslRuntime>,
 ) -> Result<ScopePlanningSnapshot, AppError> {
@@ -420,6 +431,12 @@ async fn install_facts_from_base(
             .resolve_registry(&base.registry, project_path)
             .await?;
     let mut lock_document = load_current_lock(&base).await?;
+    if let (LockSchema::Project, Some(names)) = (base.lock_schema, selection) {
+        crate::application::project_lock_conversion::select_legacy_records(
+            &mut lock_document,
+            names,
+        )?;
+    }
     crate::application::project_lock_conversion::convert_project_lock(
         &mut lock_document,
         &base.resolved_context,

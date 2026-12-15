@@ -27,6 +27,15 @@ pub trait ScopePlanningSnapshotSource: Send + Sync {
         context: &'a SkillLocationRef,
     ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>>;
 
+    /// 只读检查可以缩小旧记录的内容核验范围。写入计划始终读取完整快照。
+    fn snapshot_for_check<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+        _names: &'a std::collections::BTreeSet<String>,
+    ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>> {
+        self.snapshot(context)
+    }
+
     fn copy_source_snapshot<'a>(
         &'a self,
         context: &'a SkillLocationRef,

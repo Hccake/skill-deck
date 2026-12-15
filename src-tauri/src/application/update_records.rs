@@ -116,7 +116,7 @@ impl<F: ScopePlanningSnapshotSource, T: TargetFactResolver> InstalledUpdateRecor
         names: BTreeSet<String>,
     ) -> UpdateRecordFuture<'a> {
         Box::pin(async move {
-            let facts = self.facts.snapshot(context).await?;
+            let facts = self.facts.snapshot_for_check(context, &names).await?;
             let project = facts
                 .resolved_context
                 .project

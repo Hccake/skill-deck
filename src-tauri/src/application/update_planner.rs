@@ -135,6 +135,8 @@ where
     F: ScopePlanningSnapshotSource,
     T: TargetFactResolver + ContentManifestReader,
 {
+    type Batch = tokio::sync::OnceCell<Result<ScopePlanningSnapshot, AppError>>;
+
     fn inspect_items<'a>(
         &'a self,
         request: &'a UpdateRequest,
@@ -176,13 +178,21 @@ where
 
     fn build<'a>(
         &'a self,
+        batch: &'a Self::Batch,
         execution: &'a crate::application::update::UpdateExecutionRequest,
         payloads: Vec<ValidatedSkillPayload>,
     ) -> UpdateFuture<'a, Result<(PreviewToken, MutationPlan), AppError>> {
         Box::pin(async move {
             let request = &execution.request;
-            let facts = self.facts.snapshot(&request.context).await?;
-            let locked = locked_skills(request, &facts)?;
+            let facts = batch
+                .get_or_init(|| self.facts.snapshot(&request.context))
+                .await
+                .as_ref()
+                .map_err(Clone::clone)?;
+            if facts.resolved_context.context != request.context {
+                return Err(AppError::StaleContext);
+            }
+            let locked = locked_skills(request, facts)?;
             let handles = payloads
                 .iter()
                 .map(|payload| payload.handle().clone())
@@ -612,17 +622,17 @@ where
         &self,
         request: &UpdateRequest,
         overwrite_private_entries: &[ObservedEntryId],
-        facts: ScopePlanningSnapshot,
+        facts: &ScopePlanningSnapshot,
         locked: Vec<LockedUpdateSkill>,
         handles: Vec<AcquiredPayloadHandle>,
         payloads: Vec<PinnedPayloadLease>,
     ) -> Result<(PreviewToken, MutationPlan), AppError> {
-        validate_payloads(request, &facts, &locked, &handles, &payloads)?;
-        let (catalog, libraries, project_root) = self.location_context(request, &facts).await?;
+        validate_payloads(request, facts, &locked, &handles, &payloads)?;
+        let (catalog, libraries, project_root) = self.location_context(request, facts).await?;
         let seeds = self
             .planning_seeds(
                 request,
-                &facts,
+                facts,
                 &locked,
                 &catalog,
                 &libraries,
@@ -638,7 +648,7 @@ where
             read_manifest_states(&self.targets, &targets, &mut manifests).await?;
         }
         let target_facts = flattened_target_facts(&seeds);
-        let token = inspection_token(request, &facts, &locked, &target_facts, &manifests)?;
+        let token = inspection_token(request, facts, &locked, &target_facts, &manifests)?;
         let mut payloads = payloads;
         let mut eve_payload_indexes = BTreeMap::new();
         for (index, seed) in seeds.iter().enumerate() {
@@ -671,7 +681,7 @@ where
             );
             units.push(build_unit(
                 request,
-                &facts,
+                facts,
                 &locked[seed.locked_index],
                 &payloads[seed.locked_index],
                 eve_payload_indexes
@@ -1311,7 +1321,7 @@ mod tests {
         use crate::environment::wsl::WslRuntime;
 
         #[derive(Clone)]
-        struct Facts(ScopePlanningSnapshot);
+        struct Facts(ScopePlanningSnapshot, Arc<std::sync::atomic::AtomicUsize>);
 
         impl ScopePlanningSnapshotSource for Facts {
             fn snapshot<'a>(
@@ -1319,6 +1329,7 @@ mod tests {
                 _context: &'a SkillLocationRef,
             ) -> InstallFuture<'a, Result<ScopePlanningSnapshot, crate::error::AppError>>
             {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Box::pin(async move { Ok(self.0.clone()) })
             }
         }
@@ -1451,8 +1462,9 @@ mod tests {
             eve_targets: Vec::new(),
         };
             let manifest_reads = Arc::new(Mutex::new(BTreeMap::new()));
+            let snapshots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut planner = ConcreteUpdatePlanner::new(
-                Facts(facts),
+                Facts(facts, snapshots.clone()),
                 CountingTargets {
                     inner: RuntimeTargetFactResolver::new(Arc::new(WslRuntime::default())),
                     manifest_reads: Arc::clone(&manifest_reads),
@@ -1494,21 +1506,29 @@ mod tests {
                     .entry_id
                     .clone()],
             };
-            let (token, plan) = planner
-                .build(
-                    &execution,
-                    vec![ValidatedSkillPayload::validate(
-                        handle.clone(),
-                        &discovery,
-                        &EnvironmentRef::Native,
-                        "demo",
-                        manager.pin_verified(&handle).await.unwrap(),
+            let batch = Default::default();
+            let build = || async {
+                planner
+                    .build(
+                        &batch,
+                        &execution,
+                        vec![ValidatedSkillPayload::validate(
+                            handle.clone(),
+                            &discovery,
+                            &EnvironmentRef::Native,
+                            "demo",
+                            manager.pin_verified(&handle).await.unwrap(),
+                        )
+                        .await
+                        .unwrap()],
                     )
                     .await
-                    .unwrap()],
-                )
-                .await
-                .unwrap();
+                    .unwrap()
+            };
+            let (token, plan) = build().await;
+            let (another, _) = build().await;
+            assert_eq!(another, token);
+            assert_eq!(snapshots.load(std::sync::atomic::Ordering::Relaxed), 2);
 
             assert_eq!(inspection.token, token);
             assert_eq!(plan.units.len(), 1);
@@ -1561,7 +1581,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .all(|reads| *reads == 3));
+                .all(|reads| *reads == 4));
             let catalog = serde_json::from_value(serde_json::json!({
                 "schemaVersion": crate::application::skill_libraries::LIBRARY_SCHEMA_VERSION,
                 "libraries": [{"id": "library-one", "name": "Library", "retiredSkills": [], "skills": [{
