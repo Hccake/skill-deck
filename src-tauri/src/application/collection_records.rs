@@ -288,7 +288,69 @@ pub(crate) fn library_update_metadata(
     })
 }
 
-fn normalize_record(
+/// 安装和更新共享来源记录格式，安装方式、关联关系及提交由各自的流程写入。
+pub(crate) fn encode_installation_record(
+    facts: &crate::application::planning_facts::ScopePlanningSnapshot,
+    metadata: &crate::application::payload_session::PayloadPlanningMetadata,
+    installed_at: Option<&str>,
+    now: &str,
+) -> Result<serde_json::Value, AppError> {
+    use serde_json::{json, Map, Value};
+    Ok(match facts.lock_schema {
+        LockSchema::Global => {
+            let well_known = metadata.well_known.as_ref();
+            json!({
+                "source": metadata.source,
+                "sourceType": metadata.source_type,
+                "sourceUrl": well_known.map(|value| value.artifact_url.clone()).or_else(|| metadata.source_url.clone()),
+                "sourceBaseUrl": well_known.and(metadata.source_url.clone()),
+                "wellKnownDigest": well_known.map(|value| value.digest.clone()),
+                "ref": metadata.ref_name,
+                "refKind": metadata.ref_kind,
+                "skillPath": metadata.skill_path,
+                "skillFolderHash": metadata.global_skill_folder_hash(),
+                "installedAt": installed_at.unwrap_or(now),
+                "updatedAt": now,
+                "pluginName": metadata.plugin_name,
+            })
+        }
+        LockSchema::Project => {
+            let mut entry = Map::new();
+            let source = if metadata.source_type == "local" {
+                facts
+                    .resolved_context
+                    .project
+                    .as_ref()
+                    .map(|project| {
+                        crate::core::portable_project_path::serialize_project_source(
+                            &project.native_path,
+                            &metadata.source,
+                        )
+                    })
+                    .unwrap_or_else(|| metadata.source.clone())
+            } else {
+                metadata.source.clone()
+            };
+            entry.insert("source".to_string(), json!(source));
+            entry.insert("sourceType".to_string(), json!(metadata.source_type));
+            entry.insert("sourceUrl".to_string(), json!(metadata.source_url));
+            if let Some(well_known) = &metadata.well_known {
+                entry.insert("wellKnownDigest".to_string(), json!(well_known.digest));
+            }
+            entry.insert("ref".to_string(), json!(metadata.ref_name));
+            entry.insert("refKind".to_string(), json!(metadata.ref_kind));
+            entry.insert("skillPath".to_string(), json!(metadata.skill_path));
+            entry.insert("computedHash".to_string(), json!(metadata.project_hash()?));
+            entry.insert("pluginName".to_string(), json!(metadata.plugin_name));
+            if let Some(remote_hash) = &metadata.upstream_revision {
+                entry.insert("remoteHash".to_string(), json!(remote_hash));
+            }
+            Value::Object(entry)
+        }
+    })
+}
+
+pub(crate) fn normalize_record(
     schema: LockSchema,
     record: serde_json::Value,
     project_root: Option<&ResourceLocator>,

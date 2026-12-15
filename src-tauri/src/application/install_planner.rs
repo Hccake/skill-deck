@@ -40,7 +40,7 @@ use crate::models::InstallMode;
 #[cfg(test)]
 use crate::models::InstallTargetInfo;
 use crate::storage::lock_plan::{LockEntryMutation, LockExpectedState, PreparedLockMutation};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub struct ConcreteInstallPlanner<F, T> {
     facts: F,
@@ -702,67 +702,21 @@ fn lock_mutation(
         .entry_snapshot(&resolved.lock_key)
         .value()
         .cloned();
-    let mut replacement = match facts.lock_schema {
-        LockSchema::Global => {
-            let installed_at = existing
-                .as_ref()
-                .and_then(|entry| entry.get("installedAt"))
-                .and_then(Value::as_str)
-                .unwrap_or(&now)
-                .to_string();
-            let well_known = metadata.well_known.as_ref();
-            json!({
-                "source": metadata.source,
-                "sourceType": metadata.source_type,
-                "sourceUrl": well_known.map(|value| value.artifact_url.clone()).or_else(|| metadata.source_url.clone()),
-                "sourceBaseUrl": well_known.and(metadata.source_url.clone()),
-                "wellKnownDigest": well_known.map(|value| value.digest.clone()),
-                "ref": metadata.ref_name,
-                "refKind": metadata.ref_kind,
-                "skillPath": metadata.skill_path,
-                "skillFolderHash": metadata.global_skill_folder_hash(),
-                "installedAt": installed_at,
-                "updatedAt": now,
-                "pluginName": metadata.plugin_name,
-            })
-        }
-        LockSchema::Project => {
-            let mut entry = Map::new();
-            let source = if metadata.source_type == "local" {
-                facts
-                    .resolved_context
-                    .project
-                    .as_ref()
-                    .map(|project| {
-                        crate::core::portable_project_path::serialize_project_source(
-                            &project.native_path,
-                            &metadata.source,
-                        )
-                    })
-                    .unwrap_or_else(|| metadata.source.clone())
-            } else {
-                metadata.source.clone()
-            };
-            entry.insert("source".to_string(), json!(source));
-            entry.insert("sourceType".to_string(), json!(metadata.source_type));
-            entry.insert("sourceUrl".to_string(), json!(metadata.source_url));
-            if let Some(well_known) = &metadata.well_known {
-                entry.insert("wellKnownDigest".to_string(), json!(well_known.digest));
-            }
-            entry.insert("ref".to_string(), json!(metadata.ref_name));
-            entry.insert("refKind".to_string(), json!(metadata.ref_kind));
-            entry.insert("skillPath".to_string(), json!(metadata.skill_path));
-            entry.insert("computedHash".to_string(), json!(metadata.project_hash()?));
-            entry.insert("pluginName".to_string(), json!(metadata.plugin_name));
-            if let Some(remote_hash) = &metadata.upstream_revision {
-                entry.insert("remoteHash".to_string(), json!(remote_hash));
-            }
-            if eve_subagents.iter().any(|target| !target.is_empty()) {
-                entry.insert("subagents".to_string(), json!(eve_subagents));
-            }
-            Value::Object(entry)
-        }
-    };
+    let installed_at = existing
+        .as_ref()
+        .and_then(|entry| entry.get("installedAt"))
+        .and_then(Value::as_str);
+    let mut replacement = crate::application::collection_records::encode_installation_record(
+        facts,
+        metadata,
+        installed_at,
+        &now,
+    )?;
+    if facts.lock_schema == LockSchema::Project
+        && eve_subagents.iter().any(|target| !target.is_empty())
+    {
+        replacement["subagents"] = json!(eve_subagents);
+    }
     if *install_mode == InstallMode::Copy {
         replacement["installMode"] = json!("copy");
     }

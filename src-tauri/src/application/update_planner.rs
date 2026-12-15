@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::application::agent_selection::{
     build_agent_selection_catalog, AgentSelectionCatalog, DirectoryPlacementId,
@@ -37,7 +37,7 @@ use crate::application::update::{
 use crate::core::agent_definition::{AgentAdapter, AgentId};
 use crate::core::lossless_lock::LockSchema;
 use crate::core::mutation::MutationKind;
-use crate::core::update_metadata::recover_source_url;
+use crate::core::NormalizedUpdateMetadata;
 use crate::environment::agent_environment::{
     AgentRuntimeSnapshot, DirectoryPresenceState, ResolvedAgentScope,
 };
@@ -60,20 +60,11 @@ const UPDATE_PLANNER_CONTRACT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedUpdateSkill {
-    pub record_context: crate::core::InstallationRecordContext,
     pub name: String,
     pub lock_key: String,
-    pub source: String,
-    pub source_type: String,
-    pub source_url: Option<String>,
-    pub ref_name: Option<String>,
-    pub ref_kind: Option<crate::models::GitRefKind>,
-    pub skill_path: String,
-    pub remote_hash: Option<String>,
-    pub computed_hash: Option<String>,
+    pub metadata: NormalizedUpdateMetadata,
     pub installed_at: Option<String>,
     pub subagents: Option<Vec<String>>,
-    pub well_known_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,23 +99,8 @@ pub(crate) struct UpdateLocationDisplay {
 }
 
 impl LockedUpdateSkill {
-    pub(crate) fn metadata(&self) -> crate::core::NormalizedUpdateMetadata {
-        crate::core::NormalizedUpdateMetadata {
-            record_context: self.record_context.clone(),
-            source: self.source.clone(),
-            source_type: self.source_type.clone(),
-            source_url: self.source_url.clone(),
-            ref_name: self.ref_name.clone(),
-            ref_kind: self.ref_kind,
-            skill_path: Some(self.skill_path.clone()),
-            remote_hash: self.remote_hash.clone(),
-            computed_hash: self.computed_hash.clone(),
-            well_known_digest: self.well_known_digest.clone(),
-        }
-    }
-
     pub(crate) fn capability(&self) -> CheckUpdateCapability {
-        derive_update_capability_from_metadata(&self.metadata())
+        derive_update_capability_from_metadata(&self.metadata)
     }
 }
 
@@ -763,72 +739,34 @@ fn locked_skill(
     schema: LockSchema,
     raw: &Value,
 ) -> Result<LockedUpdateSkill, AppError> {
-    let object = raw
-        .as_object()
-        .ok_or_else(|| AppError::ConfigurationCorrupted {
-            message: format!("Skill '{name}' lock entry must be an object"),
-        })?;
-    let source = string_field(object, "source").unwrap_or_default();
-    let source_type = string_field(object, "sourceType").unwrap_or_default();
-    let stored_source_url = if source_type == "well-known" && schema == LockSchema::Global {
-        string_field(object, "sourceBaseUrl")
-    } else {
-        string_field(object, "sourceUrl")
-    };
-    let source_url = if source_type == "well-known" {
-        stored_source_url
-    } else {
-        recover_source_url(&source, &source_type, stored_source_url.as_deref())
-    };
-    let skill_path = string_field(object, "skillPath").unwrap_or_default();
-    let remote_hash = match schema {
-        LockSchema::Global => string_field(object, "skillFolderHash"),
-        LockSchema::Project => string_field(object, "remoteHash"),
-    };
-    let subagents = match (schema, object.get("subagents")) {
-        (LockSchema::Global, _) | (LockSchema::Project, None) => None,
-        (LockSchema::Project, Some(Value::Array(values))) => Some(
-            values
-                .iter()
-                .map(|value| {
-                    value.as_str().map(str::to_string).ok_or_else(|| {
-                        AppError::ConfigurationCorrupted {
-                            message: format!(
-                                "Skill '{name}' Eve placement must contain only strings"
-                            ),
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        (LockSchema::Project, Some(_)) => {
-            return Err(AppError::ConfigurationCorrupted {
-                message: format!("Skill '{name}' Eve placement must be an array"),
-            })
-        }
-    };
-    let skill = LockedUpdateSkill {
-        record_context: crate::core::InstallationRecordContext::from_lock(schema, lock_key, raw),
-        name: name.to_string(),
-        lock_key: lock_key.to_string(),
-        source,
-        source_type,
-        source_url,
-        ref_name: string_field(object, "ref"),
-        ref_kind: object
-            .get("refKind")
+    let mut metadata =
+        crate::application::collection_records::normalize_record(schema, raw.clone(), None)
+            .map_err(|error| AppError::ConfigurationCorrupted {
+                message: format!("Invalid installation record for Skill '{name}': {error}"),
+            })?;
+    metadata.record_context =
+        crate::core::InstallationRecordContext::from_lock(schema, lock_key, raw);
+    let subagents = match schema {
+        LockSchema::Project => raw
+            .get("subagents")
             .cloned()
             .map(serde_json::from_value)
-            .transpose()?
-            .flatten(),
-        skill_path,
-        remote_hash,
-        computed_hash: (schema == LockSchema::Project)
-            .then(|| string_field(object, "computedHash"))
-            .flatten(),
-        installed_at: string_field(object, "installedAt"),
+            .transpose()
+            .map_err(|_| AppError::ConfigurationCorrupted {
+                message: format!("Skill '{name}' Eve placement must be an array of strings"),
+            })?,
+        LockSchema::Global => None,
+    };
+    let skill = LockedUpdateSkill {
+        name: name.to_string(),
+        lock_key: lock_key.to_string(),
+        metadata,
+        installed_at: raw
+            .get("installedAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         subagents,
-        well_known_digest: string_field(object, "wellKnownDigest"),
     };
     if !skill.capability().can_run_update {
         return Err(AppError::InvalidSource {
@@ -836,14 +774,6 @@ fn locked_skill(
         });
     }
     Ok(skill)
-}
-
-fn string_field(object: &Map<String, Value>, field: &str) -> Option<String> {
-    object
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 fn validate_payloads(
@@ -1139,74 +1069,35 @@ fn lock_mutation(
     now: String,
 ) -> Result<PreparedLockMutation, AppError> {
     let metadata = payload.planning_metadata();
-    let mut replacement = match facts.lock_schema {
-        LockSchema::Global => json!({
-            "source": metadata.source,
-            "sourceType": metadata.source_type,
-            "sourceUrl": metadata.well_known.as_ref().map(|value| value.artifact_url.clone()).or_else(|| metadata.source_url.clone()),
-            "sourceBaseUrl": metadata.well_known.as_ref().and(metadata.source_url.clone()),
-            "wellKnownDigest": metadata.well_known.as_ref().map(|value| value.digest.clone()),
-            "ref": metadata.ref_name,
-                "refKind": metadata.ref_kind,
-            "skillPath": metadata.skill_path,
-            "skillFolderHash": metadata.global_skill_folder_hash(),
-            "installedAt": locked.installed_at.clone().unwrap_or_else(|| now.clone()),
-            "updatedAt": now,
-            "pluginName": metadata.plugin_name,
-        }),
-        LockSchema::Project => {
-            let mut entry = serde_json::Map::new();
-            let source = if metadata.source_type == "local" {
-                facts
-                    .resolved_context
-                    .project
-                    .as_ref()
-                    .map(|project| {
-                        crate::core::portable_project_path::serialize_project_source(
-                            &project.native_path,
-                            &metadata.source,
-                        )
-                    })
-                    .unwrap_or_else(|| metadata.source.clone())
-            } else {
-                metadata.source.clone()
-            };
-            entry.insert("source".to_string(), json!(source));
-            entry.insert("sourceType".to_string(), json!(metadata.source_type));
-            entry.insert("sourceUrl".to_string(), json!(metadata.source_url));
-            if let Some(well_known) = &metadata.well_known {
-                entry.insert("wellKnownDigest".to_string(), json!(well_known.digest));
-            }
-            entry.insert("ref".to_string(), json!(metadata.ref_name));
-            entry.insert("refKind".to_string(), json!(metadata.ref_kind));
-            entry.insert("skillPath".to_string(), json!(metadata.skill_path));
-            entry.insert("computedHash".to_string(), json!(metadata.project_hash()?));
-            entry.insert("pluginName".to_string(), json!(metadata.plugin_name));
-            if let Some(subagents) = &locked.subagents {
-                entry.insert("subagents".to_string(), json!(subagents));
-            }
-            if let Some(revision) = &metadata.upstream_revision {
-                entry.insert("remoteHash".to_string(), json!(revision));
-            }
-            // 更新维持原来源的声明关系；独立安装和复制由各自流程重新建立记录。
-            if let Some(via) = facts
-                .lock_document
-                .entry_snapshot(&locked.lock_key)
-                .value()
-                .and_then(|record| record.get("via"))
-            {
-                entry.insert("via".to_string(), via.clone());
-            }
-            Value::Object(entry)
+    let mut replacement = crate::application::collection_records::encode_installation_record(
+        facts,
+        metadata,
+        locked.installed_at.as_deref(),
+        &now,
+    )?;
+    if facts.lock_schema == LockSchema::Project {
+        if let Some(subagents) = &locked.subagents {
+            replacement["subagents"] = json!(subagents);
         }
-    };
-    if locked.record_context.tracked_commit.is_some() {
+        // 更新保留原来源的声明关系，独立安装和复制各自重新建立记录。
+        if let Some(via) = facts
+            .lock_document
+            .skills()
+            .get(&locked.lock_key)
+            .and_then(|entry| entry.get("via"))
+        {
+            replacement["via"] = via.clone();
+        }
+    }
+    if locked.metadata.record_context.tracked_commit.is_some() {
         let commit = payload
             .git_commit
             .as_deref()
             .filter(|id| environment_engine::git_ref::is_full_commit(id))
             .ok_or(AppError::StalePayload)?;
-        if metadata.source != locked.source || metadata.source_type != locked.source_type {
+        if metadata.source != locked.metadata.source
+            || metadata.source_type != locked.metadata.source_type
+        {
             return Err(AppError::StalePayload);
         }
         replacement["commit"] = json!(commit);
@@ -2006,22 +1897,24 @@ mod tests {
         let project = temp.path().join("project");
         let runtime = eve_runtime(project.to_string_lossy().as_ref());
         let mut skill = LockedUpdateSkill {
-            record_context: crate::core::InstallationRecordContext::new(
-                crate::core::ContentBaselineFormat::Project,
-            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
-            source: "owner/repo".to_string(),
-            source_type: "github".to_string(),
-            source_url: Some("https://github.com/owner/repo".to_string()),
-            ref_name: None,
-            ref_kind: None,
-            skill_path: "skills/demo".to_string(),
-            remote_hash: Some("old".to_string()),
-            computed_hash: None,
             installed_at: None,
             subagents: None,
-            well_known_digest: None,
+            metadata: crate::core::NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::Project,
+                ),
+                source: "owner/repo".to_string(),
+                source_type: "github".to_string(),
+                source_url: Some("https://github.com/owner/repo".to_string()),
+                ref_name: None,
+                ref_kind: None,
+                skill_path: Some("skills/demo".to_string()),
+                remote_hash: Some("old".to_string()),
+                computed_hash: None,
+                well_known_digest: None,
+            },
         };
 
         skill.subagents = Some(vec!["".to_string()]);
@@ -2041,6 +1934,30 @@ mod tests {
                 .join("agent/subagents/research-team/skills")
                 .to_string_lossy()
         );
+    }
+
+    #[test]
+    fn preview_and_check_use_the_same_download_metadata() {
+        for schema in [LockSchema::Project, LockSchema::Global] {
+            let raw = json!({
+                "source": "example.org", "sourceType": "download",
+                "sourceUrl": "https://example.org/release.zip", "skillPath": "demo",
+                "ref": "obsolete", "refKind": "branch",
+                "computedHash": "A".repeat(64), "skillFolderHash": "B".repeat(64)
+            });
+            let preview = locked_skill("demo", "demo", schema, &raw).unwrap();
+            let metadata = preview.metadata;
+            assert!(metadata.ref_name.is_none() && metadata.ref_kind.is_none());
+            let expected = if schema == LockSchema::Project {
+                "a"
+            } else {
+                "b"
+            };
+            assert_eq!(
+                metadata.comparison_baseline(),
+                Some(expected.repeat(64).as_str())
+            );
+        }
     }
 
     #[test]
@@ -2067,7 +1984,7 @@ mod tests {
             record["sourceUrl"] = json!("https://example.org/download.zip");
             let skill = locked_skill("demo", "demo", schema, &record).unwrap();
             assert_eq!(
-                skill.metadata().source_url.as_deref(),
+                skill.metadata.source_url.as_deref(),
                 Some("https://example.org/download.zip")
             );
             assert!(skill.capability().can_run_update);
@@ -2117,22 +2034,24 @@ mod tests {
         let mut runtime = eve_runtime(project.to_string_lossy().as_ref());
         runtime.agents.values_mut().next().unwrap().detection = DetectionState::NotDetected;
         let skill = LockedUpdateSkill {
-            record_context: crate::core::InstallationRecordContext::new(
-                crate::core::ContentBaselineFormat::Project,
-            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
-            source: "owner/repo".to_string(),
-            source_type: "github".to_string(),
-            source_url: Some("https://github.com/owner/repo".to_string()),
-            ref_name: None,
-            ref_kind: None,
-            skill_path: "skills/demo".to_string(),
-            remote_hash: Some("old".to_string()),
-            computed_hash: Some("old".to_string()),
             installed_at: None,
             subagents: None,
-            well_known_digest: None,
+            metadata: crate::core::NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::Project,
+                ),
+                source: "owner/repo".to_string(),
+                source_type: "github".to_string(),
+                source_url: Some("https://github.com/owner/repo".to_string()),
+                ref_name: None,
+                ref_kind: None,
+                skill_path: Some("skills/demo".to_string()),
+                remote_hash: Some("old".to_string()),
+                computed_hash: Some("old".to_string()),
+                well_known_digest: None,
+            },
         };
 
         assert_eq!(
@@ -2198,24 +2117,26 @@ mod tests {
     #[test]
     fn gitlab_lock_uses_computed_hash_for_remote_precheck() {
         let skill = LockedUpdateSkill {
-            record_context: crate::core::InstallationRecordContext::new(
-                crate::core::ContentBaselineFormat::Project,
-            ),
             name: "demo".to_string(),
             lock_key: "demo".to_string(),
-            source: "https://gitlab.com/owner/repo".to_string(),
-            source_type: "gitlab".to_string(),
-            source_url: Some("https://gitlab.com/owner/repo".to_string()),
-            ref_name: None,
-            ref_kind: None,
-            skill_path: "skills/demo".to_string(),
-            remote_hash: Some("tree".to_string()),
-            computed_hash: Some(
-                "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7".to_string(),
-            ),
             installed_at: None,
             subagents: None,
-            well_known_digest: None,
+            metadata: crate::core::NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::Project,
+                ),
+                source: "https://gitlab.com/owner/repo".to_string(),
+                source_type: "gitlab".to_string(),
+                source_url: Some("https://gitlab.com/owner/repo".to_string()),
+                ref_name: None,
+                ref_kind: None,
+                skill_path: Some("skills/demo".to_string()),
+                remote_hash: Some("tree".to_string()),
+                computed_hash: Some(
+                    "bd77a5d7c6e53491a36d39aae56f7887a1cc6e36255834d7cdd9a5c1d69aadc7".to_string(),
+                ),
+                well_known_digest: None,
+            },
         };
 
         let capability = skill.capability();

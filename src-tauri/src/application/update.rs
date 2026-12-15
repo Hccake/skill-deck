@@ -182,43 +182,11 @@ pub enum UpdateCheckSkipReason {
     NotMaintainable,
 }
 
-pub fn derive_update_capability(
-    has_reinstall_source: bool,
-    has_remote_hash: bool,
-) -> CheckUpdateCapability {
-    match (has_reinstall_source, has_remote_hash) {
-        (true, true) => CheckUpdateCapability {
-            can_run_update: true,
-            can_check_for_updates: true,
-            can_check_automatically: true,
-            reason: None,
-        },
-        (true, false) => CheckUpdateCapability {
-            can_run_update: true,
-            can_check_for_updates: false,
-            can_check_automatically: false,
-            reason: Some(UpdateCapabilityReasonCode::MissingRemoteHash),
-        },
-        (false, _) => CheckUpdateCapability {
-            can_run_update: false,
-            can_check_for_updates: false,
-            can_check_automatically: false,
-            reason: Some(UpdateCapabilityReasonCode::MissingSource),
-        },
-    }
-}
-
 pub fn derive_update_capability_from_metadata(
     metadata: &crate::core::NormalizedUpdateMetadata,
 ) -> CheckUpdateCapability {
     let core = crate::core::derive_update_capability(metadata);
-    let mut capability = derive_update_capability(
-        core.can_run_update,
-        metadata.comparison_baseline().is_some(),
-    );
-    capability.can_check_for_updates = core.can_check_for_updates;
-    capability.can_check_automatically = core.can_check_automatically;
-    capability.reason = match core.reason.as_deref() {
+    let reason = match core.reason.as_deref() {
         None => None,
         Some("missing-remote-hash") => Some(UpdateCapabilityReasonCode::MissingRemoteHash),
         Some("unsupportedInstallationMetadata") => {
@@ -233,7 +201,12 @@ pub fn derive_update_capability_from_metadata(
         }
         Some(_) => Some(UpdateCapabilityReasonCode::UnsupportedSource),
     };
-    capability
+    CheckUpdateCapability {
+        can_run_update: core.can_run_update,
+        can_check_for_updates: core.can_check_for_updates,
+        can_check_automatically: core.can_check_automatically,
+        reason,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -565,7 +538,7 @@ where
             .map(|(name, result)| {
                 let result = result.and_then(|inspection| {
                     for skill in &inspection.source_candidates {
-                        SourceIdentity::from_metadata(&skill.metadata())?;
+                        SourceIdentity::from_metadata(&skill.metadata)?;
                     }
                     Ok(inspection)
                 });
@@ -578,7 +551,7 @@ where
             .flat_map(|item| item.source_candidates.iter())
             .map(|skill| SavedSkillSource {
                 name: skill.name.clone(),
-                metadata: skill.metadata(),
+                metadata: skill.metadata.clone(),
             })
             .collect::<Vec<_>>();
         let groups = crate::application::skill_source::group_saved_skills(
@@ -777,8 +750,10 @@ where
                     .iter()
                     .find(|skill| skill.name == name)
                     .ok_or(AppError::StaleTarget)?
+                    .metadata
                     .skill_path
-                    .as_str();
+                    .as_deref()
+                    .ok_or(AppError::StaleTarget)?;
                 preview.path_change =
                     SourcePathChange::between(previous_path, &payload.handle().skill_path);
                 let handle = payload.handle().clone();
@@ -1158,7 +1133,7 @@ fn previews_from_inspection(
         .source_candidates
         .iter()
         .map(|skill| {
-            let identity = SourceIdentity::from_metadata(&skill.metadata())?;
+            let identity = SourceIdentity::from_metadata(&skill.metadata)?;
             let (ref_display, ref_kind) = identity.reference_display();
             Ok((
                 skill.name.clone(),
@@ -1304,7 +1279,9 @@ mod tests {
 
     #[test]
     fn missing_remote_hash_can_reinstall_but_cannot_check() {
-        let capability = derive_update_capability(true, false);
+        let mut skill = locked_update_skill("demo", "https://github.com/owner/repo");
+        skill.metadata.remote_hash = None;
+        let capability = skill.capability();
         assert!(capability.can_run_update);
         assert!(!capability.can_check_for_updates);
         assert_eq!(
@@ -1421,10 +1398,10 @@ mod tests {
         let mut inspection = inspection(token, "old");
         inspection.source_candidates.truncate(1);
         inspection.skills.truncate(1);
-        inspection.source_candidates[0].source = "owner/repo".to_string();
-        inspection.source_candidates[0].source_url =
+        inspection.source_candidates[0].metadata.source = "owner/repo".to_string();
+        inspection.source_candidates[0].metadata.source_url =
             Some("https://secret-token@github.com/owner/repo.git".to_string());
-        inspection.source_candidates[0].ref_name = Some("release".to_string());
+        inspection.source_candidates[0].metadata.ref_name = Some("release".to_string());
         inspection.skills[0].adapter_targets = vec![
             crate::application::skill_entry_projection::ObservedEntryReader {
                 agent_id: crate::core::agent_definition::AgentId::parse("eve").unwrap(),
@@ -1680,22 +1657,24 @@ mod tests {
 
     fn locked_update_skill(name: &str, source_url: &str) -> LockedUpdateSkill {
         LockedUpdateSkill {
-            record_context: crate::core::InstallationRecordContext::new(
-                crate::core::ContentBaselineFormat::Project,
-            ),
             name: name.to_string(),
             lock_key: name.to_string(),
-            source: "owner/repo".to_string(),
-            source_type: "github".to_string(),
-            source_url: Some(source_url.to_string()),
-            ref_name: Some("main".to_string()),
-            ref_kind: None,
-            skill_path: format!("skills/{name}"),
-            remote_hash: Some("old".to_string()),
-            computed_hash: None,
             installed_at: None,
             subagents: None,
-            well_known_digest: None,
+            metadata: crate::core::NormalizedUpdateMetadata {
+                record_context: crate::core::InstallationRecordContext::new(
+                    crate::core::ContentBaselineFormat::Project,
+                ),
+                source: "owner/repo".to_string(),
+                source_type: "github".to_string(),
+                source_url: Some(source_url.to_string()),
+                ref_name: Some("main".to_string()),
+                ref_kind: None,
+                skill_path: Some(format!("skills/{name}")),
+                remote_hash: Some("old".to_string()),
+                computed_hash: None,
+                well_known_digest: None,
+            },
         }
     }
 
@@ -2080,11 +2059,11 @@ mod tests {
                             let mut value = inspection(update_test_token(), "old");
                             value.source_candidates.retain(|skill| &skill.name == name);
                             for skill in &mut value.source_candidates {
-                                skill.source_url =
+                                skill.metadata.source_url =
                                     Some(format!("https://github.com/{}/repo.git", skill.name));
                                 if self.invalid_source.as_ref() == Some(&skill.name) {
-                                    skill.source_type = "git".into();
-                                    skill.source_url = Some("http://".into());
+                                    skill.metadata.source_type = "git".into();
+                                    skill.metadata.source_url = Some("http://".into());
                                 }
                             }
                             value.skills.retain(|skill| &skill.skill_name == name);
@@ -2179,9 +2158,11 @@ mod tests {
             path_base: None,
             token,
             source_candidates: vec![
-                LockedUpdateSkill {
-                    remote_hash: Some(alpha_hash.to_string()),
-                    ..locked_update_skill("alpha", "https://github.com/owner/repo.git")
+                {
+                    let mut skill =
+                        locked_update_skill("alpha", "https://github.com/owner/repo.git");
+                    skill.metadata.remote_hash = Some(alpha_hash.to_string());
+                    skill
                 },
                 locked_update_skill("beta", "https://github.com/owner/repo.git"),
             ],
