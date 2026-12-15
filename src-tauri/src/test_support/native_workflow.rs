@@ -3286,6 +3286,60 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    #[ignore = "requires Node and pinned skills@1.10.0"]
+    async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records_with_mixed_urls()
+    {
+        let url = "https://gitlab.com/skill-deck/remote.git";
+        let remote = FileBareSkillRepo::new(&["alpha", "beta"]).with_public_url(url);
+        let fixture = UpdateLifecycleFixture::with_remote(remote).await;
+        fixture
+            .install_with_cli(&["alpha", "beta"], &["codebuddy"], false, &[])
+            .await;
+        let path = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&path).unwrap();
+        // 同一仓库的两个安装记录分别使用带和不带 .git 后缀的地址。
+        for field in ["source", "sourceUrl"] {
+            doc["skills"]["alpha"][field] = json!(url.strip_suffix(".git").unwrap());
+        }
+        write_json(&path, &doc).unwrap();
+        fixture.remote.publish_change("alpha");
+        fixture.remote.publish_change("beta");
+        let context = fixture.context();
+        let seen = fixture
+            .check_service()
+            .check(&UpdateCheckRequest {
+                context: context.clone(),
+                mode: UpdateCheckMode::Force,
+                selection: UpdateCheckSelection::Skills(vec![SkillIdentity {
+                    context: context.clone(),
+                    skill_name: "alpha".into(),
+                }]),
+            })
+            .await
+            .unwrap();
+        assert!(seen.skills[0].has_update, "{seen:?}");
+        let preview = fixture
+            .update_service()
+            .prepare(
+                &UpdateRequest {
+                    context,
+                    skill_names: vec!["beta".into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.preview.skills.len(),
+            1,
+            "{:?}",
+            preview.preview.blocked
+        );
+        assert_eq!(fixture.clone_count(), 2);
+        assert_eq!(read_json(&path).unwrap(), doc);
+    }
+
+    #[tokio::test]
     async fn native_update_private_only_historical_cli_installation_in_place() {
         assert_private_cli_update(&["codebuddy"]).await;
         assert_private_cli_update(&["codebuddy", "minimax-code"]).await;

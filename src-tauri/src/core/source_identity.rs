@@ -263,14 +263,20 @@ impl SourceIdentity {
         } else {
             location.repository.clone()
         };
-        let remote = RemoteSourceIdentity {
-            provider,
-            authority: location.authority.clone(),
-            repository: repository.clone(),
-        };
+        // 同一仓库可以共享版本信息。复用工作目录时，获取地址还须与写回校验一致。
+        // 仅保存地址摘要，避免在缓存键或调试输出中暴露凭据。
         let transport = AcquisitionTransportIdentity {
             transport: location.transport,
             authority: location.authority.clone(),
+            repository: if provider == SourceProvider::WellKnown {
+                repository.clone()
+            } else {
+                format!("git-url:{:x}", Sha256::digest(source.as_bytes()))
+            },
+        };
+        let remote = RemoteSourceIdentity {
+            provider,
+            authority: location.authority,
             repository,
         };
         let normalized_ref = match git_ref
@@ -536,6 +542,29 @@ mod tests {
             wellknown("https://example.com/Team").remote(),
             wellknown("https://example.com/team").remote()
         );
+    }
+
+    #[test]
+    fn checkout_identity_requires_the_same_git_address_even_for_one_remote() {
+        for host in ["github.com", "gitlab.com"] {
+            let url = format!("https://{host}/team/tools");
+            let identity =
+                |source: String| SourceIdentity::build(SourceType::Git, source, None).unwrap();
+            let base = identity(url.clone());
+            assert_eq!(
+                base.acquisition_transport(),
+                identity(url.clone()).acquisition_transport()
+            );
+            for address in [
+                format!("{url}.git"),
+                format!("http://{host}/team/tools"),
+                format!("https://user@{host}/team/tools"),
+            ] {
+                let other = identity(address);
+                assert_eq!(base.remote(), other.remote());
+                assert_ne!(base.acquisition_transport(), other.acquisition_transport());
+            }
+        }
     }
 
     #[test]

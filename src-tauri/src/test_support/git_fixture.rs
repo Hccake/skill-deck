@@ -197,7 +197,11 @@ impl CountingGitTransport {
     }
 
     fn resolved_source<'a>(&'a self, source: &'a str) -> &'a str {
-        if self.public_source.as_deref() == Some(source) {
+        if self
+            .public_source
+            .as_deref()
+            .is_some_and(|url| url == source || url.strip_suffix(".git") == Some(source))
+        {
             self.local_source.as_deref().unwrap_or(source)
         } else {
             source
