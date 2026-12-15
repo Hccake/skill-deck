@@ -46,6 +46,7 @@ use crate::application::scope_skill_planning::{
 };
 use crate::application::scope_skill_planning::{DirectoryPlacementRef, ObservedVersion};
 use crate::core::agent_definition::AgentId;
+use crate::core::lossless_lock::LockSchema;
 use crate::core::mutation::{CancellationSignal, MutationKind};
 use crate::core::skill_payload::{validate_manifest_for_target, PayloadId, TargetPathProfile};
 use crate::environment::agent_environment::DetectionState;
@@ -940,7 +941,6 @@ pub struct NormalizedCopyMetadata {
     pub skill_path: Option<String>,
     pub upstream_revision: Option<String>,
     pub plugin_name: Option<String>,
-    pub source_base_url: Option<String>,
     pub well_known_digest: Option<String>,
 }
 
@@ -1218,6 +1218,10 @@ fn build_copy_unit(
         .lock_document
         .require_content_writable(&resolved.lock_key)?;
     let replacement = project_lock_replacement_at(
+        match request.source.scope {
+            crate::environment::types::SkillLocation::Global => LockSchema::Global,
+            crate::environment::types::SkillLocation::Project { .. } => LockSchema::Project,
+        },
         source_lock_entry,
         original_payload.planning_metadata().project_hash()?,
         &eve_target_ids,
@@ -1384,7 +1388,10 @@ fn copy_source_record(facts: &ScopePlanningSnapshot, key: &str) -> Option<Value>
     Some(record)
 }
 
-fn normalize_copy_metadata(source: Option<&Value>) -> Option<NormalizedCopyMetadata> {
+fn normalize_copy_metadata(
+    schema: LockSchema,
+    source: Option<&Value>,
+) -> Option<NormalizedCopyMetadata> {
     let source = source?;
     if !source.is_object() {
         return None;
@@ -1403,8 +1410,12 @@ fn normalize_copy_metadata(source: Option<&Value>) -> Option<NormalizedCopyMetad
     }
     Some(NormalizedCopyMetadata {
         source: source_value,
+        source_url: if source_type == "well-known" && schema == LockSchema::Global {
+            text("sourceBaseUrl")
+        } else {
+            text("sourceUrl")
+        },
         source_type,
-        source_url: text("sourceUrl"),
         ref_name: text("ref"),
         ref_kind: source
             .get("refKind")
@@ -1423,7 +1434,6 @@ fn normalize_copy_metadata(source: Option<&Value>) -> Option<NormalizedCopyMetad
             .flatten()
         }),
         plugin_name: text("pluginName"),
-        source_base_url: text("sourceBaseUrl"),
         well_known_digest: text("wellKnownDigest"),
     })
 }
@@ -1434,18 +1444,24 @@ fn project_lock_replacement(
     computed_hash: &str,
     eve_target_ids: &[String],
 ) -> Option<Value> {
-    project_lock_replacement_at(source, computed_hash, eve_target_ids, None)
+    project_lock_replacement_at(
+        LockSchema::Project,
+        source,
+        computed_hash,
+        eve_target_ids,
+        None,
+    )
 }
 
 fn project_lock_replacement_at(
+    schema: LockSchema,
     source: Option<&Value>,
     computed_hash: &str,
     eve_target_ids: &[String],
     project_root: Option<&str>,
 ) -> Option<Value> {
-    let metadata = normalize_copy_metadata(source)?;
+    let metadata = normalize_copy_metadata(schema, source)?;
     let mut entry = Map::new();
-    let is_well_known = metadata.source_type == "well-known";
     let source = if metadata.source_type == "local" {
         project_root
             .map(|root| {
@@ -1462,11 +1478,7 @@ fn project_lock_replacement_at(
     );
     entry.insert(
         "sourceUrl".to_string(),
-        serde_json::json!(if is_well_known {
-            metadata.source_base_url.clone()
-        } else {
-            metadata.source_url.clone()
-        }),
+        serde_json::json!(metadata.source_url),
     );
     entry.insert("ref".to_string(), serde_json::json!(metadata.ref_name));
     entry.insert("refKind".to_string(), serde_json::json!(metadata.ref_kind));
@@ -1860,6 +1872,24 @@ mod tests {
     }
 
     #[test]
+    fn copied_project_well_known_source_keeps_its_index_and_check_capability() {
+        let source = serde_json::json!({
+            "source":"example.org", "sourceType":"well-known",
+            "sourceUrl":"https://example.org/catalog", "wellKnownDigest":"sha256:v2",
+            "computedHash":"old"
+        });
+        let target = project_lock_replacement(Some(&source), "copied", &[]).unwrap();
+        assert_eq!(target["sourceUrl"], source["sourceUrl"]);
+        let metadata = crate::application::collection_records::normalize_record(
+            LockSchema::Project,
+            target,
+            None,
+        )
+        .unwrap();
+        assert!(crate::core::derive_update_capability(&metadata).can_check_for_updates);
+    }
+
+    #[test]
     fn target_project_lock_maps_global_well_known_index_and_digest() {
         let source = serde_json::json!({
             "source": "skills.example.com",
@@ -1870,7 +1900,14 @@ mod tests {
             "skillFolderHash": ""
         });
 
-        let target = project_lock_replacement(Some(&source), "target-computed", &[]).unwrap();
+        let target = project_lock_replacement_at(
+            LockSchema::Global,
+            Some(&source),
+            "target-computed",
+            &[],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(target["sourceUrl"], source["sourceBaseUrl"]);
         assert_eq!(target["wellKnownDigest"], source["wellKnownDigest"]);
@@ -1885,9 +1922,14 @@ mod tests {
             "skillFolderHash": "local-hash"
         });
 
-        let target =
-            project_lock_replacement_at(Some(&source), "target-computed", &[], Some("/work/app"))
-                .unwrap();
+        let target = project_lock_replacement_at(
+            LockSchema::Project,
+            Some(&source),
+            "target-computed",
+            &[],
+            Some("/work/app"),
+        )
+        .unwrap();
 
         assert_eq!(target["source"], "../shared/skills");
     }

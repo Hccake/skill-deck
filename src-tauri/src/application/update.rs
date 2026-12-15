@@ -750,17 +750,21 @@ where
                         group.ref_display = preview.ref_display.clone();
                     }
                 }
-                let previous_path = inspection
+                let saved = inspection
                     .source_candidates
                     .iter()
                     .find(|skill| skill.name == name)
-                    .ok_or(AppError::StaleTarget)?
-                    .metadata
-                    .skill_path
-                    .as_deref()
                     .ok_or(AppError::StaleTarget)?;
-                preview.path_change =
-                    SourcePathChange::between(previous_path, &payload.handle().skill_path);
+                // Well-known 索引按名称定位，制品内的目录不代表仓库路径变化。
+                if saved.metadata.source_type != "well-known" {
+                    let previous_path = saved
+                        .metadata
+                        .skill_path
+                        .as_deref()
+                        .ok_or(AppError::StaleTarget)?;
+                    preview.path_change =
+                        SourcePathChange::between(previous_path, &payload.handle().skill_path);
+                }
                 let handle = payload.handle().clone();
                 let execution = UpdateExecutionRequest {
                     request: UpdateRequest {
@@ -1593,6 +1597,7 @@ mod tests {
     }
 
     struct Planner {
+        saved: Option<LockedUpdateSkill>,
         token: PreviewToken,
         rebuilds: Arc<AtomicUsize>,
     }
@@ -1702,10 +1707,9 @@ mod tests {
                             Ok(LocalUpdateInspection {
                                 path_base: None,
                                 token: self.token.clone(),
-                                source_candidates: vec![locked_update_skill(
-                                    name,
-                                    "https://github.com/owner/repo.git",
-                                )],
+                                source_candidates: vec![self.saved.clone().unwrap_or_else(|| {
+                                    locked_update_skill(name, "https://github.com/owner/repo.git")
+                                })],
                                 skills: vec![
                                     crate::application::update_planner::LocalUpdateSkillInspection {
                                         locations: Vec::new(),
@@ -1832,6 +1836,7 @@ mod tests {
         now.store(1_050, Ordering::SeqCst);
         let (beta_source, beta) = acquired_update_source(&manager, "beta").await;
         let planner = Planner {
+            saved: None,
             token: update_test_token(),
             rebuilds: Arc::new(AtomicUsize::new(0)),
         };
@@ -1932,6 +1937,21 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_update_executes_without_reacquiring_or_replanning() {
+        verify_prepared_update(None).await;
+    }
+
+    #[tokio::test]
+    async fn well_known_preview_uses_the_name_without_a_repository_path() {
+        let mut saved = locked_update_skill("demo", "https://example.org/catalog");
+        saved.metadata.source = "example.org".into();
+        saved.metadata.source_type = "well-known".into();
+        saved.metadata.ref_name = None;
+        saved.metadata.skill_path = None;
+        saved.metadata.well_known_digest = Some("sha256:v2".into());
+        verify_prepared_update(Some(saved)).await;
+    }
+
+    async fn verify_prepared_update(saved: Option<LockedUpdateSkill>) {
         let manager = update_test_manager();
         let (discovery_session, handle) = acquired_update_source(&manager, "demo").await;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1940,6 +1960,7 @@ mod tests {
         let service = UpdateService::new(
             manager,
             Planner {
+                saved,
                 token: update_test_token(),
                 rebuilds: builds.clone(),
             },
@@ -1976,7 +1997,8 @@ mod tests {
             .prepare(&request, CancellationSignal::default())
             .await
             .unwrap();
-        assert_eq!(prepared.preview.skills.len(), 1);
+        assert_eq!(prepared.preview.skills.len(), 1, "{:?}", prepared.preview);
+        assert!(prepared.preview.skills[0].path_change.is_none());
         assert!(prepared.preview.blocked.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(builds.load(Ordering::SeqCst), 1);
@@ -2563,6 +2585,7 @@ mod tests {
         let service = UpdateService::new(
             manager,
             Planner {
+                saved: None,
                 token: token.clone(),
                 rebuilds: Arc::new(AtomicUsize::new(0)),
             },
@@ -2613,6 +2636,7 @@ mod tests {
         let service = UpdateService::new(
             manager,
             Planner {
+                saved: None,
                 token: token.clone(),
                 rebuilds: Arc::new(AtomicUsize::new(0)),
             },
