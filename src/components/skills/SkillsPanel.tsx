@@ -40,10 +40,11 @@ import {
 } from '@/stores/skills-utils';
 import type { AgentId, InstalledSkill, LibraryApplicationSummary, ResolvedAgent, SkillLocationRef } from '@/bindings';
 
+const EMPTY_APPLICATION: LibraryApplicationSummary = { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' };
 const EMPTY_SNAPSHOT: ContextSkillSnapshot = {
   skills: [],
   agents: [],
-  libraryApplication: { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' },
+  libraryApplication: EMPTY_APPLICATION,
   pathExists: true,
   loading: false,
   error: null,
@@ -64,7 +65,10 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
   const { t } = useTranslation();
   const selectedContext = useWorkspaceContextStore((state) => state.selectedContext);
   const selectedContextKey = contextKey(selectedContext);
-  const selectedGlobalContext = globalContext(selectedContext.environment);
+  const selectedGlobalContext = useMemo(
+    () => globalContext(selectedContext.environment),
+    [selectedContext.environment],
+  );
   const globalContextKey = contextKey(selectedGlobalContext);
   const isProjectSelected = selectedContext.scope.scope === 'project';
   const projectContextKey = isProjectSelected ? selectedContextKey : null;
@@ -79,11 +83,10 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
     || (projectPath ? projectPathBasename(projectPath) : undefined);
 
   // ① Store — 细粒度 selector 订阅
-  const snapshots = useSkillsDataStore((state) => state.snapshots);
-  const globalSnapshot = snapshots[globalContextKey] ?? EMPTY_SNAPSHOT;
-  const projectSnapshot = projectContextKey
-    ? snapshots[projectContextKey] ?? EMPTY_SNAPSHOT
-    : EMPTY_SNAPSHOT;
+  const globalSnapshot = useSkillsDataStore((state) => state.snapshots[globalContextKey] ?? EMPTY_SNAPSHOT);
+  const projectSnapshot = useSkillsDataStore((state) => (
+    projectContextKey ? state.snapshots[projectContextKey] ?? EMPTY_SNAPSHOT : EMPTY_SNAPSHOT
+  ));
   const globalSkills = globalSnapshot.skills;
   const projectSkills = isProjectSelected ? projectSnapshot.skills : EMPTY_SNAPSHOT.skills;
   const projectPathExists = projectSnapshot.pathExists;
@@ -140,7 +143,6 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
   const openCopyToProject = useSkillDialogStore((s) => s.openCopyToProject);
   const openManageAgents = useSkillDialogStore((s) => s.openManageAgents);
 
-  // ② UI 状态 — 仅 2 个 useState
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAgentFilter, setSelectedAgentFilter] = useState<AgentId | null>(null);
   const [manageLibraries, setManageLibraries] = useState<{
@@ -148,6 +150,14 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
     application: LibraryApplicationSummary;
     projectName?: string;
   } | null>(null);
+  const globalApplication = globalSnapshot.libraryApplication ?? EMPTY_APPLICATION;
+  const projectApplication = projectSnapshot.libraryApplication ?? EMPTY_APPLICATION;
+  const manageGlobalLibraries = useCallback(() => {
+    setManageLibraries({ context: selectedGlobalContext, application: globalApplication });
+  }, [selectedGlobalContext, globalApplication, setManageLibraries]);
+  const manageProjectLibraries = useCallback(() => {
+    setManageLibraries({ context: selectedContext, application: projectApplication, projectName: selectedProjectName });
+  }, [selectedContext, projectApplication, selectedProjectName, setManageLibraries]);
   const listScrollRef = useRef<HTMLDivElement>(null);
 
   // 搜索优化：列表过滤作为低优先级更新 (rerender-transitions)
@@ -248,10 +258,11 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
   const updatingSkills = useMemo<Map<string, SkillUpdateDisplayStatus>>(() => {
     if (!activeUpdatePhase || !activeUpdateContext) return new Map();
     const updateContextKey = contextKey(activeUpdateContext);
+    const names = new Set(activeUpdateSkillNames);
     const result = new Map<string, SkillUpdateDisplayStatus>();
     for (const skill of [...globalSkills, ...projectSkills]) {
       const skillContextKey = skill.scope === 'project' ? selectedContextKey : globalContextKey;
-      if (skillContextKey !== updateContextKey || !activeUpdateSkillNames.includes(skill.name)) continue;
+      if (skillContextKey !== updateContextKey || !names.has(skill.name)) continue;
       result.set(getSkillIdentityKey({
         name: skill.name,
         scope: skill.scope,
@@ -501,17 +512,10 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
           onSkillClick={selectSkill}
           projectEmptyState={projectFilterEmptyState}
           globalEmptyState={globalFilterEmptyState}
-          projectLibraryApplication={projectSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' }}
-          globalLibraryApplication={globalSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' }}
-          onManageProjectLibraries={isProjectSelected ? () => setManageLibraries({
-            context: selectedContext,
-            application: projectSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' },
-            projectName: selectedProjectName,
-          }) : undefined}
-          onManageGlobalLibraries={() => setManageLibraries({
-            context: selectedGlobalContext,
-            application: globalSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' },
-          })}
+          projectLibraryApplication={projectApplication}
+          globalLibraryApplication={globalApplication}
+          onManageProjectLibraries={isProjectSelected ? manageProjectLibraries : undefined}
+          onManageGlobalLibraries={manageGlobalLibraries}
         />
       ) : (
         /* 卡片列表 — 未选中时 */
@@ -539,12 +543,8 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
               onAdd={handleAddProject}
               onCheckUpdates={handleCheckProjectUpdates}
               emptyState={projectEmptyState}
-              libraryApplication={projectSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' }}
-              onManageLibraries={() => setManageLibraries({
-                context: selectedContext,
-                application: projectSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' },
-                projectName: selectedProjectName,
-              })}
+              libraryApplication={projectApplication}
+              onManageLibraries={manageProjectLibraries}
             />
           )}
 
@@ -567,11 +567,8 @@ export function SkillsPanel({ compact }: SkillsPanelProps) {
             onAdd={handleAddGlobal}
             onCheckUpdates={handleCheckGlobalUpdates}
             emptyState={globalEmptyState}
-            libraryApplication={globalSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' }}
-            onManageLibraries={() => setManageLibraries({
-              context: selectedGlobalContext,
-              application: globalSnapshot.libraryApplication ?? { orderedLibraries: [], selectedAgentIds: [], pending: false, syncState: 'synced' },
-            })}
+            libraryApplication={globalApplication}
+            onManageLibraries={manageGlobalLibraries}
           />
         </div>
       )}

@@ -39,7 +39,10 @@ export function SkillsPage() {
   const navigate = useNavigate();
   const selectedContext = useWorkspaceContextStore((state) => state.selectedContext);
   const selectedContextKey = contextKey(selectedContext);
-  const selectedGlobalContext = globalContext(selectedContext.environment);
+  const selectedGlobalContext = useMemo(
+    () => globalContext(selectedContext.environment),
+    [selectedContext.environment],
+  );
   const globalContextKey = contextKey(selectedGlobalContext);
   const projectContextKey = selectedContext.scope.scope === 'project'
     ? selectedContextKey
@@ -53,11 +56,10 @@ export function SkillsPage() {
     ? selectedProject ? projectDisplayName(selectedProject) : t('context.projects')
     : t('context.global');
   const selectedProjectPath = selectedProject?.binding.nativePath;
-  const snapshots = useSkillsDataStore((state) => state.snapshots);
-  const globalSnapshot = snapshots[globalContextKey] ?? EMPTY_SNAPSHOT;
-  const projectSnapshot = projectContextKey
-    ? snapshots[projectContextKey] ?? EMPTY_SNAPSHOT
-    : EMPTY_SNAPSHOT;
+  const globalSnapshot = useSkillsDataStore((state) => state.snapshots[globalContextKey] ?? EMPTY_SNAPSHOT);
+  const projectSnapshot = useSkillsDataStore((state) => (
+    projectContextKey ? state.snapshots[projectContextKey] ?? EMPTY_SNAPSHOT : EMPTY_SNAPSHOT
+  ));
   const globalSkills = globalSnapshot.skills;
   const projectSkills = projectSnapshot.skills;
   const selectedSkillRef = useSkillDetailStore((s) => s.selectedSkillRef);
@@ -68,7 +70,6 @@ export function SkillsPage() {
   const detailOpen = useSkillDetailStore((s) => s.detailOpen);
   const closeDetail = useSkillDetailStore((s) => s.closeDetail);
   const reloadContent = useSkillDetailStore((s) => s.reloadContent);
-  const forceUpdateScopes = useSkillsDataStore((s) => s.forceUpdateScopes);
   const forceCheckUpdates = useSkillsDataStore((s) => s.forceCheckUpdates);
   const updatingContext = useSkillUpdateWorkflow((s) => (
     s.phase === 'executing' ? s.context : null
@@ -104,9 +105,9 @@ export function SkillsPage() {
   const selectedSkillCheckScope = selectedSkill?.scope === 'project'
     ? selectedContextKey
     : globalContextKey;
-  const isCheckingSelectedSkillUpdates = selectedSkill
-    ? forceUpdateScopes.has(selectedSkillCheckScope)
-    : false;
+  const isCheckingSelectedSkillUpdates = useSkillsDataStore((state) => (
+    Boolean(selectedSkill) && state.forceUpdateScopes.has(selectedSkillCheckScope)
+  ));
 
   useEffect(() => {
     const contextChanged = previousContextRef.current !== selectedContextKey;
