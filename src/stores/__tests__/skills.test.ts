@@ -8,6 +8,7 @@ import type {
   UpdateCheckSelection,
   UpdateResponse,
 } from '@/bindings';
+import { skillStatusPresentation } from '@/lib/skill-status-presentation';
 import { contextKey } from '@/lib/context';
 import { useSkillsDataStore } from '../skills-data';
 import { mergeUpdateInfo, type SkillListItem } from '../skills-utils';
@@ -201,8 +202,59 @@ describe('skills data store', () => {
     expect(snapshot().skills[0].hasUpdate).toBe(true);
   });
   const snapshot = () => useSkillsDataStore.getState().snapshots[contextKey(context)]!;
+  it('does not restart the retry delay when the list is reloaded', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const idle = skill({ hasUpdate: false, updateStatus: null });
+      setSkills([idle]);
+      mocks.listSkills.mockResolvedValue({ skills: [idle], agents: [], pathExists: true });
+      const error = { kind: 'io' as const, data: { message: 'offline' } };
+      mocks.checkUpdates.mockResolvedValueOnce({
+        ...response([updateInfo('toolkit', {
+          status: 'cannotCheck', reason: 'upstreamUnavailable', freshness: 'unavailable', error,
+        })], { checkedAtEpochMs: null, expiresAtEpochMs: null, freshness: 'unavailable', error }),
+        outcome: 'notCompleted',
+      });
+      const store = useSkillsDataStore.getState();
+      await store.activateAutomaticChecks(context);
+      clock.mockReturnValue(30_000);
+      await store.refreshContext(context);
+      expect(mocks.checkUpdates).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(32_000);
+      await store.refreshContext(context);
+      await store.activateAutomaticChecks(context);
+      expect(mocks.checkUpdates).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   const response = (skills: SkillUpdateInfo[], sourceOverrides: Partial<SourceUpdateCheckInfo> = {}): UpdateCheckResponse => ({
     outcome: 'completed', skipped: [], skills, sources: [sourceInfo('source', sourceOverrides)],
+  });
+
+  it.each(['updateAvailable', 'upToDate'] as const)('replaces the deleted notice when upstream returns %s', async (status) => {
+    setSkills([skill({ hasUpdate: false, updateStatus: null })]);
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', {
+      status: 'deletedUpstream', reason: 'deletedUpstream',
+    })]));
+    await force();
+    expect(skillStatusPresentation(snapshot().skills[0]!).notice?.labelKey).toBe('skills.card.sourceMissingUpstream');
+    const hasUpdate = status === 'updateAvailable';
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', { status, hasUpdate })]));
+    await force();
+    const current = snapshot().skills[0]!;
+    expect(current).toMatchObject({ hasUpdate, updateStatus: status, updateReason: null });
+    expect(skillStatusPresentation(current)).toMatchObject({ available: hasUpdate, notice: null });
+  });
+
+  it('keeps the installation restriction after a successful comparison', async () => {
+    setSkills([skill({ hasUpdate: false, updateStatus: null, updateReason: 'unsupportedInstallationMetadata', canRunUpdate: false })]);
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', {
+      capability: { canCheckForUpdates: true, canCheckAutomatically: true, canRunUpdate: false, reason: 'unsupportedInstallationMetadata' },
+    })]));
+    await force();
+    expect(skillStatusPresentation(snapshot().skills[0]!).sourceHintKey).toBe('skills.updateHint.unsupportedInstallationMetadata');
   });
 
   it('matches backend fingerprints and source keys without interpreting URLs', () => {

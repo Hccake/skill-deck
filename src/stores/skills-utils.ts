@@ -82,7 +82,7 @@ interface MergeUpdateInfoOptions {
   sources?: SourceUpdateCheckInfo[];
 }
 
-/** 比较结果只属于后端返回的安装基线。 */
+/** 只复用同一安装记录的检查结果，刷新列表时保留原检查时间。 */
 export function mergeUpdateInfo(
   skills: SkillListItem[],
   updates: SkillUpdateInfo[],
@@ -109,11 +109,11 @@ export function mergeUpdateInfo(
       skillPath: update?.skillPath ?? skill.skillPath ?? null,
       hasUpdate: preserve ? before.hasUpdate : update?.hasUpdate ?? (options.preserveUnmatched ? before.hasUpdate : false),
       updateStatus: preserve ? before.updateStatus : update?.status ?? before.updateStatus ?? null,
-      updateReason: preserve ? before.updateReason : update?.reason ?? before.updateReason ?? null,
+      updateReason: preserve || !update ? before.updateReason ?? null : update.reason ?? update.capability.reason,
       updateFreshness: update?.freshness ?? before.updateFreshness ?? null,
       updateEvidence: evidence ?? before.updateEvidence ?? null,
       updateError: update ? update.error ?? evidence?.error ?? null : before.updateError ?? null,
-      updateAttempt: update
+      updateAttempt: update && !options.previousSkills
         ? { outcome: incomplete ? 'notCompleted' as const : 'completed' as const, reason: update.reason, attemptedAt: Date.now() }
         : before.updateAttempt ?? null,
     };
