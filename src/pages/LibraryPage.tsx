@@ -107,62 +107,53 @@ function useLibraryContent(
     localViewKey,
     null,
   );
-  const [skillContent, setSkillContent] = useLibraryViewState<string | null>(localViewKey, null);
-  const [loadingContent, setLoadingContent] = useLibraryViewState(localViewKey, false);
-  const [contentError, setContentError] = useLibraryViewState(localViewKey, false);
+  const [document, setDocument] = useLibraryViewState<{
+    name: string;
+    hash: string | null;
+    content: string | null;
+    error: boolean;
+  } | null>(localViewKey, null);
+  const selectedSkill = useMemo(() => (
+    workspace.detail?.skills.find(skill => skill.name === selectedSkillName) ?? null
+  ), [selectedSkillName, workspace.detail]);
+  const libraryId = workspace.selectedLibraryId;
+  const name = selectedSkill?.name;
+  const hash = selectedSkill?.contentHash;
+  const current = document?.name === name ? document : null;
+  const skillContent = current?.content ?? null;
+  const loadingContent = Boolean(name && (!current || current.hash !== hash));
+  const contentError = !loadingContent && current?.error === true;
 
-  const contentRequestId = useRef(0);
-  const contentRevision = useRef<{ view: string; name: string; hash: string | undefined } | null>(null);
-
+  // 离开当前库时忽略旧请求。返回后，尚未读完的版本仍需加载。
   useEffect(() => {
-    contentRequestId.current += 1;
-  }, [localViewKey]);
+    if (!libraryId || !name || hash === undefined || !loadingContent) return;
+    let cancelled = false;
+    void readLibrarySkillContent(environment, libraryId, name).then(
+      content => {
+        if (!cancelled) setDocument({ name, hash, content, error: false });
+      },
+      () => {
+        if (!cancelled) setDocument({ name, hash, content: skillContent, error: true });
+      },
+    );
+    return () => { cancelled = true; };
+  }, [environment, libraryId, name, hash, loadingContent, skillContent, setDocument]);
 
-  const openSkillContent = useCallback(async (skillName: string, reload = false) => {
-    const libraryId = workspace.selectedLibraryId;
-    if (!libraryId) return;
-    if (!reload && selectedSkillName === skillName && (skillContent !== null || loadingContent)) return;
-    contentRevision.current = { view: localViewKey, name: skillName,
-      hash: workspace.detail?.skills.find(skill => skill.name === skillName)?.contentHash };
-    const requestId = ++contentRequestId.current;
+  const openSkillContent = useCallback((skillName: string, reload = false) => {
     setDetailOpen(true);
-    setSelectedSkillName(skillName);
-    if (selectedSkillName !== skillName) setSkillContent(null);
-    setLoadingContent(true);
-    setContentError(false);
-    try {
-      const content = await readLibrarySkillContent(environment, libraryId, skillName);
-      if (requestId === contentRequestId.current) setSkillContent(content);
-    } catch {
-      if (requestId === contentRequestId.current) setContentError(true);
-    } finally {
-      if (requestId === contentRequestId.current) setLoadingContent(false);
+    if (selectedSkillName !== skillName) {
+      setDocument(null);
+      setSelectedSkillName(skillName);
+    } else if (reload || contentError) {
+      setDocument(previous => previous && { ...previous, hash: null });
     }
-  }, [environment, workspace.selectedLibraryId, workspace.detail, localViewKey, selectedSkillName, skillContent, loadingContent, setSelectedSkillName, setSkillContent, setContentError, setDetailOpen, setLoadingContent]);
+  }, [selectedSkillName, contentError, setDocument, setSelectedSkillName, setDetailOpen]);
 
   const closeDetail = () => {
-    contentRequestId.current += 1;
     setSelectedSkillName(null);
-    setSkillContent(null);
-    setLoadingContent(false);
-    setContentError(false);
+    setDocument(null);
     setDetailOpen(false);
   };
-
-  const selectedSkill = useMemo(() => {
-    if (!selectedSkillName || !workspace.detail) return null;
-    return workspace.detail.skills.find((s) => s.name === selectedSkillName) ?? null;
-  }, [selectedSkillName, workspace.detail]);
-
-  const selectedContentHash = selectedSkill?.contentHash;
-  useEffect(() => {
-    const previous = contentRevision.current;
-    if (selectedSkillName && selectedContentHash !== undefined && previous
-      && previous.view === localViewKey && previous.name === selectedSkillName
-      && previous.hash !== selectedContentHash) {
-      void openSkillContent(selectedSkillName, true);
-    }
-  }, [localViewKey, selectedSkillName, selectedContentHash, openSkillContent]);
 
   return {
     detailOpen, selectedSkillName, setSelectedSkillName, selectedSkill,
@@ -170,7 +161,7 @@ function useLibraryContent(
   };
 }
 
-function useLibraryUpdateSummary(detail: SkillLibraryDetail | null) {
+function useLibraryUpdateSummary(detail: SkillLibraryDetail | null, viewKey: string) {
   const { t } = useTranslation();
   const rawChecks = useLibraryUpdateWorkflow((state) => state.checks);
   const checkSources = useLibraryUpdateWorkflow((state) => state.sources);
@@ -190,33 +181,30 @@ function useLibraryUpdateSummary(detail: SkillLibraryDetail | null) {
     const timer = setTimeout(() => refreshCheckCoverage(version => version + 1), Math.min(...deadlines) - now + 1);
     return () => clearTimeout(timer);
   }, [checkSources, coverageRevision]);
-  const updateSummaryItems = formatLibraryUpdateSummaryItems(
-    summarizeLibraryUpdates(checks, updateError, detail?.skills ?? [], checkSources), t,
-  );
+  const summary = summarizeLibraryUpdates(checks, updateError, detail?.skills ?? [], checkSources);
+  const updateSummaryItems = formatLibraryUpdateSummaryItems(summary, t);
   const updateSummary = updateSummaryItems.map((item) => item.text).join(' · ');
   const firstWarningSummaryIndex = updateSummaryItems.findIndex((item) => item.tone === 'warning');
 
-  // 检查完成且没有发现更新时，按钮就地换成 ✓，800ms 后恢复——与 Skills 页同一反馈。
-  const [checkDone, setCheckDone] = useState(false);
-  const hideCheckDoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (hideCheckDoneTimerRef.current) clearTimeout(hideCheckDoneTimerRef.current);
-  }, []);
+  const [completed, setCompleted] = useState<{ viewKey: string; checks: typeof rawChecks } | null>(null);
+  const checkDone = completed?.viewKey === viewKey && completed.checks === rawChecks
+    && summary.coverageComplete && summary.upToDate > 0
+    && summary.upToDate === Object.keys(rawChecks).length;
+  useEffect(() => {
+    if (!completed) return;
+    const timer = setTimeout(() => setCompleted(null), 800);
+    return () => clearTimeout(timer);
+  }, [completed]);
 
   const handleCheckUpdates = useCallback(async () => {
+    const { generation } = useLibraryUpdateWorkflow.getState();
+    setCompleted(null);
     await checkUpdates();
     const state = useLibraryUpdateWorkflow.getState();
-    const checkedSkills = Object.values(state.checks);
-    if (state.hasError) return;
-    const summary = summarizeLibraryUpdates(state.checks, state.hasError, detail?.skills ?? [], state.sources);
-    if (!summary.coverageComplete || !checkedSkills.length || checkedSkills.some((check) => check.status !== 'upToDate')) return;
-    if (hideCheckDoneTimerRef.current) clearTimeout(hideCheckDoneTimerRef.current);
-    setCheckDone(true);
-    hideCheckDoneTimerRef.current = setTimeout(() => {
-      setCheckDone(false);
-      hideCheckDoneTimerRef.current = null;
-    }, 800);
-  }, [checkUpdates, detail]);
+    if (generation === state.generation && !state.hasError) {
+      setCompleted({ viewKey, checks: state.checks });
+    }
+  }, [checkUpdates, viewKey]);
 
   // 次要维护操作成组，样式与 Skills 页区域头一致：低调的 ghost，hover 才转主色。
   return { checks, updateSummaryItems, updateSummary, firstWarningSummaryIndex, checkDone, handleCheckUpdates };
@@ -241,7 +229,7 @@ export function LibraryPage() {
   }, [workspace]);
   const writeBlocked = useBusinessWriteBlocked();
   const { checks, updateSummaryItems, updateSummary, firstWarningSummaryIndex, checkDone, handleCheckUpdates } =
-    useLibraryUpdateSummary(workspace.detail);
+    useLibraryUpdateSummary(workspace.detail, localViewKey);
   const updatePhase = useLibraryUpdateWorkflow((state) => state.phase);
   const reacquiring = useLibraryUpdateWorkflow((state) => state.intent === 'reacquire');
   const updateAppError = useLibraryUpdateWorkflow((state) => state.error);
@@ -413,7 +401,7 @@ export function LibraryPage() {
       || workspace.selectedLibraryId !== requestedLibraryId
       || workspace.detail?.id !== requestedLibraryId) return;
     if (workspace.detail.skills.some((skill) => skill.name === requestedSkillName)) {
-      void openSkillContent(requestedSkillName);
+      openSkillContent(requestedSkillName);
     }
     setSearchParams((current) => {
       const next = new URLSearchParams(current);
@@ -600,7 +588,7 @@ export function LibraryPage() {
             onUpdate={(name) => void startUpdates([name], `detail:${name}`)}
             onReacquire={(name) => void startUpdates([name], `reacquire:${name}`, 'reacquire')}
             onRemove={(name) => void openSkillRemoval(name)}
-            onRetry={() => void openSkillContent(selectedSkill.name, true)}
+            onRetry={() => openSkillContent(selectedSkill.name, true)}
           />
         ) : null}
         header={(navigation) => <>
@@ -843,7 +831,7 @@ export function LibraryPage() {
                               key={skill.name}
                               skill={skill}
                               isSelected={selectedSkillName === skill.name}
-                              onClick={(name) => void openSkillContent(name)}
+                              onClick={(name) => openSkillContent(name)}
                             />
                           ))}
                         </div>
@@ -857,7 +845,7 @@ export function LibraryPage() {
                               result={lastResults[skill.name]}
                               updateStatus={memberUpdateStatuses[skill.name]}
                               busy={busy}
-                              onClick={(name) => void openSkillContent(name)}
+                              onClick={(name) => openSkillContent(name)}
                               onUpdate={(name) => void startUpdates([name], `card:${name}`)}
                               onRemove={(name) => void openSkillRemoval(name)}
                             />

@@ -148,6 +148,30 @@ describe('LibraryPage maintenance', () => {
     expect(await screen.findByText('Updated member document')).toBeTruthy();
   });
 
+  it.each(['before', 'after'])('resumes an interrupted read when the old response arrives %s returning', async (timing) => {
+    let finish!: (content: string) => void;
+    vi.mocked(readLibrarySkillContent)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce('Current document');
+    const first = workspaceView.detail!;
+    workspaceView.catalog!.libraries.push({ id: 'lib-2', name: 'Other', skillCount: 1 });
+    const page = () => <MemoryRouter><LibraryPage /></MemoryRouter>;
+    const view = render(page());
+    fireEvent.click(screen.getByRole('button', { name: 'api-design' }));
+    workspaceView.selectedLibraryId = 'lib-2';
+    workspaceView.detail = { ...first, id: 'lib-2', name: 'Other' };
+    view.rerender(page());
+    if (timing === 'before') await act(async () => finish('Old document'));
+
+    workspaceView.selectedLibraryId = 'lib-1';
+    workspaceView.detail = first;
+    view.rerender(page());
+    expect(await screen.findByText('Current document')).toBeTruthy();
+    if (timing === 'after') await act(async () => finish('Old document'));
+    expect(screen.getByText('Current document')).toBeTruthy();
+    expect(readLibrarySkillContent).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps the selected member document when activating its row again', async () => {
     vi.mocked(readLibrarySkillContent).mockResolvedValue('Member document');
     render(<MemoryRouter><LibraryPage /></MemoryRouter>);
@@ -615,7 +639,7 @@ describe('LibraryPage maintenance', () => {
     await waitFor(() => expect(execute).toHaveBeenCalledWith({ kind: 'select', libraryId: 'lib-2' }));
   });
 
-  it('confirms a completed check that found nothing', async () => {
+  it('shows up-to-date feedback only for the checked library', async () => {
     vi.mocked(checkLibrarySkillUpdates).mockResolvedValue({ skipped: [],
       outcome: 'completed',
       sources: [{ sourceKey: "source-1", source: "https://example.com/repo", requestedRef: null, resolvedRef: null, refRevision: null, checkedAtEpochMs: Date.now(), expiresAtEpochMs: Date.now() + 60_000, freshness: "fresh", lastAttempt: null }],
@@ -633,11 +657,19 @@ describe('LibraryPage maintenance', () => {
       }],
     });
 
-    render(<MemoryRouter><LibraryPage /></MemoryRouter>);
+    const page = () => <MemoryRouter><LibraryPage /></MemoryRouter>;
+    workspaceView.catalog!.libraries.push({ id: 'lib-2', name: 'Other', skillCount: 1 });
+    const view = render(page());
     fireEvent.click(screen.getByRole('button', { name: 'libraries.checkUpdates' }));
 
     // 全是最新时，摘要文字之外还需要一个就地的完成反馈，否则点击几乎没有可见变化。
     expect(await screen.findByText('skills.checkUpToDate')).toBeTruthy();
+
+    workspaceView.selectedLibraryId = 'lib-2';
+    workspaceView.detail = { ...workspaceView.detail!, id: 'lib-2', name: 'Other' };
+    view.rerender(page());
+    expect(screen.queryByText('skills.checkUpToDate')).toBeNull();
+    expect(screen.getByRole('button', { name: 'libraries.checkUpdates' })).toBeTruthy();
   });
 
   it('switches the list to compact navigation once a Skill is selected', async () => {
