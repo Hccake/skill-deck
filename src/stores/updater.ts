@@ -10,6 +10,8 @@ import type { AppError, ApplicationUpdateProgress } from '@/bindings';
 import { isBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 
 const LAST_CHECK_KEY = 'updater_last_check_v2';
+const LEGACY_CHECK_TIME = 'updater_last_check';
+const LEGACY_CHECK_ERROR = 'updater_last_check_error';
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const ERROR_RETRY_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
@@ -57,8 +59,8 @@ function readLastCheck(): Pick<UpdaterState, 'lastCheckTime' | 'lastCheckResult'
   try {
     const stored = localStorage.getItem(LAST_CHECK_KEY);
     const { time, result } = stored ? JSON.parse(stored) : {
-      time: Number(localStorage.getItem('updater_last_check')),
-      result: localStorage.getItem('updater_last_check_error') === 'true' ? 'failed' : null,
+      time: Number(localStorage.getItem(LEGACY_CHECK_TIME)),
+      result: localStorage.getItem(LEGACY_CHECK_ERROR) === 'true' ? 'failed' : null,
     };
     if (Number.isSafeInteger(time) && time > 0 && time <= Date.now()) {
       return {
@@ -76,7 +78,14 @@ function saveCheck(time: number, result: CheckResult) {
   try {
     localStorage.setItem(LAST_CHECK_KEY, JSON.stringify({ time, result }));
   } catch {
-    // 本地存储不可用时，当前窗口仍可使用本次检查结果。
+    // 写入失败时清除旧结果，避免下次启动误用旧版本的检查时间。
+    try {
+      localStorage.removeItem(LAST_CHECK_KEY);
+      localStorage.removeItem(LEGACY_CHECK_TIME);
+      localStorage.removeItem(LEGACY_CHECK_ERROR);
+    } catch {
+      // 存储完全不可用时，当前窗口仍可使用本次结果。
+    }
   }
   return { lastCheckTime: time, lastCheckResult: result };
 }

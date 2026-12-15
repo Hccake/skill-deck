@@ -25,7 +25,7 @@ describe('useUpdaterStore', () => {
     useUpdaterStore.setState({
       status: 'idle', newVersion: null, releaseNotes: null, publishedAtEpochMs: null,
       downloadProgress: 0, downloadedBytes: 0, totalBytes: null, error: null,
-      lastCheckTime: null, lastCheckOrigin: null, dialogVisible: false, failedOperation: null,
+      lastCheckTime: null, lastCheckResult: null, lastCheckOrigin: null, dialogVisible: false, failedOperation: null,
     });
     useInstallWizardSessionStore.setState({
       revision: 0, active: false, loading: false, hasConfirmedSnapshot: false,
@@ -199,6 +199,46 @@ describe('useUpdaterStore', () => {
       expect(restarted.shouldAutoCheck()).toBe(true);
     } finally {
       now.mockRestore();
+    }
+  });
+
+  it('discards stale current and legacy results when a newer check cannot be saved', async () => {
+    localStorage.setItem('updater_last_check', String(Date.now()));
+    localStorage.setItem('updater_last_check_error', 'true');
+    localStorage.setItem('unrelated', 'keep');
+    mocks.check.mockResolvedValueOnce(null);
+    await useUpdaterStore.getState().checkForUpdate();
+    expect(useUpdaterStore.getState().lastCheckResult).toBe('upToDate');
+
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError');
+    });
+    try {
+      mocks.check.mockResolvedValueOnce({ version: '2.0.0', body: 'notes' });
+      await useUpdaterStore.getState().checkForUpdate();
+      expect(useUpdaterStore.getState().status).toBe('available');
+    } finally {
+      write.mockRestore();
+    }
+
+    vi.resetModules();
+    const restarted = (await import('../updater')).useUpdaterStore.getState();
+    expect(restarted.shouldAutoCheck()).toBe(true);
+    expect(restarted.lastCheckResult).toBeNull();
+    expect(localStorage.getItem('unrelated')).toBe('keep');
+  });
+
+  it('keeps the current result when storage rejects writes and cleanup', async () => {
+    const unavailable = () => { throw new DOMException('Storage unavailable', 'SecurityError'); };
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(unavailable);
+    const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(unavailable);
+    try {
+      mocks.check.mockResolvedValueOnce({ version: '2.0.0', body: 'notes' });
+      await useUpdaterStore.getState().checkForUpdate();
+      expect(useUpdaterStore.getState().status).toBe('available');
+    } finally {
+      write.mockRestore();
+      remove.mockRestore();
     }
   });
 
