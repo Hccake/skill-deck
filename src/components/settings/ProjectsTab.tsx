@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FolderOpen, Trash2, Plus } from 'lucide-react';
-import { open } from '@tauri-apps/plugin-dialog';
-import { toast } from 'sonner';
+import { addProjectFromDialog } from '@/workflows/add-project';
 import { Button } from '@/components/ui/button';
 import { RemoveProjectDialog } from '@/components/projects/RemoveProjectDialog';
 import { useProjectWorkspace } from '@/hooks/useProjectWorkspace';
@@ -73,26 +72,6 @@ export function ProjectsTab() {
       ? t('context.environmentUnavailable')
       : null;
 
-  const addProject = async () => {
-    try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-        title: t('settings.addProject'),
-      });
-      if (!selected || typeof selected !== 'string') return;
-      const result = await add(selected);
-      if (result.status === 'failed') {
-        toast.error(t(result.error.kind === 'projectMatchesEnvironmentHome'
-          ? 'settings.projectHomeConflict'
-          : 'settings.addProjectError'));
-      }
-    } catch (error) {
-      console.error('Failed to add project:', error);
-      toast.error(t('settings.addProjectError'));
-    }
-  };
-
   return (
     <div className="space-y-5">
       <header className="flex items-start justify-between gap-4">
@@ -105,7 +84,7 @@ export function ProjectsTab() {
         <Button
           size="sm"
           className="h-8 cursor-pointer gap-1.5 px-3 text-xs font-medium"
-          onClick={() => void addProject()}
+          onClick={() => void addProjectFromDialog(add, t, 'settings')}
           aria-label={t('settings.addProject')}
           disabled={
             writeBlocked

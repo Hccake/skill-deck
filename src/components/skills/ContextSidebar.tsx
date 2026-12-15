@@ -1,8 +1,7 @@
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, Globe, Folder, FolderOpen, Trash2 } from 'lucide-react';
-import { open } from '@tauri-apps/plugin-dialog';
-import { toast } from 'sonner';
+import { addProjectFromDialog } from '@/workflows/add-project';
 import { Button } from '@/components/ui/button';
 import {
   ContextMenu,
@@ -196,22 +195,6 @@ export function ContextSidebar() {
       ? t('context.environmentUnavailable')
       : null;
 
-  const addProject = async () => {
-    try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-        title: t('context.addProject'),
-      });
-      if (!selected || typeof selected !== 'string') return;
-      const result = await add(selected);
-      if (result.status === 'failed') toast.error(t('context.addProjectError'));
-    } catch (error) {
-      console.error('Failed to add project:', error);
-      toast.error(t('context.addProjectError'));
-    }
-  };
-
   const requestRemoval = (target: ProjectInfo) => {
     const index = projects.findIndex((entry) => entry.binding.id === target.binding.id);
     focusAfterRemovalRef.current = projects[index + 1]?.binding.id
@@ -309,7 +292,7 @@ export function ContextSidebar() {
         <button
           type="button"
           className="w-full flex items-center justify-start gap-1.5 px-3 py-2 rounded-md hover:bg-foreground/[0.04] transition-colors text-muted-foreground hover:text-foreground font-semibold text-sm cursor-pointer"
-          onClick={() => void addProject()}
+          onClick={() => void addProjectFromDialog(add, t, 'context')}
           aria-label={t('context.addProject')}
           disabled={
             writeBlocked

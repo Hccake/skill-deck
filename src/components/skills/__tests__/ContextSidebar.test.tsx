@@ -18,6 +18,7 @@ import { useInstallWizardSessionStore } from '@/stores/install-wizard-session';
 import { ContextSidebar } from '../ContextSidebar';
 
 const mocks = vi.hoisted(() => ({
+  toastError: vi.fn(),
   open: vi.fn(),
   openConfigResource: vi.fn(),
   useProjectWorkspace: vi.fn(),
@@ -47,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+vi.mock('sonner', () => ({ toast: { error: mocks.toastError } }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
@@ -265,6 +267,14 @@ describe('ContextSidebar', () => {
 
     await waitFor(() => expect(mocks.add).toHaveBeenCalledWith(rawPath));
     expect(mocks.useProjectWorkspace).toHaveBeenCalledWith(ubuntu.environment);
+  });
+
+  it('explains the home directory conflict just like project settings', async () => {
+    mocks.open.mockResolvedValue('/home/test');
+    mocks.add.mockResolvedValue({ status: 'failed', error: { kind: 'projectMatchesEnvironmentHome' } });
+    render(<ContextSidebar />);
+    fireEvent.click(screen.getByRole('button', { name: 'context.addProject' }));
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith('settings.projectHomeConflict'));
   });
 
   it('disables project registration until the first complete snapshot is available', () => {
