@@ -1447,15 +1447,12 @@ mod tests {
     };
     use crate::environment::native::inspection::NativeInspector;
     use crate::environment::planning::{
-        ResolvedTargetFact, RuntimeTargetFactResolver, TargetEntryKind, TargetFactFuture,
-        TargetFactResolver,
+        ResolvedTargetFact, RuntimeTargetFactResolver, TargetFactFuture, TargetFactResolver,
     };
-    use crate::environment::runtime::{
-        EntryFingerprint, ExecutionBackend, PhysicalParentIdentity, PhysicalTargetKey,
-    };
+    use crate::environment::runtime::EntryFingerprint;
     use crate::environment::types::{
         EnvironmentRef, EnvironmentStatus, RegisteredProject, ResourceLocator, SkillLocation,
-        SkillLocationRef, StorageAccess,
+        SkillLocationRef,
     };
     use crate::error::AppError;
 
@@ -1613,7 +1610,29 @@ mod tests {
         }
     }
 
-    struct SyntheticScaleTargets;
+    struct SyntheticScaleTargets(BTreeMap<String, ResolvedTargetFact>);
+
+    impl SyntheticScaleTargets {
+        // 各 Agent 的同名条目指向同一物理目录，目录身份按当前平台的规则解析。
+        fn new(root: &std::path::Path, count: usize) -> Self {
+            let names = (0..count)
+                .map(|index| format!("skill-{index:04}"))
+                .collect::<Vec<_>>();
+            let locations = names
+                .iter()
+                .map(|name| {
+                    let path = root.join(name);
+                    std::fs::create_dir(&path).unwrap();
+                    ResourceLocator {
+                        environment: EnvironmentRef::Native,
+                        native_path: path.to_string_lossy().into_owned(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let facts = crate::environment::planning::resolve_native_targets(&locations).unwrap();
+            Self(names.into_iter().zip(facts).collect())
+        }
+    }
 
     impl TargetFactResolver for SyntheticScaleTargets {
         fn resolve<'a>(
@@ -1626,32 +1645,11 @@ mod tests {
                 logical_destinations
                     .iter()
                     .map(|destination| {
-                        let name = destination.native_path.rsplit('/').next().ok_or_else(|| {
-                            AppError::Validation {
-                                field: Some("scaleTarget".to_string()),
-                                message: "missing synthetic Skill name".to_string(),
-                            }
-                        })?;
-                        let index = name
-                            .strip_prefix("skill-")
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .unwrap_or_default();
-                        Ok(ResolvedTargetFact {
-                            key: PhysicalTargetKey {
-                                backend: ExecutionBackend::NativeUnix,
-                                physical_parent: PhysicalParentIdentity::Unix {
-                                    device: 1,
-                                    inode: index + 1,
-                                },
-                                normalized_final_child_name: name.to_string(),
-                            },
-                            destination: destination.clone(),
-                            storage_access: StorageAccess::Native,
-                            fingerprint: EntryFingerprint(format!("scale-{index}")),
-                            entry_kind: TargetEntryKind::Directory,
-                            link_target: None,
-                            link_target_identity: None,
-                        })
+                        let name = std::path::Path::new(&destination.native_path)
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .ok_or(AppError::StaleTarget)?;
+                        self.0.get(name).cloned().ok_or(AppError::StaleTarget)
                     })
                     .collect()
             })
@@ -1673,11 +1671,11 @@ mod tests {
                 Ok(locators
                     .iter()
                     .map(|locator| {
-                        let name = locator
-                            .native_path
-                            .trim_end_matches("/SKILL.md")
-                            .rsplit('/')
-                            .next()
+                        let name = std::path::Path::new(&locator.native_path)
+                            .parent()
+                            .and_then(std::path::Path::file_name)
+                            .unwrap()
+                            .to_str()
                             .unwrap();
                         RawSkillMetadata {
                             locator: locator.clone(),
@@ -2080,6 +2078,7 @@ mod tests {
             reads: reads.clone(),
         };
         let temp = tempfile::tempdir().unwrap();
+        let targets = SyntheticScaleTargets::new(temp.path(), SKILLS);
         let libraries =
             crate::native_workflow_integration_support::update_library_repository(temp.path());
 
@@ -2093,7 +2092,7 @@ mod tests {
             snapshot.clone(),
             &runtime,
             libraries.as_ref(),
-            &SyntheticScaleTargets,
+            &targets,
             &metadata,
         )
         .await
@@ -2108,7 +2107,7 @@ mod tests {
             snapshot.clone(),
             &runtime,
             libraries.as_ref(),
-            &SyntheticScaleTargets,
+            &targets,
             &metadata,
         )
         .await
@@ -2127,7 +2126,7 @@ mod tests {
             changed,
             &runtime,
             libraries.as_ref(),
-            &SyntheticScaleTargets,
+            &targets,
             &metadata,
         )
         .await
