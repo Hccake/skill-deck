@@ -110,6 +110,36 @@ function wslGitSettingsForBehavior(
     : { behavior };
 }
 
+function useProxyConnectionTest(wslDistros: string[]) {
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ProxyConnectionTestResult | null>(null);
+  const testRequestId = useRef(0);
+  const invalidateTestResult = useCallback(() => {
+    testRequestId.current += 1;
+    setTesting(false);
+    setTestResult(null);
+  }, []);
+
+  const wslDistroSignature = wslDistros.join('\0');
+  useEffect(invalidateTestResult, [invalidateTestResult, wslDistroSignature]);
+
+  const testConnection = async (settings: NetworkProxySettings) => {
+    const activeRequest = ++testRequestId.current;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await testProxyConnection(settings, [...wslDistros]);
+      if (testRequestId.current === activeRequest) setTestResult(result);
+    } catch (cause) {
+      if (testRequestId.current === activeRequest) throw cause;
+    } finally {
+      if (testRequestId.current === activeRequest) setTesting(false);
+    }
+  };
+
+  return { testing, testResult, invalidateTestResult, testConnection };
+}
+
 export function ProxySettingsPage() {
   const { t } = useTranslation();
   const writeBlocked = useBusinessWriteBlocked();
@@ -119,14 +149,11 @@ export function ProxySettingsPage() {
   const [draft, setDraft] = useState<NetworkProxySettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<ProxyConnectionTestResult | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const loadRequestId = useRef(0);
   const saveRequestId = useRef(0);
-  const testRequestId = useRef(0);
   const draftRevision = useRef(0);
   const reloadRequested = useRef(false);
   const preserveDraftOnLoad = useRef(false);
@@ -174,18 +201,7 @@ export function ProxySettingsPage() {
   const nativeGitLabel = `${nativeEnvironmentName} Git`;
   const nativeGit = draft?.nativeGit ?? { behavior: 'useExistingGitConfig' };
 
-  const wslDistroSignature = wslDistros.join('\0');
-  useEffect(() => {
-    testRequestId.current += 1;
-    setTesting(false);
-    setTestResult(null);
-  }, [wslDistroSignature]);
-
-  const invalidateTestResult = useCallback(() => {
-    testRequestId.current += 1;
-    setTesting(false);
-    setTestResult(null);
-  }, []);
+  const { testing, testResult, invalidateTestResult, testConnection } = useProxyConnectionTest(wslDistros);
 
   const discardDraft = useCallback(() => {
     if (!savedSettings) return;
@@ -272,21 +288,12 @@ export function ProxySettingsPage() {
 
   const test = async () => {
     if (!currentDraft) return;
-    setTesting(true);
-    const activeRequest = ++testRequestId.current;
     setMessage(null);
     setError(null);
-    setTestResult(null);
     try {
-      const result = await testProxyConnection(currentDraft, [...wslDistros]);
-      if (testRequestId.current === activeRequest) {
-        setTestResult(result);
-      }
+      await testConnection(currentDraft);
     } catch (cause) {
-      if (testRequestId.current !== activeRequest) return;
       showOperationError(cause, 'settings.proxy.testError');
-    } finally {
-      if (testRequestId.current === activeRequest) setTesting(false);
     }
   };
 

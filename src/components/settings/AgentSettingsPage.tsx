@@ -120,6 +120,47 @@ function customDisplayDefinition(definition: CustomAgentDefinition): AgentDefini
   };
 }
 
+function useAgentDraftValidation(
+  runtimeContext: SkillLocationRef,
+  draft: CustomAgentDefinition | null,
+  paused: boolean,
+  setFieldErrors: (errors: AgentFieldError[]) => void,
+  setStaleRevision: (stale: boolean) => void,
+) {
+  const validateDraft = useAgentRegistryStore((state) => state.validateDraft);
+  const validationRequestId = useRef(0);
+
+  useEffect(() => {
+    if (!draft || paused) return;
+    const requestId = ++validationRequestId.current;
+    const timer = window.setTimeout(() => {
+      void validateDraft(runtimeContext, draft, 'background')
+        .then(() => {
+          if (requestId !== validationRequestId.current) return;
+          setFieldErrors([]);
+        })
+        .catch((error) => {
+          if (requestId !== validationRequestId.current) return;
+          const commandError = asAgentCommandError(error);
+          if (commandError?.kind === 'invalidDraft') {
+            setFieldErrors(commandError.errors);
+          } else if (commandError?.kind === 'staleRegistryRevision') {
+            setStaleRevision(true);
+          }
+        });
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+      validationRequestId.current += 1;
+    };
+  }, [draft, paused, runtimeContext, setFieldErrors, setStaleRevision, validateDraft]);
+
+  return (current: CustomAgentDefinition) => {
+    validationRequestId.current += 1;
+    return validateDraft(runtimeContext, current, 'submit');
+  };
+}
+
 export function AgentSettingsPage({
   context,
   view,
@@ -134,7 +175,6 @@ export function AgentSettingsPage({
   const key = environmentKey(context.environment);
   const snapshot = useAgentRegistryStore((state) => state.settingsByEnvironment[key]);
   const loadSettings = useAgentRegistryStore((state) => state.loadSettings);
-  const validateDraft = useAgentRegistryStore((state) => state.validateDraft);
   const loadDeleteImpact = useAgentRegistryStore((state) => state.loadDeleteImpact);
   const businessWriteBlocked = useBusinessWriteBlocked();
 
@@ -172,7 +212,6 @@ export function AgentSettingsPage({
   const [agentLibraryUsages, setAgentLibraryUsages] = useState<LibraryUsage[]>([]);
   const [runtimeRetry, setRuntimeRetry] = useState(0);
 
-  const validationRequestId = useRef(0);
   const runtimeRequestId = useRef(0);
   const handledRouteDraftKey = useRef<string | null>(null);
   const staleReloadRevision = useRef<string | null>(null);
@@ -186,6 +225,9 @@ export function AgentSettingsPage({
     environment: context.environment,
     scope: { scope: 'global' },
   }), [context.environment]);
+  const validateForSave = useAgentDraftValidation(
+    runtimeContext, draft, readOnly || saving || staleDeleted || staleRevision, setFieldErrors, setStaleRevision,
+  );
   const dirty = draft !== null && initialDraftJson !== JSON.stringify(draft);
   const draftOpen = draft !== null;
   const routeDraftKey = view === 'new'
@@ -328,28 +370,6 @@ export function AgentSettingsPage({
   }, [fieldErrorFocusRequest]);
 
   useEffect(() => {
-    if (!draft || readOnly || saving || staleRevision || staleDeleted) return;
-    const requestId = ++validationRequestId.current;
-    const timer = window.setTimeout(() => {
-      void validateDraft(runtimeContext, draft, 'background')
-        .then(() => {
-          if (requestId !== validationRequestId.current) return;
-          setFieldErrors([]);
-        })
-        .catch((error) => {
-          if (requestId !== validationRequestId.current) return;
-          const commandError = asAgentCommandError(error);
-          if (commandError?.kind === 'invalidDraft') {
-            setFieldErrors(commandError.errors);
-          } else if (commandError?.kind === 'staleRegistryRevision') {
-            setStaleRevision(true);
-          }
-        });
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [draft, readOnly, runtimeContext, saving, staleDeleted, staleRevision, validateDraft]);
-
-  useEffect(() => {
     const previousRevision = staleReloadRevision.current;
     if (!previousRevision || !registryRevision || registryRevision === previousRevision) return;
     if (originalId) {
@@ -460,9 +480,8 @@ export function AgentSettingsPage({
     if (!draft || !data || readOnly) return;
     setValidationAttempted(true);
     setSaving(true);
-    validationRequestId.current += 1;
     try {
-      const currentValidation = await validateDraft(runtimeContext, draft, 'submit');
+      const currentValidation = await validateForSave(draft);
       if (!currentValidation) return;
       setFieldErrors([]);
       const result = await agentDefinitionWorkflow.save(
