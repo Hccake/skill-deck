@@ -680,34 +680,10 @@ pub fn prepare_native_mutations(
         .primary_entry
         .as_ref()
         .map(|entry| PathBuf::from(&entry.destination.native_path));
-    let expected = unit
-        .expected_targets
-        .iter()
-        .map(|entry| (&entry.key, entry))
-        .collect::<BTreeMap<_, _>>();
-    let all_remove = unit
-        .primary_entry
-        .iter()
-        .chain(unit.additional_entries.iter())
-        .all(|entry| entry.action == PreparedEntryAction::Remove);
-    let entries = if all_remove {
-        unit.additional_entries
-            .iter()
-            .chain(unit.primary_entry.iter())
-            .collect::<Vec<_>>()
-    } else {
-        unit.primary_entry
-            .iter()
-            .chain(unit.additional_entries.iter())
-            .collect::<Vec<_>>()
-    };
     let mut intents = Vec::new();
-    for entry in entries {
+    for (entry, expected) in unit.ordered_entries() {
         validate_native_entry(entry, &backend)?;
-        let expected = expected
-            .get(&entry.key)
-            .copied()
-            .ok_or(AppError::StaleTarget)?;
+        let expected = expected.ok_or(AppError::StaleTarget)?;
         let action = match &entry.action {
             PreparedEntryAction::Keep => NativeEntryAction::Keep,
             PreparedEntryAction::Remove => NativeEntryAction::Remove,

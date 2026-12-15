@@ -67,34 +67,10 @@ pub fn prepare_wsl_mutations(
         .primary_entry
         .as_ref()
         .map(|entry| entry.destination.native_path.clone());
-    let expected = unit
-        .expected_targets
-        .iter()
-        .map(|entry| (&entry.key, entry))
-        .collect::<BTreeMap<_, _>>();
-    let all_remove = unit
-        .primary_entry
-        .iter()
-        .chain(unit.additional_entries.iter())
-        .all(|entry| entry.action == PreparedEntryAction::Remove);
-    let entries = if all_remove {
-        unit.additional_entries
-            .iter()
-            .chain(unit.primary_entry.iter())
-            .collect::<Vec<_>>()
-    } else {
-        unit.primary_entry
-            .iter()
-            .chain(unit.additional_entries.iter())
-            .collect::<Vec<_>>()
-    };
     let mut mutations = Vec::new();
-    for entry in entries {
+    for (entry, expected) in unit.ordered_entries() {
         validate_wsl_entry(entry, distro_name)?;
-        let expected = expected
-            .get(&entry.key)
-            .copied()
-            .ok_or(AppError::StaleTarget)?;
+        let expected = expected.ok_or(AppError::StaleTarget)?;
         let action = match &entry.action {
             PreparedEntryAction::Keep => WslEntryAction::Keep,
             PreparedEntryAction::Remove => WslEntryAction::Remove,

@@ -533,7 +533,7 @@ fn manifest_blob_ids(manifest: &PayloadManifest) -> Result<BTreeSet<String>, Pay
         .collect())
 }
 
-fn compute_payload_root_hash(entries: &[PayloadEntry]) -> String {
+pub fn compute_payload_root_hash(entries: &[PayloadEntry]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"skill-deck-payload-v1\0");
     for entry in entries {

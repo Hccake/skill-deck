@@ -10,23 +10,8 @@ use unicode_normalization::UnicodeNormalization as UnicodeNormalizationExt;
 use crate::environment::types::ResourceLocator;
 use crate::error::AppError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PayloadEntryKind {
-    File,
-    Directory,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PayloadEntry {
-    pub relative_path: String,
-    pub kind: PayloadEntryKind,
-    pub blob_id: Option<String>,
-    pub content_hash: Option<String>,
-    pub size: u64,
-    pub executable: bool,
-}
+use environment_engine::payload::compute_payload_root_hash;
+pub use environment_engine::payload::{PayloadEntry, PayloadEntryKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -580,26 +565,6 @@ fn normalized_relative_path(path: &Path) -> String {
         .join("/")
 }
 
-fn compute_payload_root_hash(entries: &[PayloadEntry]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"skill-deck-payload-v1\0");
-    for entry in entries {
-        hasher.update(entry.relative_path.as_bytes());
-        hasher.update([0]);
-        hasher.update([match entry.kind {
-            PayloadEntryKind::File => 1,
-            PayloadEntryKind::Directory => 2,
-        }]);
-        hasher.update(entry.size.to_le_bytes());
-        hasher.update([u8::from(entry.executable)]);
-        if let Some(content_hash) = &entry.content_hash {
-            hasher.update(content_hash.as_bytes());
-        }
-        hasher.update([0]);
-    }
-    format!("{:x}", hasher.finalize())
-}
-
 fn sha256_hex(content: &[u8]) -> String {
     format!("{:x}", Sha256::digest(content))
 }
@@ -674,6 +639,9 @@ mod tests {
         fs::write(root.join("__pypackages__/pkg.py"), b"excluded").expect("pypackage file");
 
         let payload = build_skill_payload(&root).expect("build payload");
+        let disk =
+            environment_engine::payload::build_payload(&root, &temp.path().join("disk")).unwrap();
+        assert_eq!(disk.manifest.payload_root_hash, payload.payload_root_hash);
         let paths = payload
             .entries
             .iter()

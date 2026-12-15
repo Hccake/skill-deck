@@ -55,6 +55,34 @@ pub struct ExecutionUnit {
     pub expected_targets: Vec<ExpectedTargetEntry>,
 }
 
+impl ExecutionUnit {
+    /// 全部移除时先处理依赖主目录的关联，安装时先准备主目录。
+    pub(crate) fn ordered_entries(
+        &self,
+    ) -> impl Iterator<Item = (&PreparedEntryMutation, Option<&ExpectedTargetEntry>)> {
+        let expected: BTreeMap<_, _> = self
+            .expected_targets
+            .iter()
+            .map(|entry| (&entry.key, entry))
+            .collect();
+        let primary = self.primary_entry.as_slice();
+        let others = self.additional_entries.as_slice();
+        let removing = primary
+            .iter()
+            .chain(others)
+            .all(|entry| entry.action == PreparedEntryAction::Remove);
+        let (first, last) = if removing {
+            (others, primary)
+        } else {
+            (primary, others)
+        };
+        first
+            .iter()
+            .chain(last)
+            .map(move |entry| (entry, expected.get(&entry.key).copied()))
+    }
+}
+
 pub struct MutationPlan {
     pub kind: MutationKind,
     pub operation_id: String,
