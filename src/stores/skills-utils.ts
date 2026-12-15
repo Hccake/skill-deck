@@ -38,10 +38,10 @@ export function hasCommittedUpdateComparison(
 }
 
 export interface UpdateCheckDisplaySnapshot {
-  results?: SkillUpdateInfo[];
+  /** 比较时间随安装记录的检查结果一起失效。 */
+  results?: (SkillUpdateInfo & { comparisonObservedAt?: number })[];
   memberRequests?: Record<string, number>;
   invalidatedAt?: Record<string, number>;
-  comparisonObservedAt?: Record<string, number>;
   error?: AppError | null;
   sources: SourceUpdateCheckInfo[];
   checkedAt: number;

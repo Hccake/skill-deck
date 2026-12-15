@@ -110,7 +110,6 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
         checkedAt: check?.checkedAt ?? 0,
         results: check?.results ?? [], memberRequests,
         invalidatedAt: check?.invalidatedAt,
-        comparisonObservedAt: check?.comparisonObservedAt,
       } } } };
     });
 
@@ -127,7 +126,7 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           const results = new Map(check?.results?.map((result) => [result.name, result]));
           const sources = new Map(check?.sources.map((source) => [sourceKey(source), source]));
           const incomingSources = new Map(response.sources.map((source) => [sourceKey(source), source]));
-          const comparisonObservedAt = { ...check?.comparisonObservedAt };
+          const invalidatedAt = { ...check?.invalidatedAt };
           const accepted = [];
           const byName = new Map(current.skills.map((skill) => [skill.name, skill]));
           const incomingResults = new Map(response.skills.map((result) => [result.name, result]));
@@ -145,14 +144,18 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
             const previous = results.get(result.name);
             const incoming = result.sourceKey ? incomingSources.get(result.sourceKey) : undefined;
             const observedAt = incoming?.checkedAtEpochMs ?? 0;
-            const previousObservedAt = comparisonObservedAt[result.name] ?? 0;
+            const previousObservedAt = previous?.comparisonObservedAt ?? 0;
             if (latestRequest > requestId && observedAt <= previousObservedAt) continue;
             const incomingComparison = latestRequest > requestId && previous
               ? { ...result, error: previous.error, freshness: previous.freshness }
               : result;
             const merged = mergeComparison(previous, incomingComparison, observedAt < previousObservedAt);
-            if (isDefinitiveComparison(result)) comparisonObservedAt[name] = Math.max(previousObservedAt, observedAt);
-            results.set(result.name, merged);
+            // 本地摘要失效后，旧请求携带的远端时间不能恢复该项的比较结果。
+            const missingHash = result.reason === 'missingRemoteHash';
+            if (missingHash) invalidatedAt[name] = requestId;
+            const comparisonObservedAt = missingHash ? undefined
+              : isDefinitiveComparison(result) ? Math.max(previousObservedAt, observedAt) : previousObservedAt;
+            results.set(name, { ...merged, comparisonObservedAt });
             accepted.push(merged);
             if (incoming) {
               const previousSource = sources.get(sourceKey(incoming));
@@ -167,8 +170,7 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           return { snapshots: { ...state.snapshots, [key]: { ...current, skills: nextSkills, updateCheck: {
             sources: allSources, results: allResults.filter((result) => byName.has(result.name)),
             checkedAt: Date.now(), memberRequests: check?.memberRequests,
-            invalidatedAt: check?.invalidatedAt,
-            comparisonObservedAt,
+            invalidatedAt,
           } } } };
         });
         if (needsRefresh) await get().refreshContext(context);

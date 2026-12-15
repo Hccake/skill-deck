@@ -381,6 +381,56 @@ describe('skills data store', () => {
     expect(snapshot().skills.map((skill) => [skill.name, skill.hasUpdate])).toEqual([['alpha', true], ['beta', false]]);
   });
 
+  it('keeps a newer local hash decision when an earlier batch finishes late', async () => {
+    const batch = deferred<UpdateCheckResponse>();
+    setSkills([skill({ name: 'alpha' }), skill({ name: 'beta' })]);
+    mocks.checkUpdates.mockReturnValueOnce(batch.promise).mockResolvedValueOnce({
+      outcome: 'completed', sources: [], skills: [
+        updateInfo('alpha', {
+          status: 'cannotCheck', reason: 'missingRemoteHash', freshness: 'unavailable',
+          capability: { canRunUpdate: true, canCheckForUpdates: false, canCheckAutomatically: false, reason: 'missingRemoteHash' },
+        }),
+      ],
+    });
+    const first = force(['alpha', 'beta']);
+    await Promise.resolve();
+    await force(['alpha']);
+    batch.resolve(response([
+      updateInfo('alpha', { status: 'updateAvailable', hasUpdate: true }),
+      updateInfo('beta'),
+    ], { checkedAtEpochMs: 100 }));
+    await first;
+    expect(snapshot().skills.find(item => item.name === 'alpha')).toMatchObject({
+      updateReason: 'missingRemoteHash', hasUpdate: false, updateEvidence: null,
+    });
+    expect(snapshot().skills.find(item => item.name === 'beta')?.updateStatus).toBe('upToDate');
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('alpha')]));
+    await force(['alpha']);
+    expect(snapshot().skills.find(item => item.name === 'alpha')?.updateStatus).toBe('upToDate');
+  });
+
+  it('orders observations only within the current installation record', async () => {
+    setSkills([skill()]);
+    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit')], { checkedAtEpochMs: 900 }));
+    await force();
+    const comparisonFingerprint = 'baseline-2';
+    const sourceKey = 'source-2';
+    mocks.listSkills.mockResolvedValueOnce({
+      skills: [skill({ hasUpdate: false, updateStatus: null, comparisonFingerprint })], agents: [], pathExists: true,
+    });
+    await useSkillsDataStore.getState().refreshContext(context);
+    mocks.checkUpdates.mockResolvedValueOnce(response([
+      updateInfo('toolkit', { hasUpdate: true, status: 'updateAvailable', comparisonFingerprint, sourceKey }),
+    ], { sourceKey, checkedAtEpochMs: 300 }));
+    await force();
+    expect(snapshot().skills[0]?.hasUpdate).toBe(true);
+    mocks.checkUpdates.mockResolvedValueOnce(response([
+      updateInfo('toolkit', { comparisonFingerprint, sourceKey }),
+    ], { sourceKey, checkedAtEpochMs: 400 }));
+    await force();
+    expect(snapshot().skills[0]?.hasUpdate).toBe(false);
+  });
+
   it.each([false, true])('treats missing legacy hashes as a local maintenance issue (prior evidence: %s)', async (checked) => {
     const listed = skill({ hasUpdate: false, updateStatus: null });
     setSkills([listed]);
