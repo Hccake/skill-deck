@@ -1,3 +1,4 @@
+import { isDefinitiveComparison, mergeComparison } from '@/lib/update-comparison';
 import { create } from 'zustand';
 import { toast } from 'sonner';
 import { sortSkills, mergeUpdateInfo, type SkillListItem, type UpdateCheckDisplaySnapshot, t } from './skills-utils';
@@ -128,37 +129,29 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           const incomingSources = new Map(response.sources.map((source) => [sourceKey(source), source]));
           const comparisonObservedAt = { ...check?.comparisonObservedAt };
           const accepted = [];
+          const byName = new Map(current.skills.map((skill) => [skill.name, skill]));
+          const incomingResults = new Map(response.skills.map((result) => [result.name, result]));
+          const skipped = new Map(response.skipped?.map((item) => [item.name, item]));
           for (const name of selected) {
-            if (check?.memberRequests?.[name] !== requestId || (check.invalidatedAt?.[name] ?? 0) > requestId) continue;
-            const skill = current.skills.find((skill) => skill.name === name);
-            const result = response.skills.find((result) => result.name === name);
-            const skipped = response.skipped?.find((item) => item.name === name);
-            if (skill && ((!result && !skipped) || ((result ?? skipped)?.comparisonFingerprint ?? '') !== fingerprint(skill))) needsRefresh = true;
-          }
-          for (const result of response.skills) {
-            const skill = current.skills.find((skill) => skill.name === result.name);
-            if (!skill || !selected.includes(result.name) || fingerprint(skill) !== baselines.get(result.name)
-              || (result.comparisonFingerprint ?? '') !== fingerprint(skill)
-              || (check?.invalidatedAt?.[result.name] ?? 0) > requestId) continue;
+            const skill = byName.get(name);
+            if (!skill || (check?.invalidatedAt?.[name] ?? 0) > requestId) continue;
+            const result = incomingResults.get(name);
+            const received = result ?? skipped.get(name);
+            if (check?.memberRequests?.[name] === requestId
+              && (!received || (received.comparisonFingerprint ?? '') !== fingerprint(skill))) needsRefresh = true;
+            if (!result || fingerprint(skill) !== baselines.get(name)
+              || (result.comparisonFingerprint ?? '') !== fingerprint(skill)) continue;
             const latestRequest = check?.memberRequests?.[result.name] ?? requestId;
             const previous = results.get(result.name);
             const incoming = result.sourceKey ? incomingSources.get(result.sourceKey) : undefined;
             const observedAt = incoming?.checkedAtEpochMs ?? 0;
             const previousObservedAt = comparisonObservedAt[result.name] ?? 0;
-            const newerEvidence = observedAt > previousObservedAt;
-            const missingHash = result.reason === 'missingRemoteHash';
-            const definitiveResult = missingHash || result.error?.kind === 'upstreamSkillAmbiguous' || result.reason === 'inconsistentContentBaseline';
-            if (latestRequest > requestId && !newerEvidence) continue;
-            let merged = latestRequest > requestId && previous
+            if (latestRequest > requestId && observedAt <= previousObservedAt) continue;
+            const incomingComparison = latestRequest > requestId && previous
               ? { ...result, error: previous.error, freshness: previous.freshness }
               : result;
-            if (previous && !missingHash && (observedAt < previousObservedAt || ((previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && result.status === 'cannotCheck' && !definitiveResult))) {
-              merged = { ...merged, hasUpdate: previous.hasUpdate, status: previous.status, reason: previous.reason,
-                pathChange: previous.pathChange,
-                ...(observedAt < previousObservedAt ? { error: previous.error } : {}),
-              };
-            }
-            if (result.status !== 'cannotCheck' || definitiveResult) comparisonObservedAt[result.name] = Math.max(previousObservedAt, observedAt);
+            const merged = mergeComparison(previous, incomingComparison, observedAt < previousObservedAt);
+            if (isDefinitiveComparison(result)) comparisonObservedAt[name] = Math.max(previousObservedAt, observedAt);
             results.set(result.name, merged);
             accepted.push(merged);
             if (incoming) {
@@ -171,9 +164,8 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           acceptedResponse = true;
           const allSources = [...sources.values()];
           const nextSkills = sortSkills(mergeUpdateInfo(current.skills, accepted, { preserveUnmatched: true, sources: allSources }));
-          const currentNames = new Set(current.skills.map((skill) => skill.name));
           return { snapshots: { ...state.snapshots, [key]: { ...current, skills: nextSkills, updateCheck: {
-            sources: allSources, results: allResults.filter((result) => currentNames.has(result.name)),
+            sources: allSources, results: allResults.filter((result) => byName.has(result.name)),
             checkedAt: Date.now(), memberRequests: check?.memberRequests,
             invalidatedAt: check?.invalidatedAt,
             comparisonObservedAt,
@@ -247,7 +239,8 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
           const previous = state.snapshots[key];
           if (previous?.requestId !== requestId) return {};
           const checks = previous.updateCheck;
-          const results = (checks?.results ?? []).filter((update) => result.skills.some((skill) => skill.name === update.name && fingerprint(skill) === (update.comparisonFingerprint ?? '')));
+          const fingerprints = new Map(result.skills.map((skill) => [skill.name, fingerprint(skill)]));
+          const results = (checks?.results ?? []).filter((update) => fingerprints.get(update.name) === (update.comparisonFingerprint ?? ''));
           const skills = sortSkills(mergeUpdateInfo(result.skills, results, { preserveUnmatched: true, previousSkills: previous.skills, sources: checks?.sources }));
           return { snapshots: { ...state.snapshots, [key]: {
             ...previous, ...result, skills, loading: false, error: null, loadedAt: Date.now(),

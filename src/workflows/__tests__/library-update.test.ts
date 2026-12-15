@@ -47,6 +47,19 @@ const completed = () => ({
 });
 
 describe('library update workflow', () => {
+  it('drops the old update when a check confirms that the content hash is unavailable', async () => {
+    const workflow = useLibraryUpdateWorkflow.getState();
+    workflow.activate(environment, 'lib-1');
+    mocks.checkLibrarySkillUpdates
+      .mockResolvedValueOnce(checkResponse(updateInfo('updateAvailable'), 'completed'))
+      .mockResolvedValueOnce(checkResponse({ ...updateInfo('cannotCheck'), reason: 'missingRemoteHash' }, 'notCompleted'));
+    await workflow.check();
+    await workflow.check();
+    expect(useLibraryUpdateWorkflow.getState().checks.demo).toMatchObject({
+      hasUpdate: false, status: 'cannotCheck', reason: 'missingRemoteHash',
+    });
+  });
+
   it('replaces an earlier available update when the source becomes ambiguous', async () => {
     useLibraryUpdateWorkflow.getState().activate(environment, 'lib-1');
     mocks.checkLibrarySkillUpdates.mockResolvedValueOnce(checkResponse(updateInfo('updateAvailable'), 'completed'));

@@ -1,3 +1,4 @@
+import { mergeComparison } from '@/lib/update-comparison';
 import { create } from 'zustand';
 import { toast } from 'sonner';
 import i18n from '@/i18n';
@@ -90,15 +91,9 @@ export const useLibraryUpdateWorkflow = create<LibraryUpdateWorkflowState>()((se
         phase: 'idle',
         error: null,
         sources: response.sources,
-        checks: Object.fromEntries(response.skills.map((check) => {
-          const previous = state.checks[check.name];
-          return [
-            check.name,
-            check.status === 'cannotCheck' && check.reason !== 'inconsistentContentBaseline' && check.error?.kind !== 'upstreamSkillAmbiguous' && previous && (previous.status !== 'cannotCheck' || previous.reason === 'inconsistentContentBaseline') && previous.comparisonFingerprint === check.comparisonFingerprint
-              ? { ...check, hasUpdate: previous.hasUpdate, status: previous.status, reason: previous.reason }
-              : check,
-          ];
-        })),
+        checks: Object.fromEntries(response.skills.map((check) => [
+          check.name, mergeComparison(state.checks[check.name], check),
+        ])),
         hasError: response.skills.some((check) => check.status === 'cannotCheck' && check.reason !== 'missingRemoteHash') || response.sources.some((source) => source.error != null || source.lastAttempt?.failure != null),
       }));
       if (get().hasError) toast.error(i18n.t(updateCheckFailureKey(response)));
