@@ -99,10 +99,12 @@ export function mergeUpdateInfo(
     const evidence = options.previousSkills
       ? before.updateEvidence
       : update?.sourceKey ? sources.get(update.sourceKey) : undefined;
-    const incomplete = Boolean(update && (update.error || evidence?.error || evidence?.lastAttempt?.failure || (
+    // 旧项目未通过本地摘要核验时，远端结果已无法用于比较。
+    const missingHash = update?.reason === 'missingRemoteHash';
+    const incomplete = Boolean(update && !missingHash && (update.error || evidence?.error || evidence?.lastAttempt?.failure || (
       update.status === 'cannotCheck' && update.reason === 'upstreamUnavailable'
     ) || ['backingOff', 'coolingDown', 'unavailable'].includes(update.freshness)));
-    const preserve = incomplete && update?.reason !== 'missingRemoteHash' && update?.error?.kind !== 'upstreamSkillAmbiguous'
+    const preserve = incomplete && update?.error?.kind !== 'upstreamSkillAmbiguous'
       && (hasCommittedUpdateComparison(before) || before.updateReason === 'inconsistentContentBaseline');
     return {
       ...skill,
@@ -111,8 +113,8 @@ export function mergeUpdateInfo(
       updateStatus: preserve ? before.updateStatus : update?.status ?? before.updateStatus ?? null,
       updateReason: preserve || !update ? before.updateReason ?? null : update.reason ?? update.capability.reason,
       updateFreshness: update?.freshness ?? before.updateFreshness ?? null,
-      updateEvidence: evidence ?? before.updateEvidence ?? null,
-      updateError: update ? update.error ?? evidence?.error ?? null : before.updateError ?? null,
+      updateEvidence: missingHash ? null : evidence ?? before.updateEvidence ?? null,
+      updateError: missingHash ? null : update ? update.error ?? evidence?.error ?? null : before.updateError ?? null,
       updateAttempt: update && !options.previousSkills
         ? { outcome: incomplete ? 'notCompleted' as const : 'completed' as const, reason: update.reason, attemptedAt: Date.now() }
         : before.updateAttempt ?? null,

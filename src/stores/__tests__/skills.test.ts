@@ -11,7 +11,7 @@ import type {
 import { skillStatusPresentation } from '@/lib/skill-status-presentation';
 import { contextKey } from '@/lib/context';
 import { useSkillsDataStore } from '../skills-data';
-import { mergeUpdateInfo, type SkillListItem } from '../skills-utils';
+import { mergeUpdateInfo, resolveUpdateStatusLabelI18nKey, type SkillListItem } from '../skills-utils';
 
 const mocks = vi.hoisted(() => ({
   listSkills: vi.fn(),
@@ -381,15 +381,30 @@ describe('skills data store', () => {
     expect(snapshot().skills.map((skill) => [skill.name, skill.hasUpdate])).toEqual([['alpha', true], ['beta', false]]);
   });
 
-  it('clears an older update when the legacy installation no longer matches its recorded content', async () => {
-    setSkills([skill()]);
-    mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', { hasUpdate: true, status: 'updateAvailable' })]));
-    await force();
-    mocks.checkUpdates.mockResolvedValueOnce({ outcome: 'failed', sources: [], skills: [
-      updateInfo('toolkit', { status: 'cannotCheck', reason: 'missingRemoteHash', freshness: 'unavailable', sourceKey: null }),
+  it.each([false, true])('treats missing legacy hashes as a local maintenance issue (prior evidence: %s)', async (checked) => {
+    const listed = skill({ hasUpdate: false, updateStatus: null });
+    setSkills([listed]);
+    if (checked) {
+      mocks.checkUpdates.mockResolvedValueOnce(response([updateInfo('toolkit', { hasUpdate: true, status: 'updateAvailable' })]));
+      await force();
+    }
+    mocks.checkUpdates.mockResolvedValueOnce({ outcome: 'completed', sources: [], skills: [
+      updateInfo('toolkit', { status: 'cannotCheck', reason: 'missingRemoteHash', freshness: 'unavailable',
+        capability: { canRunUpdate: true, canCheckForUpdates: false, canCheckAutomatically: false, reason: 'missingRemoteHash' } }),
     ] });
     await force();
-    expect(snapshot().skills[0]).toMatchObject({ updateStatus: 'cannotCheck', hasUpdate: false, updateReason: 'missingRemoteHash' });
+    const current = snapshot().skills[0]!;
+    expect(current).toMatchObject({
+      updateStatus: 'cannotCheck', hasUpdate: false, updateReason: 'missingRemoteHash',
+      updateEvidence: null, updateError: null, updateAttempt: { outcome: 'completed' },
+    });
+    expect(resolveUpdateStatusLabelI18nKey(current)).toBe('skills.updateStatusLabel.reinstallRequired');
+    expect(skillStatusPresentation(current).reacquire).toBe(true);
+    mocks.listSkills.mockResolvedValueOnce({ skills: [listed], agents: [], pathExists: true });
+    await useSkillsDataStore.getState().refreshContext(context);
+    expect(snapshot().skills[0]?.updateEvidence).toBeNull();
+    await force();
+    expect(snapshot().skills[0]).toMatchObject({ updateStatus: 'upToDate', updateReason: null });
   });
 
   it('keeps a confirmed inconsistent baseline after a network failure', async () => {
