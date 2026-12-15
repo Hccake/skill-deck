@@ -105,6 +105,29 @@ struct WslRuntimeState {
 }
 
 impl WslRuntimeState {
+    // 在同一次加锁期间核对会话、更新状态并生成通知，发布通知前释放锁。
+    fn mark_unavailable(&mut self, distro_name: &str, error: AppError) -> EnvironmentRuntimeEvent {
+        self.next_generation = self.next_generation.saturating_add(1);
+        let revision = self.next_generation;
+        self.runtime.insert(
+            EnvironmentKey::wsl(distro_name),
+            EnvironmentRuntimeStatus {
+                revision,
+                status: EnvironmentStatus::Unavailable,
+                error: Some(error.clone()),
+            },
+        );
+        EnvironmentRuntimeEvent {
+            capability_revision: self.capability_revision,
+            revision,
+            environment: EnvironmentRef::Wsl {
+                distro_name: distro_name.to_string(),
+            },
+            status: EnvironmentStatus::Unavailable,
+            error: Some(error),
+        }
+    }
+
     fn new(supported: bool, enabled: bool) -> Self {
         Self {
             capability: if !supported {
@@ -604,25 +627,6 @@ impl WslRuntime {
         )
     }
 
-    fn invalidate_generation(&self, distro_name: &str, generation: u64) -> Option<u64> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("environment registry lock poisoned");
-        let key = EnvironmentKey::wsl(distro_name);
-        if state
-            .sessions
-            .get(&key)
-            .is_some_and(|cached| cached.generation == generation)
-        {
-            state.sessions.remove(&key);
-            state.next_generation = state.next_generation.saturating_add(1);
-            Some(state.next_generation)
-        } else {
-            None
-        }
-    }
-
     pub fn set_listener(&self, listener: impl Fn(EnvironmentRuntimeEvent) + Send + Sync + 'static) {
         *self
             .listener
@@ -642,31 +646,22 @@ impl WslRuntime {
     }
 
     fn publish_unavailable_if_current(&self, distro_name: &str, generation: u64, error: AppError) {
-        if let Some(revision) = self.invalidate_generation(distro_name, generation) {
-            let mut state = self
-                .state
-                .lock()
-                .expect("environment registry lock poisoned");
-            state.runtime.insert(
-                EnvironmentKey::wsl(distro_name),
-                EnvironmentRuntimeStatus {
-                    revision,
-                    status: EnvironmentStatus::Unavailable,
-                    error: Some(error.clone()),
-                },
-            );
-            let capability_revision = state.capability_revision;
-            drop(state);
-            self.publish(EnvironmentRuntimeEvent {
-                capability_revision,
-                revision,
-                environment: EnvironmentRef::Wsl {
-                    distro_name: distro_name.to_string(),
-                },
-                status: EnvironmentStatus::Unavailable,
-                error: Some(error),
-            });
+        let mut state = self
+            .state
+            .lock()
+            .expect("environment registry lock poisoned");
+        let key = EnvironmentKey::wsl(distro_name);
+        if state
+            .sessions
+            .get(&key)
+            .is_none_or(|session| session.generation != generation)
+        {
+            return;
         }
+        state.sessions.remove(&key);
+        let event = state.mark_unavailable(distro_name, error);
+        drop(state);
+        self.publish(event);
     }
 
     fn publish_connect_failure_if_cycle(
@@ -684,26 +679,9 @@ impl WslRuntime {
         {
             return;
         }
-        state.next_generation = state.next_generation.saturating_add(1);
-        let revision = state.next_generation;
-        state.runtime.insert(
-            EnvironmentKey::wsl(distro_name),
-            EnvironmentRuntimeStatus {
-                revision,
-                status: EnvironmentStatus::Unavailable,
-                error: Some(error.clone()),
-            },
-        );
+        let event = state.mark_unavailable(distro_name, error);
         drop(state);
-        self.publish(EnvironmentRuntimeEvent {
-            capability_revision,
-            revision,
-            environment: EnvironmentRef::Wsl {
-                distro_name: distro_name.to_string(),
-            },
-            status: EnvironmentStatus::Unavailable,
-            error: Some(error),
-        });
+        self.publish(event);
     }
 
     fn monitor_worker(
@@ -744,27 +722,9 @@ impl WslRuntime {
             return;
         }
         state.sessions.remove(&key);
-        state.next_generation = state.next_generation.saturating_add(1);
-        let revision = state.next_generation;
-        state.runtime.insert(
-            key,
-            EnvironmentRuntimeStatus {
-                revision,
-                status: EnvironmentStatus::Unavailable,
-                error: Some(error.clone()),
-            },
-        );
-        let capability_revision = state.capability_revision;
+        let event = state.mark_unavailable(distro_name, error);
         drop(state);
-        self.publish(EnvironmentRuntimeEvent {
-            capability_revision,
-            revision,
-            environment: EnvironmentRef::Wsl {
-                distro_name: distro_name.to_string(),
-            },
-            status: EnvironmentStatus::Unavailable,
-            error: Some(error),
-        });
+        self.publish(event);
     }
 
     async fn get_or_connect_using<C, CFut>(

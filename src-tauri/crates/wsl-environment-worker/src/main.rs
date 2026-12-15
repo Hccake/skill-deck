@@ -780,6 +780,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn execute_read<T>(
+    request_id: u64,
+    deadline_ms: u64,
+    phase: &'static str,
+    cancelled: Arc<AtomicBool>,
+    writer: ProtocolWriter,
+    read: impl FnOnce(Arc<AtomicBool>) -> Result<T, RequestError> + Send + 'static,
+) -> Result<(), String>
+where
+    T: serde::Serialize + Send + 'static,
+{
+    let signal = Arc::clone(&cancelled);
+    let task = tokio::task::spawn_blocking(move || read(signal));
+    let result =
+        timeout_result(Duration::from_millis(deadline_ms), task, &cancelled, phase).await?;
+    send_payload_result(request_id, result, cancelled, writer).await
+}
+
 async fn execute_business_request(
     request: QueuedRequest,
     writer: ProtocolWriter,
@@ -814,16 +832,7 @@ async fn execute_business_request(
             let task = tokio::task::spawn_blocking(move || {
                 execute_inspection(intent, || inspection_cancelled.load(Ordering::Acquire))
             });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "inspection",
-                    })
-                }
-            };
+            let result = timeout_result(deadline, task, &cancelled, "inspection").await?;
             let externally_cancelled = request.cancelled.load(Ordering::Acquire)
                 && !matches!(
                     result,
@@ -856,123 +865,85 @@ async fn execute_business_request(
             }
         }
         Message::InspectPaths { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_path_metadata(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "pathMetadata",
-                    })
-                }
-            };
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "pathMetadata",
+                request.cancelled,
+                writer,
+                move |signal| execute_path_metadata(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::CountDirectoryEntries { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_directory_count(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "directoryCount",
-                    })
-                }
-            };
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "directoryCount",
+                request.cancelled,
+                writer,
+                move |signal| execute_directory_count(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::ReadDocuments { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_document_read(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "documentRead",
-                    })
-                }
-            };
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "documentRead",
+                request.cancelled,
+                writer,
+                move |signal| execute_document_read(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::ListChildDirectories { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_directory_list(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "directoryList",
-                    })
-                }
-            };
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "directoryList",
+                request.cancelled,
+                writer,
+                move |signal| execute_directory_list(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::MapPathsToWindows { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_map_windows_paths(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = match tokio::time::timeout(deadline, task).await {
-                Ok(joined) => joined.map_err(|error| error.to_string())?,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    Err(RequestError {
-                        code: "deadlineExceeded",
-                        phase: "pathMapping",
-                    })
-                }
-            };
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "pathMapping",
+                request.cancelled,
+                writer,
+                move |signal| execute_map_windows_paths(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::MapHostPaths { request: intent } => {
             let result = execute_map_host_paths(intent, Arc::clone(&request.cancelled)).await;
             send_payload_result(request_id, result, request.cancelled, writer).await?;
         }
         Message::InspectEntries { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_entry_facts(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = timeout_result(deadline, task, &cancelled, "entryFacts").await?;
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "entryFacts",
+                request.cancelled,
+                writer,
+                move |signal| execute_entry_facts(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::ProjectTargets { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_projection(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = timeout_result(deadline, task, &cancelled, "projection").await?;
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "projection",
+                request.cancelled,
+                writer,
+                move |signal| execute_projection(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::ProbeWriteTargets { request: intent } => {
             let deadline = Duration::from_millis(intent.deadline_millis);
@@ -985,14 +956,15 @@ async fn execute_business_request(
             send_payload_result(request_id, result, request.cancelled, writer).await?;
         }
         Message::BuildManifest { request: intent } => {
-            let deadline = Duration::from_millis(intent.deadline_millis);
-            let cancelled = Arc::clone(&request.cancelled);
-            let operation_cancelled = Arc::clone(&cancelled);
-            let task = tokio::task::spawn_blocking(move || {
-                execute_manifest(intent, || operation_cancelled.load(Ordering::Acquire))
-            });
-            let result = timeout_result(deadline, task, &cancelled, "manifest").await?;
-            send_payload_result(request_id, result, request.cancelled, writer).await?;
+            execute_read(
+                request_id,
+                intent.deadline_millis,
+                "manifest",
+                request.cancelled,
+                writer,
+                move |signal| execute_manifest(intent, || signal.load(Ordering::Acquire)),
+            )
+            .await?;
         }
         Message::AcquireGitSource { request: intent } => {
             let result = {
