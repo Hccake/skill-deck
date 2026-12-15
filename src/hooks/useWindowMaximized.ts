@@ -1,24 +1,26 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
-export function useWindowMaximized(): boolean {
+export function useWindowMaximized(enabled: boolean): boolean {
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
+    if (!enabled) return;
     try {
       const appWindow = getCurrentWebviewWindow();
       let unlisten: (() => void) | undefined;
       let active = true;
 
-      void appWindow.isMaximized().then((max) => {
-        if (active) setIsMaximized(max);
-      }).catch(() => {});
-
-      void appWindow.onResized(() => {
+      let revision = 0;
+      const refresh = () => {
+        const request = ++revision;
         void appWindow.isMaximized().then((max) => {
-          if (active) setIsMaximized(max);
+          if (active && request === revision) setIsMaximized(max);
         }).catch(() => {});
-      }).then((stop) => {
+      };
+
+      refresh();
+      void appWindow.onResized(refresh).then((stop) => {
         if (active) unlisten = stop;
         else stop();
       }).catch(() => {});
@@ -30,7 +32,7 @@ export function useWindowMaximized(): boolean {
     } catch {
       return;
     }
-  }, []);
+  }, [enabled]);
 
   return isMaximized;
 }

@@ -30,8 +30,8 @@ function ContentFallback() {
 }
 
 export default function MainLayout() {
-  const isMaximized = useWindowMaximized();
   const windows = isWindows();
+  const isMaximized = useWindowMaximized(windows);
   const refreshWorkspace = useSkillsDataStore((state) => state.refreshWorkspace);
   const environment = useWorkspaceContextStore((state) => state.selectedContext.environment);
   const transitionActive = useWorkspaceContextStore(selectWorkspaceTransitionActive);
@@ -77,8 +77,8 @@ export default function MainLayout() {
           className="pointer-events-none fixed inset-0 z-40 border border-black/15 dark:border-white/12"
         />
       )}
-      {windows && <WindowResizeBorders />}
-      <Header />
+      {windows && <WindowResizeBorders isMaximized={isMaximized} />}
+      <Header isMaximized={isMaximized} />
       <InstallWizardSessionGate>
         <main className="flex flex-1 flex-col overflow-hidden">
           <Suspense fallback={<ContentFallback />}>

@@ -27,7 +27,7 @@ describe('WindowResizeBorders', () => {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     );
 
-    render(<WindowResizeBorders />);
+    render(<WindowResizeBorders isMaximized={false} />);
 
     expect(screen.getByTestId('resize-north')).toBeTruthy();
     expect(screen.getByTestId('resize-south')).toBeTruthy();
@@ -47,7 +47,7 @@ describe('WindowResizeBorders', () => {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     );
 
-    render(<WindowResizeBorders />);
+    render(<WindowResizeBorders isMaximized={false} />);
 
     const northHandle = screen.getByTestId('resize-north');
     fireEvent.mouseDown(northHandle, { button: 0 });
@@ -66,7 +66,7 @@ describe('WindowResizeBorders', () => {
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
     );
 
-    const { container } = render(<WindowResizeBorders />);
+    const { container } = render(<WindowResizeBorders isMaximized={false} />);
     expect(container.firstChild).toBeNull();
 
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(originalUserAgent);
@@ -78,7 +78,7 @@ describe('WindowResizeBorders', () => {
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)',
     );
 
-    const { container } = render(<WindowResizeBorders />);
+    const { container } = render(<WindowResizeBorders isMaximized={false} />);
     expect(container.firstChild).toBeNull();
 
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(originalUserAgent);
@@ -89,10 +89,10 @@ describe('WindowResizeBorders', () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     );
-    mockAppWindow.isMaximized.mockResolvedValue(true);
 
-    const { container } = render(<WindowResizeBorders />);
+    const { container } = render(<WindowResizeBorders isMaximized />);
 
+    expect(mockAppWindow.onResized).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(container.firstChild).toBeNull();
     });

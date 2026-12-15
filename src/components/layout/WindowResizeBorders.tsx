@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { isWindows } from '@/lib/platform';
-import { useWindowMaximized } from '@/hooks/useWindowMaximized';
 
 type ResizeDirection =
   | 'North'
@@ -13,9 +12,8 @@ type ResizeDirection =
   | 'SouthEast'
   | 'SouthWest';
 
-export function WindowResizeBorders() {
+export function WindowResizeBorders({ isMaximized }: { isMaximized: boolean }) {
   const windows = isWindows();
-  const isMaximized = useWindowMaximized();
 
   const appWindow = useMemo(() => {
     try {

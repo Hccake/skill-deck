@@ -44,7 +44,7 @@ const NAV_ITEMS = [
   { to: '/settings', label: 'nav.settings', icon: Settings },
 ];
 
-export function Header() {
+export function Header({ isMaximized }: { isMaximized: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { pathname } = useLocation();
@@ -213,7 +213,7 @@ export function Header() {
               aria-hidden="true"
               className="pointer-events-none mx-1.5 h-4 w-px shrink-0 bg-border/70"
             />
-            <WindowControls />
+            <WindowControls isMaximized={isMaximized} />
           </>
         )}
       </div>

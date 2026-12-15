@@ -39,7 +39,7 @@ describe('WindowControls', () => {
   });
 
   it('renders minimize, maximize, and close buttons', () => {
-    render(<WindowControls />);
+    render(<WindowControls isMaximized={false} />);
 
     expect(screen.getByRole('button', { name: '最小化' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '最大化' })).toBeTruthy();
@@ -47,7 +47,7 @@ describe('WindowControls', () => {
   });
 
   it('calls appWindow.minimize when minimize button is clicked', () => {
-    render(<WindowControls />);
+    render(<WindowControls isMaximized={false} />);
     const minimizeBtn = screen.getByRole('button', { name: '最小化' });
 
     fireEvent.click(minimizeBtn);
@@ -55,7 +55,7 @@ describe('WindowControls', () => {
   });
 
   it('calls appWindow.toggleMaximize when maximize button is clicked', () => {
-    render(<WindowControls />);
+    render(<WindowControls isMaximized={false} />);
     const maximizeBtn = screen.getByRole('button', { name: '最大化' });
 
     fireEvent.click(maximizeBtn);
@@ -63,9 +63,9 @@ describe('WindowControls', () => {
   });
 
   it('updates label to restore when window is maximized', async () => {
-    mockAppWindow.isMaximized.mockResolvedValue(true);
-    render(<WindowControls />);
+    render(<WindowControls isMaximized />);
 
+    expect(mockAppWindow.onResized).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '还原' })).toBeTruthy();
     });
@@ -75,7 +75,7 @@ describe('WindowControls', () => {
     const mockRequestAction = vi.fn().mockResolvedValue(undefined);
     render(
       <WindowLifecycleContext.Provider value={{ requestAction: mockRequestAction }}>
-        <WindowControls />
+        <WindowControls isMaximized={false} />
       </WindowLifecycleContext.Provider>,
     );
 
@@ -89,7 +89,7 @@ describe('WindowControls', () => {
   it('falls back to appWindow.close when window lifecycle is not available', () => {
     render(
       <WindowLifecycleContext.Provider value={null}>
-        <WindowControls />
+        <WindowControls isMaximized={false} />
       </WindowLifecycleContext.Provider>,
     );
 

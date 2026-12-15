@@ -39,7 +39,7 @@ describe('Header', () => {
   });
 
   it('exposes the four primary destinations and application title', () => {
-    render(<MemoryRouter><Header /></MemoryRouter>);
+    render(<MemoryRouter><Header isMaximized={false} /></MemoryRouter>);
 
     const destinations = [
       ['nav.skills', '/'],
@@ -63,14 +63,14 @@ describe('Header', () => {
   ])('uses the expected window controls on %s', (_platform, userAgent, customControls) => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
 
-    render(<MemoryRouter><Header /></MemoryRouter>);
+    render(<MemoryRouter><Header isMaximized={false} /></MemoryRouter>);
 
     expect(screen.queryByTestId('window-controls') !== null).toBe(customControls);
     expect(screen.queryByTestId('header-window-divider') !== null).toBe(customControls);
   });
 
   it('aligns language switcher typography and surface tone with tool buttons', () => {
-    render(<MemoryRouter><Header /></MemoryRouter>);
+    render(<MemoryRouter><Header isMaximized={false} /></MemoryRouter>);
 
     const localeButton = screen.getByRole('button', { name: 'EN' });
     const themeButton = screen.getByRole('button', { name: 'theme.switchToDark' });
@@ -82,7 +82,7 @@ describe('Header', () => {
   });
 
   it('keeps navigation gaps draggable and excludes interactive controls', () => {
-    const { container } = render(<MemoryRouter><Header /></MemoryRouter>);
+    const { container } = render(<MemoryRouter><Header isMaximized={false} /></MemoryRouter>);
 
     expect(screen.getByRole('banner').hasAttribute('data-tauri-drag-region')).toBe(true);
     expect(['', 'true']).toContain(screen.getByRole('navigation').getAttribute('data-tauri-drag-region'));

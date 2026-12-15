@@ -3,13 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { Minus, X } from 'lucide-react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useOptionalWindowLifecycle } from '@/lifecycle/useWindowLifecycle';
-import { useWindowMaximized } from '@/hooks/useWindowMaximized';
 import { cn } from '@/lib/utils';
 
-export function WindowControls({ className }: { className?: string }) {
+export function WindowControls({ className, isMaximized }: { className?: string; isMaximized: boolean }) {
   const { t } = useTranslation();
   const lifecycle = useOptionalWindowLifecycle();
-  const isMaximized = useWindowMaximized();
 
   const appWindow = useMemo(() => {
     try {

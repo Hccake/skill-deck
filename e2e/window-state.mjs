@@ -146,6 +146,10 @@ export async function verifyWindowState(binary, run, port) {
     sameBounds(await geometry('close-cancelled-with-draft'), normal);
     await browser.maximizeWindow();
     await browser.waitUntil(() => invoke('plugin:window|is_maximized', { label: 'main' }));
+    if (process.platform === 'win32') {
+      await browser.$('header button[aria-label="Restore"]').waitForDisplayed();
+      await browser.$('[data-testid="window-resize-borders"]').waitForExist({ reverse: true });
+    }
     await geometry('chosen-maximized');
     await stop();
 
@@ -154,6 +158,10 @@ export async function verifyWindowState(binary, run, port) {
     assert.equal(maximized.maximized, true);
     await invoke('plugin:window|toggle_maximize', { label: 'main' });
     await browser.waitUntil(async () => !(await invoke('plugin:window|is_maximized', { label: 'main' })));
+    if (process.platform === 'win32') {
+      await browser.$('header button[aria-label="Maximize"]').waitForDisplayed();
+      await browser.$('[data-testid="window-resize-borders"]').waitForExist();
+    }
     sameBounds(await geometry('restored-normal-after-maximize'), normal);
     if (process.platform === 'win32') {
       await invoke('plugin:window|minimize', { label: 'main' });
