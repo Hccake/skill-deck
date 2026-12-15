@@ -80,13 +80,22 @@ describe('AboutTab updater actions', () => {
     expect(cliLink.querySelector('div')?.className).toContain('shrink-0');
   });
 
+  it.each([null, 'available', 'failed'] as const)('does not claim the app is current for a %s result', (lastCheckResult) => {
+    useUpdaterStore.setState({ lastCheckResult, lastCheckTime: Date.now() - 120_000 });
+    render(<AboutTab />);
+    expect(screen.queryByText('settings.update.upToDate')).toBeNull();
+    expect(screen.getByText(/settings.update.lastChecked/)).toBeTruthy();
+  });
+
   it('displays relative last checked time when up to date', () => {
     useUpdaterStore.setState({
       status: 'idle',
       lastCheckTime: Date.now() - 120_000,
+      lastCheckResult: 'upToDate',
     });
 
     render(<AboutTab />);
+    expect(screen.getByText('settings.update.upToDate')).toBeTruthy();
 
     expect(screen.getByText(/settings\.update\.lastChecked/)).toBeTruthy();
   });

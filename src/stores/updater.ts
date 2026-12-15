@@ -9,8 +9,7 @@ import { toAppError } from '@/utils/to-app-error';
 import type { AppError, ApplicationUpdateProgress } from '@/bindings';
 import { isBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 
-const LAST_CHECK_KEY = 'updater_last_check';
-const LAST_CHECK_ERROR_KEY = 'updater_last_check_error';
+const LAST_CHECK_KEY = 'updater_last_check_v2';
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const ERROR_RETRY_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
@@ -25,6 +24,7 @@ type UpdateStatus =
   | 'error';
 type FailedOperation = 'check' | 'install';
 type CheckOrigin = 'auto' | 'manual';
+type CheckResult = 'upToDate' | 'available' | 'failed';
 
 interface CheckForUpdateOptions {
   silent?: boolean;
@@ -40,6 +40,7 @@ interface UpdaterState {
   totalBytes: number | null;
   error: AppError | null;
   lastCheckTime: number | null;
+  lastCheckResult: CheckResult | null;
   lastCheckOrigin: CheckOrigin | null;
   dialogVisible: boolean;
   failedOperation: FailedOperation | null;
@@ -52,23 +53,32 @@ interface UpdaterState {
   shouldAutoCheck: () => boolean;
 }
 
-function readLastCheckTime(): number | null {
+function readLastCheck(): Pick<UpdaterState, 'lastCheckTime' | 'lastCheckResult'> {
   try {
     const stored = localStorage.getItem(LAST_CHECK_KEY);
-    return stored ? parseInt(stored, 10) : null;
+    const { time, result } = stored ? JSON.parse(stored) : {
+      time: Number(localStorage.getItem('updater_last_check')),
+      result: localStorage.getItem('updater_last_check_error') === 'true' ? 'failed' : null,
+    };
+    if (Number.isSafeInteger(time) && time > 0 && time <= Date.now()) {
+      return {
+        lastCheckTime: time,
+        lastCheckResult: result === 'upToDate' || result === 'available' || result === 'failed' ? result : null,
+      };
+    }
   } catch {
-    return null;
+    // 无法读取上次结果时，启动后重新检查。
   }
+  return { lastCheckTime: null, lastCheckResult: null };
 }
 
-function saveCheckTime(now: number, failed: boolean) {
+function saveCheck(time: number, result: CheckResult) {
   try {
-    localStorage.setItem(LAST_CHECK_KEY, String(now));
-    if (failed) localStorage.setItem(LAST_CHECK_ERROR_KEY, 'true');
-    else localStorage.removeItem(LAST_CHECK_ERROR_KEY);
+    localStorage.setItem(LAST_CHECK_KEY, JSON.stringify({ time, result }));
   } catch {
-    // 本地存储只影响下次启动时的检查间隔。
+    // 本地存储不可用时，当前窗口仍可使用本次检查结果。
   }
+  return { lastCheckTime: time, lastCheckResult: result };
 }
 
 export const useUpdaterStore = create<UpdaterState>((set, get) => ({
@@ -80,21 +90,16 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   downloadedBytes: 0,
   totalBytes: null,
   error: null,
-  lastCheckTime: readLastCheckTime(),
+  ...readLastCheck(),
   lastCheckOrigin: null,
   dialogVisible: false,
   failedOperation: null,
 
   shouldAutoCheck: () => {
-    const { lastCheckTime } = get();
-    if (!lastCheckTime) return true;
-    try {
-      const interval = localStorage.getItem(LAST_CHECK_ERROR_KEY) === 'true'
-        ? ERROR_RETRY_INTERVAL_MS : CHECK_INTERVAL_MS;
-      return Date.now() - lastCheckTime > interval;
-    } catch {
-      return true;
-    }
+    const { lastCheckTime, lastCheckResult } = get();
+    if (!lastCheckTime || !lastCheckResult || lastCheckResult === 'available') return true;
+    const interval = lastCheckResult === 'failed' ? ERROR_RETRY_INTERVAL_MS : CHECK_INTERVAL_MS;
+    return Date.now() - lastCheckTime >= interval;
   },
 
   checkForUpdate: async (options) => {
@@ -110,14 +115,13 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
     try {
       const update = await checkApplicationUpdate();
       const now = Date.now();
-      saveCheckTime(now, false);
       if (!update) {
         set({
           status: 'idle',
           newVersion: null,
           releaseNotes: null,
           publishedAtEpochMs: null,
-          lastCheckTime: now,
+          ...saveCheck(now, 'upToDate'),
           lastCheckOrigin: origin,
           dialogVisible: false,
           failedOperation: null,
@@ -129,17 +133,16 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
         newVersion: update.version,
         releaseNotes: update.body,
         publishedAtEpochMs: update.publishedAtEpochMs ?? null,
-        lastCheckTime: now,
+        ...saveCheck(now, 'available'),
         lastCheckOrigin: origin,
         dialogVisible: !silent,
         failedOperation: null,
       });
     } catch (error) {
       const now = Date.now();
-      saveCheckTime(now, true);
       set({
         status: 'error',
-        lastCheckTime: now,
+        ...saveCheck(now, 'failed'),
         lastCheckOrigin: origin,
         error: toAppError(error),
         dialogVisible: get().dialogVisible,

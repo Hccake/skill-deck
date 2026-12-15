@@ -30,6 +30,7 @@ export function AboutTab() {
     totalBytes,
     failedOperation,
     lastCheckTime,
+    lastCheckResult,
     checkForUpdate,
     showDialog,
   } = useUpdaterStore();
@@ -227,14 +228,14 @@ export function AboutTab() {
                   <span className="text-destructive">{t('settings.update.checkError')}</span>
                 ) : lastCheckTime ? (
                   <>
-                    <Check className="h-3 w-3 text-emerald-500" />
-                    <span>{t('settings.update.upToDate', '已是最新版')}</span>
-                    {lastCheckedText ? (
+                    {lastCheckResult === 'upToDate' ? (
                       <>
-                        <span className="opacity-40">&middot;</span>
-                        <span>{lastCheckedText}</span>
+                        <Check className="h-3 w-3 text-emerald-500" />
+                        <span>{t('settings.update.upToDate', '已是最新版')}</span>
+                        {lastCheckedText ? <span className="opacity-40">&middot;</span> : null}
                       </>
                     ) : null}
+                    {lastCheckedText ? <span>{lastCheckedText}</span> : null}
                   </>
                 ) : (
                   t('settings.update.neverChecked', '检查以获取最新版本')

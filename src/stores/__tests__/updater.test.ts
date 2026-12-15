@@ -35,7 +35,7 @@ describe('useUpdaterStore', () => {
   });
 
   it.each([
-    ['available', 'setItem'], ['idle', 'removeItem'], ['error', 'setItem'],
+    ['available', 'setItem'], ['idle', 'setItem'], ['error', 'setItem'],
   ] as const)('finishes in %s when storage %s fails', async (status, method) => {
     const storage = vi.spyOn(Storage.prototype, method).mockImplementation(() => {
       throw new DOMException('Storage unavailable', 'QuotaExceededError');
@@ -182,11 +182,32 @@ describe('useUpdaterStore', () => {
     expect(useUpdaterStore.getState()).toMatchObject({ status: 'ready', dialogVisible: true });
   });
 
-  it('keeps the existing auto-check retry intervals', () => {
-    expect(useUpdaterStore.getState().shouldAutoCheck()).toBe(true);
-    const now = Date.now();
-    useUpdaterStore.setState({ lastCheckTime: now });
-    expect(useUpdaterStore.getState().shouldAutoCheck()).toBe(false);
+  it.each(['available', 'failed', 'upToDate'] as const)('restores the %s check outcome after restart', async (outcome) => {
+    if (outcome === 'failed') mocks.check.mockRejectedValueOnce(new Error('offline'));
+    else mocks.check.mockResolvedValueOnce(outcome === 'available' ? { version: '2.0.0', body: 'notes' } : null);
+    await useUpdaterStore.getState().checkForUpdate({ silent: true });
+    useUpdaterStore.getState().dismiss();
+    vi.resetModules();
+    const restarted = (await import('../updater')).useUpdaterStore.getState();
+    expect(restarted.shouldAutoCheck()).toBe(outcome === 'available');
+    expect(restarted.lastCheckResult).toBe(outcome);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      now.mockReturnValue(restarted.lastCheckTime! + 5 * 60 * 60 * 1000);
+      expect(restarted.shouldAutoCheck()).toBe(outcome !== 'upToDate');
+      now.mockReturnValue(restarted.lastCheckTime! + 25 * 60 * 60 * 1000);
+      expect(restarted.shouldAutoCheck()).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('rechecks when only a legacy timestamp is available', async () => {
+    localStorage.setItem('updater_last_check', String(Date.now()));
+    vi.resetModules();
+    const restarted = (await import('../updater')).useUpdaterStore.getState();
+    expect(restarted.shouldAutoCheck()).toBe(true);
+    expect(restarted.lastCheckResult).toBeNull();
   });
 
   it('retries a failed check even when an older install version is still retained', async () => {
