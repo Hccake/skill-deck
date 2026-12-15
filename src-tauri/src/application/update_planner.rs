@@ -2044,6 +2044,38 @@ mod tests {
     }
 
     #[test]
+    fn download_preview_requires_an_explicit_maintenance_url() {
+        for schema in [LockSchema::Global, LockSchema::Project] {
+            let mut record = json!({
+                "sourceType": "download", "source": "https://example.org/show.zip",
+                "skillPath": "demo/SKILL.md", "computedHash": "b".repeat(64),
+                "skillFolderHash": "a".repeat(64)
+            });
+            for invalid in [
+                None,
+                Some(""),
+                Some("https://example.org/a.zip?key=temporary"),
+            ] {
+                if let Some(url) = invalid {
+                    record["sourceUrl"] = json!(url);
+                }
+                assert!(
+                    locked_skill("demo", "demo", schema, &record).is_err(),
+                    "{schema:?} {invalid:?}"
+                );
+            }
+            record["sourceUrl"] = json!("https://example.org/download.zip");
+            let skill = locked_skill("demo", "demo", schema, &record).unwrap();
+            assert_eq!(
+                skill.metadata().source_url.as_deref(),
+                Some("https://example.org/download.zip")
+            );
+            assert!(skill.capability().can_run_update);
+            assert!(!skill.capability().can_check_automatically);
+        }
+    }
+
+    #[test]
     fn eve_adapter_roots_distinguish_legacy_missing_targets_from_explicit_empty_targets() {
         let temp = tempdir().unwrap();
         let runtime = eve_runtime(temp.path().join("project").to_string_lossy().as_ref());

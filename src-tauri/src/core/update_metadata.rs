@@ -183,7 +183,7 @@ pub fn recover_source_url(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            if source.is_empty() {
+            if source.is_empty() || source_type == "download" {
                 None
             } else if source_type == "github" {
                 Some(format!("https://github.com/{}", source))
