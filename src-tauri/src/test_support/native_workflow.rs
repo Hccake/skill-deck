@@ -2417,6 +2417,10 @@ mod update_lifecycle {
 
     impl UpdateLifecycleFixture {
         async fn new(skill_names: [&str; 2]) -> Self {
+            Self::with_remote(FileBareSkillRepo::new(&skill_names)).await
+        }
+
+        async fn with_remote(remote: FileBareSkillRepo) -> Self {
             let root = tempfile::tempdir().expect("lifecycle fixture tempdir");
             let project_path = root.path().join("project");
             let projects_path = root.path().join("state/projects.json");
@@ -2472,7 +2476,6 @@ mod update_lifecycle {
             ));
             let snapshots = Arc::new(SourceSnapshotReuseIndex::default());
             let detector_calls = Arc::new(AtomicUsize::new(0));
-            let remote = FileBareSkillRepo::new(&skill_names);
             let git_transport = Arc::new(CountingGitTransport::for_repo(&remote));
             let detector = Arc::new(CountingDetector {
                 inner: RuntimeSourceEvidenceDetector::with_git_transport(
@@ -3133,8 +3136,19 @@ mod update_lifecycle {
     #[tokio::test]
     #[ignore = "requires Node and pinned skills@1.10.0; run this filter with --ignored"]
     async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records() {
-        for eve in [false, true] {
-            let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        for (url, eve) in [
+            ("https://git-fixture.invalid/skill-deck/remote.git", false),
+            ("https://git-fixture.invalid/skill-deck/remote.git", true),
+            ("https://gitlab.com/skill-deck/remote.git", false),
+            ("git@github.com:skill-deck/remote.git", false),
+            ("git@gitlab.com:skill-deck/remote.git", false),
+            (
+                "https://gitlab.example.invalid/skill-deck/remote.git",
+                false,
+            ),
+        ] {
+            let remote = FileBareSkillRepo::new(&["alpha", "beta"]).with_public_url(url);
+            let fixture = UpdateLifecycleFixture::with_remote(remote).await;
             if eve {
                 fs::create_dir_all(fixture.project_path.join("agent/subagents/research")).unwrap();
                 write_json(
@@ -3215,6 +3229,12 @@ mod update_lifecycle {
                 .unwrap();
             assert_eq!(result.outcome, UpdateOutcome::Succeeded, "{result:#?}");
             let updated = read_json(&path).unwrap();
+            for field in ["source", "sourceType", "sourceUrl"] {
+                assert_eq!(
+                    updated["skills"]["alpha"][field], initial["skills"]["alpha"][field],
+                    "{url}: {field}"
+                );
+            }
             assert_eq!(updated["skills"]["alpha"]["commit"], next);
             assert_eq!(
                 updated["skills"]["alpha"]["computedHash"],

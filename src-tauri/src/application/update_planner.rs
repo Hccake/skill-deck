@@ -22,7 +22,7 @@ use crate::application::mutation::planning::{
 };
 use crate::application::mutation::result::OperationErrorCode;
 use crate::application::payload_session::{
-    AcquiredPayloadHandle, PayloadSessionManager, PinnedPayloadLease,
+    AcquiredPayloadHandle, PayloadPlanningMetadata, PayloadSessionManager, PinnedPayloadLease,
 };
 use crate::application::planning_facts::{ScopePlanningSnapshot, ScopePlanningSnapshotSource};
 use crate::application::skill_changes::ValidatedSkillPayload;
@@ -1072,13 +1072,57 @@ fn build_unit(
     })
 }
 
+/// CLI 保存的来源类型决定记录使用的摘要算法。获取时识别出的托管平台只用于访问仓库。
+fn tracked_git_metadata(
+    saved: &NormalizedUpdateMetadata,
+    fetched: &PayloadPlanningMetadata,
+    commit: &str,
+) -> Result<PayloadPlanningMetadata, AppError> {
+    let identity = crate::core::SourceIdentity::from_metadata(saved)?;
+    let requested = identity.acquisition();
+    let (reference, kind) = identity.reference_display();
+    if fetched.source_url.as_deref() != Some(requested.source())
+        || (saved.source != fetched.source && saved.source != requested.source())
+        || !matches!(fetched.source_type.as_str(), "git" | "github" | "gitlab")
+        || fetched.ref_name.as_deref().unwrap_or_default() != reference
+        || (kind.is_some() && kind != fetched.ref_kind)
+        || (fetched.ref_kind == Some(crate::models::GitRefKind::Commit)
+            && !reference.eq_ignore_ascii_case(commit))
+    {
+        return Err(AppError::StalePayload);
+    }
+
+    let mut metadata = fetched.clone();
+    metadata.source.clone_from(&saved.source);
+    metadata.source_type.clone_from(&saved.source_type);
+    if metadata.source_type != "github" {
+        metadata.upstream_revision = None;
+    }
+    Ok(metadata)
+}
+
 fn lock_mutation(
     facts: &ScopePlanningSnapshot,
     locked: &LockedUpdateSkill,
     payload: &PinnedPayloadLease,
     now: String,
 ) -> Result<PreparedLockMutation, AppError> {
-    let metadata = payload.planning_metadata();
+    let tracked = if locked.metadata.record_context.tracked_commit.is_some() {
+        let commit = payload
+            .git_commit
+            .as_deref()
+            .filter(|id| environment_engine::git_ref::is_full_commit(id))
+            .ok_or(AppError::StalePayload)?;
+        Some((
+            tracked_git_metadata(&locked.metadata, payload.planning_metadata(), commit)?,
+            commit,
+        ))
+    } else {
+        None
+    };
+    let metadata = tracked
+        .as_ref()
+        .map_or(payload.planning_metadata(), |(metadata, _)| metadata);
     let mut replacement = crate::application::collection_records::encode_installation_record(
         facts,
         metadata,
@@ -1099,17 +1143,7 @@ fn lock_mutation(
             replacement["via"] = via.clone();
         }
     }
-    if locked.metadata.record_context.tracked_commit.is_some() {
-        let commit = payload
-            .git_commit
-            .as_deref()
-            .filter(|id| environment_engine::git_ref::is_full_commit(id))
-            .ok_or(AppError::StalePayload)?;
-        if metadata.source != locked.metadata.source
-            || metadata.source_type != locked.metadata.source_type
-        {
-            return Err(AppError::StalePayload);
-        }
+    if let Some((_, commit)) = tracked {
         replacement["commit"] = json!(commit);
     }
     if let Some(mode) = facts
@@ -1954,6 +1988,47 @@ mod tests {
                 .join("agent/subagents/research-team/skills")
                 .to_string_lossy()
         );
+    }
+
+    #[test]
+    fn tracked_git_update_preserves_content_hash_and_rejects_other_checkouts() {
+        use crate::models::GitRefKind;
+        let url = "git@github.com:team/tools.git";
+        let record = json!({
+            "source":url, "sourceUrl":url, "sourceType":"git", "commit":"a".repeat(40),
+            "ref":"main", "skillPath":"demo/SKILL.md", "skillFolderHash":"b".repeat(64)
+        });
+        let saved = locked_skill("demo", "demo", LockSchema::Global, &record).unwrap();
+        let mut fetched = PayloadPlanningMetadata {
+            source: url.into(),
+            source_type: "github".into(),
+            source_url: Some(url.into()),
+            skill_name: "demo".into(),
+            install_dir_name: "demo".into(),
+            ref_name: Some("main".into()),
+            ref_kind: Some(GitRefKind::Branch),
+            skill_path: "moved/demo".into(),
+            plugin_name: None,
+            computed_hash: "legacy".into(),
+            portable_hash: "c".repeat(64),
+            upstream_revision: Some("d".repeat(40)),
+            well_known: None,
+        };
+        let commit = "e".repeat(40);
+        let result = tracked_git_metadata(&saved.metadata, &fetched, &commit).unwrap();
+        assert_eq!(result.global_skill_folder_hash(), fetched.portable_hash);
+        assert_eq!(result.source_type, "git");
+        assert_eq!(result.skill_path, "moved/demo");
+        for other in [
+            "git@github.com:team/other.git",
+            "https://github.com/team/tools.git",
+        ] {
+            fetched.source_url = Some(other.into());
+            assert!(tracked_git_metadata(&saved.metadata, &fetched, &commit).is_err());
+        }
+        fetched.source_url = Some(url.into());
+        fetched.ref_name = Some("other".into());
+        assert!(tracked_git_metadata(&saved.metadata, &fetched, &commit).is_err());
     }
 
     #[test]

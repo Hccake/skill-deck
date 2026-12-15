@@ -237,6 +237,7 @@ pub(crate) struct BareSkillRepo {
     _root: TempDir,
     pub(crate) work: PathBuf,
     remote: PathBuf,
+    public_url: String,
     revision: AtomicUsize,
 }
 
@@ -279,12 +280,18 @@ impl BareSkillRepo {
             _root: root,
             work,
             remote,
+            public_url: "https://git-fixture.invalid/skill-deck/remote.git".into(),
             revision: AtomicUsize::new(1),
         }
     }
 
+    pub(crate) fn with_public_url(mut self, url: &str) -> Self {
+        self.public_url = url.into();
+        self
+    }
+
     pub(crate) fn source(&self) -> String {
-        "https://git-fixture.invalid/skill-deck/remote.git".to_string()
+        self.public_url.clone()
     }
 
     pub(crate) fn local_source(&self) -> String {
