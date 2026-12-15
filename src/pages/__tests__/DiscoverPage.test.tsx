@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
       loading: boolean;
       error: string | null;
       requestId: number;
+      loadedAt?: number;
     }>,
     refreshContext: vi.fn().mockResolvedValue(undefined),
   },
@@ -51,8 +52,12 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('@/stores/skills-data', () => ({
-  useSkillsDataStore: (selector: (state: typeof mocks.skillsDataState) => unknown) => selector(mocks.skillsDataState),
+vi.mock('@/stores/skills-data', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/stores/skills-data')>(),
+  useSkillsDataStore: Object.assign(
+    (selector: (state: typeof mocks.skillsDataState) => unknown) => selector(mocks.skillsDataState),
+    { getState: () => mocks.skillsDataState },
+  ),
 }));
 
 vi.mock('@/stores/skill-dialog', () => ({
@@ -215,6 +220,39 @@ describe('DiscoverPage', () => {
     mocks.resizable.apply.mockClear();
     mocks.resizable.groups.length = 0;
     mocks.resizable.panels.length = 0;
+  });
+
+  it('refreshes only new, stale or failed locations when the project catalog changes', () => {
+    const projects = Array.from({ length: 10 }, (_, index) => ({
+      binding: { id: String(index), nativePath: '/project/' + index },
+    }));
+    mocks.projectState.projectsByEnvironment.native = projects;
+    const { snapshots, refreshContext } = mocks.skillsDataState;
+    const page = render(<DiscoverPage />);
+    expect(refreshContext).toHaveBeenCalledTimes(11);
+    const fresh = { ...snapshots['native/global'], loadedAt: Date.now() };
+    snapshots['native/global'] = fresh;
+    for (const project of projects) snapshots['native/project:' + project.binding.id] = fresh;
+
+    refreshContext.mockClear();
+    mocks.projectState.projectsByEnvironment.native = structuredClone(projects);
+    page.rerender(<DiscoverPage />);
+    expect(refreshContext).not.toHaveBeenCalled();
+    mocks.projectState.projectsByEnvironment.native = [...projects, { binding: { id: 'new', nativePath: '/new' } }];
+    page.rerender(<DiscoverPage />);
+    expect(refreshContext).toHaveBeenCalledExactlyOnceWith({
+      environment: { kind: 'native' }, scope: { scope: 'project', project_id: 'new' },
+    });
+
+    refreshContext.mockClear();
+    snapshots['native/global'] = { ...fresh, loadedAt: Date.now() - 60_000 };
+    snapshots['native/project:0'] = { ...fresh, error: 'read failed' };
+    snapshots['native/project:1'] = { ...fresh, loading: true, loadedAt: undefined };
+    mocks.projectState.projectsByEnvironment.native = projects;
+    page.rerender(<DiscoverPage />);
+    expect(refreshContext.mock.calls.map(([context]) => context.scope)).toEqual([
+      { scope: 'global' }, { scope: 'project', project_id: '0' },
+    ]);
   });
 
   it('refreshes context-keyed install locations for the committed environment', () => {

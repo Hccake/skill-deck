@@ -109,6 +109,18 @@ describe('LibraryWorkspace', () => {
     }));
   });
 
+  it('loads only the requested library and keeps that selection for an invalid link', async () => {
+    api.listSkillLibraries.mockResolvedValue(threeLibraryCatalog);
+    api.getSkillLibrary.mockImplementation(async (_environment, id) => detailFor(id));
+    const workspace = createLibraryWorkspace();
+    for (const preferredLibraryId of ['lib-c', 'missing']) {
+      api.getSkillLibrary.mockClear();
+      const snapshot = succeeded(await workspace.execute({ kind: 'load', environment, preferredLibraryId }));
+      expect(snapshot.selectedLibraryId).toBe('lib-c');
+      expect(api.getSkillLibrary).toHaveBeenCalledExactlyOnceWith(environment, 'lib-c');
+    }
+  });
+
   it('creates and selects a Library through one workspace command', async () => {
     const workspace = createLibraryWorkspace();
 

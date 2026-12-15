@@ -280,30 +280,17 @@ export function LibraryPage() {
       && workspace.selectedLibraryId === requestedLibraryId
     ) return undefined;
     let ignored = false;
-    void workspace.execute({ kind: 'load' }).then(async (result) => {
-      if (result.status !== 'succeeded') return;
-      let loaded = result.snapshot;
-      if (
-        !ignored
-        && requestedLibraryId
-        && loaded.catalog?.libraries.some((library) => library.id === requestedLibraryId)
-        && loaded.selectedLibraryId !== requestedLibraryId
-      ) {
-        const selected = await workspace.execute({ kind: 'select', libraryId: requestedLibraryId });
-        if (selected.status === 'succeeded') loaded = selected.snapshot;
-      }
-      if (!ignored) {
-        const selectedLibraryId = loaded.selectedLibraryId ?? null;
-        const committedKey = `${environmentKey(environment)}:${selectedLibraryId ?? ''}`;
-        committedRouteKeyRef.current = committedKey;
-        if (requestedLibraryId !== selectedLibraryId) {
-          setSearchParams((current) => {
-            const next = new URLSearchParams(current);
-            if (selectedLibraryId) next.set('library', selectedLibraryId);
-            else next.delete('library');
-            return next;
-          }, { replace: true });
-        }
+    void workspace.execute({ kind: 'load', preferredLibraryId: requestedLibraryId }).then((result) => {
+      if (ignored || result.status !== 'succeeded') return;
+      const selectedLibraryId = result.snapshot.selectedLibraryId ?? null;
+      committedRouteKeyRef.current = `${environmentKey(environment)}:${selectedLibraryId ?? ''}`;
+      if (requestedLibraryId !== selectedLibraryId) {
+        setSearchParams((current) => {
+          const next = new URLSearchParams(current);
+          if (selectedLibraryId) next.set('library', selectedLibraryId);
+          else next.delete('library');
+          return next;
+        }, { replace: true });
       }
     });
     return () => { ignored = true; };

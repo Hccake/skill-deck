@@ -5,7 +5,7 @@ import { useLayoutStore } from '@/stores/layout';
 import { SKILLS_LIST_MIN_WIDTH, SKILL_DETAIL_MIN_WIDTH } from '@/lib/skills-layout';
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
-import { useSkillsDataStore, type ContextSkillSnapshot } from '@/stores/skills-data';
+import { canReuseSkillSnapshot, useSkillsDataStore, type ContextSkillSnapshot } from '@/stores/skills-data';
 import { useWorkspaceContextStore } from '@/stores/workspace-context';
 import { contextKey, globalContext } from '@/lib/context';
 import { useProjectWorkspace } from '@/hooks/useProjectWorkspace';
@@ -101,11 +101,18 @@ export function DiscoverPage() {
   const [activeTab, setActiveTab] = useState<DiscoverTab>('popular');
   const [selectedSkill, setSelectedSkill] = useState<DiscoverSkillSummary | null>(() => getReadingReturn()?.discoverSkill ?? null);
 
+  const previousLocations = useRef(new Set<string>());
   useEffect(() => {
-    void Promise.all([
-      refreshContext(globalSkillContext),
-      ...projectContexts.map((context) => refreshContext(context)),
-    ]);
+    // 首次进入和新增位置需要刷新。项目目录重新发布时，复用仍有效的读取结果。
+    const locations = new Set<string>();
+    for (const context of [globalSkillContext, ...projectContexts]) {
+      const key = contextKey(context);
+      locations.add(key);
+      const snapshot = useSkillsDataStore.getState().snapshots[key];
+      if (snapshot?.loading || (previousLocations.current.has(key) && canReuseSkillSnapshot(snapshot))) continue;
+      void refreshContext(context);
+    }
+    previousLocations.current = locations;
   }, [globalSkillContext, projectContexts, refreshContext]);
 
   const installedSkillLocations = useMemo(() => {

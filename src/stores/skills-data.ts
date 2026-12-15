@@ -57,7 +57,12 @@ interface SkillsDataState {
   clearNativeGithubProviderCooldown: () => void;
 }
 
-const GLOBAL_REUSE_MS = 30_000;
+const SNAPSHOT_REUSE_MS = 30_000;
+
+export function canReuseSkillSnapshot(snapshot: ContextSkillSnapshot | undefined): boolean {
+  return Boolean(snapshot && !snapshot.error && snapshot.readStatus?.complete !== false
+    && (snapshot.loading || (snapshot.loadedAt != null && Date.now() - snapshot.loadedAt < SNAPSHOT_REUSE_MS)));
+}
 
 const emptySession = (): UpdateCheckSession => ({
   active: false, observedSkills: {},
@@ -269,8 +274,7 @@ export const useSkillsDataStore = create<SkillsDataState>()((set, get) => {
       if (context.scope.scope === 'global') return get().refreshContext(context, options);
       const global = globalContext(context.environment);
       const snapshot = get().snapshots[contextKey(global)];
-      if (options.origin === 'initial' && snapshot && !snapshot.error && snapshot.readStatus?.complete !== false
-        && (snapshot.loading || (snapshot.loadedAt != null && Date.now() - snapshot.loadedAt < GLOBAL_REUSE_MS))) {
+      if (options.origin === 'initial' && canReuseSkillSnapshot(snapshot)) {
         return get().refreshContext(context, options);
       }
       await Promise.all([

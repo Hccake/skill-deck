@@ -64,7 +64,7 @@ export type LibraryWorkspaceResult =
   | { status: 'notRun'; reason: 'writeBlocked' };
 
 export type LibraryWorkspaceCommand =
-  | { kind: 'load'; environment: EnvironmentRef }
+  | { kind: 'load'; environment: EnvironmentRef; preferredLibraryId?: LibraryId | null }
   | { kind: 'select'; environment: EnvironmentRef; libraryId: LibraryId }
   | { kind: 'create'; environment: EnvironmentRef; name: string }
   | { kind: 'rename'; environment: EnvironmentRef; libraryId: LibraryId; name: string }
@@ -261,12 +261,10 @@ export function createLibraryWorkspace(): LibraryWorkspace {
       try {
         if (command.kind === 'load') {
           const catalog = await listSkillLibraries(environment);
-          const snapshot = await selectFromCatalog(
-            environment,
-            catalog,
-            getSnapshot(environment).selectedLibraryId,
-            generation,
-          );
+          const requested = command.preferredLibraryId;
+          const preferred = requested && catalog.libraries.some(library => library.id === requested)
+            ? requested : before.selectedLibraryId;
+          const snapshot = await selectFromCatalog(environment, catalog, preferred, generation);
           return { status: 'succeeded', snapshot };
         }
         if (command.kind === 'select') {

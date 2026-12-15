@@ -619,24 +619,11 @@ describe('LibraryPage maintenance', () => {
   });
 
   it('selects the Library requested by a Skills-page application link', async () => {
-    execute.mockResolvedValueOnce({
-      status: 'succeeded',
-      snapshot: {
-        catalog: {
-          environment: { kind: 'native' },
-          libraries: [
-            { id: 'lib-1', name: 'Backend', skillCount: 1 },
-            { id: 'lib-2', name: 'Frontend', skillCount: 1 },
-          ],
-          revision: 'catalog-2',
-        },
-        selectedLibraryId: 'lib-1',
-      },
-    }).mockResolvedValueOnce({ status: 'succeeded', snapshot: {} });
-
+    execute.mockResolvedValueOnce({ status: 'succeeded', snapshot: { selectedLibraryId: 'lib-2' } });
     render(<MemoryRouter initialEntries={['/libraries?library=lib-2']}><LibraryPage /></MemoryRouter>);
-
-    await waitFor(() => expect(execute).toHaveBeenCalledWith({ kind: 'select', libraryId: 'lib-2' }));
+    await waitFor(() => expect(execute).toHaveBeenCalledExactlyOnceWith({
+      kind: 'load', preferredLibraryId: 'lib-2',
+    }));
   });
 
   it('shows up-to-date feedback only for the checked library', async () => {
