@@ -34,6 +34,27 @@ describe('useUpdaterStore', () => {
     mocks.getInstallWizardSession.mockResolvedValue({ revision: 1, active: true });
   });
 
+  it.each([
+    ['available', 'setItem'], ['idle', 'removeItem'], ['error', 'setItem'],
+  ] as const)('finishes in %s when storage %s fails', async (status, method) => {
+    const storage = vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+      throw new DOMException('Storage unavailable', 'QuotaExceededError');
+    });
+    try {
+      if (status === 'error') mocks.check.mockRejectedValueOnce(new Error('offline'));
+      else mocks.check.mockResolvedValueOnce(status === 'idle' ? null : { version: '2.0.0', body: 'notes' });
+      await useUpdaterStore.getState().checkForUpdate({ silent: true });
+      expect(useUpdaterStore.getState()).toMatchObject({ status, dialogVisible: false });
+      if (status === 'error') {
+        mocks.check.mockResolvedValueOnce(null);
+        await useUpdaterStore.getState().retry();
+        expect(useUpdaterStore.getState().status).toBe('idle');
+      }
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
   it('checks through the Backend and opens the dialog when an update exists', async () => {
     mocks.check.mockResolvedValue({
       version: '2.0.0',

@@ -61,6 +61,16 @@ function readLastCheckTime(): number | null {
   }
 }
 
+function saveCheckTime(now: number, failed: boolean) {
+  try {
+    localStorage.setItem(LAST_CHECK_KEY, String(now));
+    if (failed) localStorage.setItem(LAST_CHECK_ERROR_KEY, 'true');
+    else localStorage.removeItem(LAST_CHECK_ERROR_KEY);
+  } catch {
+    // 本地存储只影响下次启动时的检查间隔。
+  }
+}
+
 export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   status: 'idle',
   newVersion: null,
@@ -100,8 +110,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
     try {
       const update = await checkApplicationUpdate();
       const now = Date.now();
-      localStorage.setItem(LAST_CHECK_KEY, String(now));
-      localStorage.removeItem(LAST_CHECK_ERROR_KEY);
+      saveCheckTime(now, false);
       if (!update) {
         set({
           status: 'idle',
@@ -127,8 +136,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       });
     } catch (error) {
       const now = Date.now();
-      localStorage.setItem(LAST_CHECK_KEY, String(now));
-      localStorage.setItem(LAST_CHECK_ERROR_KEY, 'true');
+      saveCheckTime(now, true);
       set({
         status: 'error',
         lastCheckTime: now,
