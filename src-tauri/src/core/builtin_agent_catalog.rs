@@ -241,7 +241,9 @@ fn build_catalog() -> Vec<BuiltinAgentSpec> {
             "Augment",
             ".augment/skills",
             Some(home(".augment/skills")),
-        ),
+        )
+        .reads_standard_globally()
+        .reads_standard_in_projects(),
         agent(
             "autohand-code",
             "Autohand Code CLI",
@@ -440,6 +442,7 @@ fn build_catalog() -> Vec<BuiltinAgentSpec> {
             ".iflow/skills",
             Some(home(".iflow/skills")),
         )
+        .without_cli_history()
         .with_cli_discovery_dir(11, ".iflow/skills"),
         agent(
             "junie",
@@ -530,6 +533,8 @@ fn build_catalog() -> Vec<BuiltinAgentSpec> {
             ".minimax/skills",
             Some(home(".minimax/skills")),
         )
+        .reads_standard_globally()
+        .reads_standard_in_projects()
         .with_detection(home_with_macos_application_detection(
             ".minimax",
             "/Applications/MiniMax Code.app",
@@ -879,6 +884,22 @@ mod tests {
     }
 
     #[test]
+    fn augment_and_minimax_read_shared_and_existing_private_directories() {
+        for (id, dir) in [
+            ("augment", ".augment/skills"),
+            ("minimax-code", ".minimax/skills"),
+        ] {
+            let agent = definition(id);
+            assert!(
+                agent.project.reads_standard && agent.global.reads_standard,
+                "{id}"
+            );
+            assert_eq!(agent.project.private_path, Some(PathSpec::project(dir)));
+            assert_eq!(agent.global.private_path, Some(home(dir)));
+        }
+    }
+
+    #[test]
     fn catalog_projects_cli_history_eligibility_from_builtin_metadata() {
         assert!(is_cli_history_agent(
             &AgentId::parse("posit-assistant").unwrap(),
@@ -889,6 +910,13 @@ mod tests {
             AgentSource::Builtin,
         ));
         assert!(!is_cli_history_agent(&eve_agent_id(), AgentSource::Builtin));
+        let iflow = definition("iflow-cli");
+        assert!(!is_cli_history_agent(&iflow.id, iflow.source));
+        assert_eq!(
+            iflow.project.private_path,
+            Some(PathSpec::project(".iflow/skills"))
+        );
+        assert_eq!(iflow.global.private_path, Some(home(".iflow/skills")));
         assert!(!is_cli_history_agent(
             &AgentId::parse("posit-assistant").unwrap(),
             AgentSource::Custom,

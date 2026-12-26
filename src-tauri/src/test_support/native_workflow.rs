@@ -1428,7 +1428,7 @@ async fn native_scope_version_election_installs_direct_symlinks_over_library_lin
     let temp = tempfile::tempdir().expect("direct symlink install fixture");
     run_native_scope_version_election_workflow_at(
         temp.path(),
-        &["minimax-code"],
+        &["claude-code"],
         InstallMode::Symlink,
     )
     .await
@@ -1464,7 +1464,7 @@ async fn native_scope_version_election_installs_direct_symlinks_across_path_alia
 
     run_native_scope_version_election_workflow_at(
         &logical_root,
-        &["minimax-code"],
+        &["claude-code"],
         InstallMode::Symlink,
     )
     .await
@@ -1495,7 +1495,7 @@ async fn run_native_scope_version_election_workflow_at(
 
     fs::create_dir_all(project_path.join(".agents/skills"))?;
     fs::create_dir_all(project_path.join(".codebuddy/skills"))?;
-    fs::create_dir_all(project_path.join(".minimax/skills"))?;
+    fs::create_dir_all(project_path.join(".claude/skills"))?;
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&config_home)?;
     write_json(
@@ -1523,7 +1523,17 @@ async fn run_native_scope_version_election_workflow_at(
         },
         members_root,
     });
-    let registry = Arc::new(StaticRegistry(Arc::new(test_registry())));
+    let registry = Arc::new(StaticRegistry(Arc::new(
+        AgentRegistry::build(
+            vec![
+                builtin_definition("codebuddy"),
+                builtin_definition("claude-code"),
+            ],
+            vec![],
+        )
+        .snapshot()
+        .clone(),
+    )));
     let environments = Arc::new(WslRuntime::default());
     let facts = RuntimePlanningFactSource::with_native_snapshot(
         registry,
@@ -1557,10 +1567,10 @@ async fn run_native_scope_version_election_workflow_at(
         RepositoryLibraryCandidateSource::new(repository, targets.clone()),
     );
     let agent_a = AgentId::parse("codebuddy").expect("Agent A id");
-    let agent_b = AgentId::parse("minimax-code").expect("Agent B id");
+    let agent_b = AgentId::parse("claude-code").expect("Agent B id");
     let canonical = project_path.join(".agents/skills/demo");
     let agent_a_entry = project_path.join(".codebuddy/skills/demo");
-    let agent_b_entry = project_path.join(".minimax/skills/demo");
+    let agent_b_entry = project_path.join(".claude/skills/demo");
 
     let initial_application = LibraryApplicationDraft {
         context: context.clone(),
@@ -3133,8 +3143,129 @@ mod update_lifecycle {
         }
     }
 
+    async fn isolated_skills_node(home: &Path) -> tokio::process::Command {
+        let mut node: tokio::process::Command =
+            crate::background_process::std_command("node").into();
+        let resolved_node = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            node.args(["-p", "process.execPath"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("Node resolution timed out")
+        .expect("resolve the Node executable before isolating home");
+        assert!(resolved_node.status.success());
+        let node = String::from_utf8(resolved_node.stdout).expect("Node executable path");
+        let mut command: tokio::process::Command =
+            crate::background_process::std_command(node.trim()).into();
+        command
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(name, _)| {
+                matches!(
+                    name.to_string_lossy().to_ascii_uppercase().as_str(),
+                    "PATH"
+                        | "PATHEXT"
+                        | "SYSTEMROOT"
+                        | "COMSPEC"
+                        | "WINDIR"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "LANG"
+                        | "LC_ALL"
+                        | "TZ"
+                )
+            }))
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local").join("share"))
+            .env("XDG_STATE_HOME", home.join(".local").join("state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("APPDATA", home.join("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData").join("Local"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("GIT_CONFIG_GLOBAL", home.join("cli-git-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("DISABLE_TELEMETRY", "1")
+            .env("DO_NOT_TRACK", "1")
+            .env("NO_COLOR", "1")
+            .kill_on_drop(true);
+        command
+    }
+
     #[tokio::test]
-    #[ignore = "requires Node and pinned skills@1.10.0; run this filter with --ignored"]
+    #[ignore = "requires Node and pinned skills; run native_cli_v2_ with --ignored"]
+    async fn native_cli_v2_supports_builtin_history_ids() {
+        use crate::core::builtin_agent_catalog::{builtin_agent_definitions, is_cli_history_agent};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let package = read_json(&root.join("node_modules/skills/package.json"))
+            .expect("pnpm install --frozen-lockfile");
+        let home = tempfile::tempdir().unwrap();
+        let mut node = isolated_skills_node(home.path()).await;
+        let script = r#"
+            import { getSupportedAgents } from 'skills';
+            console.log(JSON.stringify(getSupportedAgents().map(agent => agent.id)));
+        "#;
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            node.current_dir(root)
+                .args(["--input-type=module", "-e", script])
+                .output(),
+        )
+        .await
+        .expect("CLI Agent lookup timed out")
+        .expect("load pinned skills");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let supported: BTreeSet<String> = serde_json::from_slice(&output.stdout).unwrap();
+        let eligible = builtin_agent_definitions()
+            .into_iter()
+            .filter(|agent| is_cli_history_agent(&agent.id, agent.source))
+            .map(|agent| agent.id.to_string());
+        let version = package["version"].as_str().unwrap();
+        if let Err(problem) = check_history_support(eligible, &supported, version) {
+            panic!("{problem}");
+        }
+    }
+
+    fn check_history_support(
+        eligible: impl IntoIterator<Item = String>,
+        supported: &BTreeSet<String>,
+        version: &str,
+    ) -> Result<(), String> {
+        let unknown = eligible
+            .into_iter()
+            .filter(|id| !supported.contains(id))
+            .collect::<BTreeSet<_>>();
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("skills@{version} 不支持以下最近选择 ID，请核对内置名录的 cli_history_eligible 声明：{unknown:?}"))
+        }
+    }
+
+    #[test]
+    fn cli_history_diagnostic_names_only_unsupported_builtin_ids() {
+        let problem = check_history_support(
+            ["shared".into(), "deck-only".into()],
+            &BTreeSet::from(["shared".into(), "cli-only".into()]),
+            "test-version",
+        )
+        .unwrap_err();
+        for expected in ["deck-only", "test-version", "cli_history_eligible"] {
+            assert!(problem.contains(expected));
+        }
+        assert!(!problem.contains("shared") && !problem.contains("cli-only"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node and the pinned skills CLI; run this filter with --ignored"]
     async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records() {
         for (url, eve) in [
             ("https://git-fixture.invalid/skill-deck/remote.git", false),
@@ -3286,7 +3417,7 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
-    #[ignore = "requires Node and pinned skills@1.10.0"]
+    #[ignore = "requires Node and the pinned skills CLI"]
     async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records_with_mixed_urls()
     {
         let url = "https://gitlab.com/skill-deck/remote.git";

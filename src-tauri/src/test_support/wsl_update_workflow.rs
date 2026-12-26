@@ -1056,7 +1056,7 @@ enum WslWorkflow {
 }
 
 #[tokio::test]
-#[ignore = "requires Windows, a matching Worker, and skills@1.10.0 in the target WSL distribution"]
+#[ignore = "requires Windows, a matching Worker, and the pinned skills CLI in the target WSL distribution"]
 async fn real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit() {
     run_wsl_update(WslWorkflow::ProjectConversion).await;
 }
@@ -1067,7 +1067,7 @@ async fn run_wsl_update(workflow: WslWorkflow) {
     let node = std::env::var("SKILL_DECK_TEST_WSL_NODE")
         .expect("set the target distribution Node executable");
     let cli = std::env::var("SKILL_DECK_TEST_WSL_CLI")
-        .expect("set the target distribution skills@1.10.0 cli.mjs");
+        .expect("set SKILL_DECK_TEST_WSL_CLI to the pinned cli.mjs in the target distribution");
     let runtime = Arc::new(WslRuntime::for_wsl_test());
     let session = runtime
         .connect(&distro)

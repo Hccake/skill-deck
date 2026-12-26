@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useUpdaterStore } from '@/stores/updater';
 import { AboutTab } from '../AboutTab';
 
+vi.mock('../../../../package.json', () => ({ devDependencies: { skills: '1.2.3-test' } }));
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
@@ -73,7 +75,7 @@ describe('AboutTab updater actions', () => {
   it('shows the third-party skills CLI reference version without squeezing card icons', () => {
     render(<AboutTab />);
 
-    expect(screen.getByText(/settings\.links\.cliReferenceVersion v1\.10\.0/)).toBeTruthy();
+    expect(screen.getByText('settings.links.cliReferenceVersion v1.2.3-test')).toBeTruthy();
     const cliLink = screen.getByRole('link', { name: /settings\.links\.vercelSkills/ });
     expect(cliLink.className).toContain('min-h-24');
     expect(cliLink.className).not.toContain(' sm:h-[104px]');

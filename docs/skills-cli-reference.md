@@ -15,12 +15,12 @@ Skill Deck 按兼容范围选定 `skills` CLI 的参考版本，以此确认两�
 | 兼容参考 | 固定值 |
 |---|---|
 | 参考仓库 | `vercel-labs/skills` |
-| npm 包版本 | `1.10.0` |
-| Git 标签 | `v1.10.0` |
-| Git 提交 | `45961128e9e3ef2e3e7d4214bef9d4a1a3949bd6` |
-| 开发测试依赖 | `skills: 1.10.0` |
+| npm 包版本 | `1.13.1` |
+| Git 标签 | [`v1.13.1`](https://github.com/vercel-labs/skills/releases/tag/v1.13.1) |
+| Git 提交 | `d39719a60cc463f507bec94c362b15b2bdd08a4e` |
+| 开发测试依赖 | `skills: 1.13.1` |
 
-仓库使用精确固定的开发依赖运行真实 CLI 互操作测试，覆盖专用目录和 Eve 安装、Deck 读取与移除、CLI 再安装。桌面应用不会加载该依赖。CLI 1.5.23 生成的安装目录和项目 v1 记录保存为固定历史样例，用于旧数据的读取、转换和维护回归；样例注明生成版本和方法。验证入口见[测试与验证规范](./testing.md#第三方-cli-安装兼容)。
+仓库固定 CLI 开发依赖的版本，使用真实 CLI 验证通用目录、专用目录和 Eve 安装。互操作测试还覆盖了 Skill Deck 读取、更新、移除已有安装后，CLI 再次安装的流程。桌面应用不会加载该依赖。CLI 1.5.23 生成的安装目录和项目 v1 记录保存为固定历史样例，用于验证旧数据的读取、转换和维护。样例注明生成版本和方法。验证入口见[测试与验证规范](./testing.md#第三方-cli-安装兼容)。
 
 Agent 的读取位置和检测方式还需要以对应 Agent 的官方资料和实际行为为准，第三方 CLI 的配置不能单独作为 Agent 支持依据。
 
@@ -77,6 +77,8 @@ Skill Deck 的运行状态、预览信息、内容快照、恢复记录和用户
 | `pluginName` | `skills` CLI | 能够识别时记录的来源插件名称 |
 
 根字段 `lastSelectedAgents` 记录 CLI 最近一次选择的 Agent ID。Skill Deck 只将当前参考版本能够识别的内置 Agent 写入该字段，记录的是最近确认的安装选择，不表示安装已经成功。写入时机、初始选择和失败处理规则见[Agent 模型](./agent-model.md#安装初始选择与最近选择)。
+
+CLI 还会用全局根字段 `lastSelectedScope` 记录最近选择的安装范围（`global` 或 `project`）。Skill Deck 以用户在应用中选择的位置为准，写入最近选择时保留该字段。
 
 旧版 Skill Deck 的根字段 `defaultTargetAgents` 不再参与当前业务，重写全局 lock 时原样保留。旧全局格式转换为项目 lock 时，该字段与其他全局根字段一起移除，不进入项目格式。
 
@@ -203,7 +205,7 @@ CLI 改写全局 lock 时保留根对象中的其他字段和未涉及的 Skill 
 - 带页面路径的 Well-known 地址只读取对应范围内的索引；
 - 内部 Skill 的标记 `metadata.internal` 接受布尔值 `true`、字符串 `"true"` 和 `"1"`；明确指定名称时可以选择内部 Skill，通配选择仍只包含公开 Skill。已安装内容正常显示；
 - `skillPath` 保留来源中的目录大小写；目录路径和以 `SKILL.md` 结尾的文件路径都解析到对应 Skill 目录，根目录的 `SKILL.md` 对应来源根目录；
-- 根目录、优先目录、插件清单和递归查找使用兼容的发现顺序；
+- 查找范围包括来源根目录、优先目录、插件清单和递归目录。CLI 将 Agent 当前和历史使用的项目目录按路径排序。Skill Deck 保留原有的查找顺序和兼容目录。同名 Skill 出现在多个目录时，两个工具可能优先找到不同的副本。
 - 项目 lock 筛选、找到 Skill 后跳过其子目录的规则、同名去重和结果排序，在应用所在系统与 WSL 中保持一致；
 - Well-known 地址、旧版索引、制品摘要和归档路径遵循当前参考版本的兼容规则；
 - 安装内容保留隐藏文件，并按兼容规则排除版本控制、缓存和工具生成的数据。
@@ -214,7 +216,9 @@ Skill Deck 可以自行增加获取缓存、进度、信任信息和安全检查
 
 `skills` CLI 的 Agent 注册表可以帮助发现新的 Agent、读取位置和适配方式。Skill Deck 更新随应用提供的 Agent 信息前，还要核对对应 Agent 的官方资料和实际行为，再把确认后的内容纳入自身注册表。
 
-CLI 的最近选择字段 `lastSelectedAgents` 只保存当前参考版本能够识别的内置 Agent ID。用户添加的 Agent 定义由 Skill Deck 的应用配置保存，不写入该字段；库应用选择则保存在对应 Environment 的库应用记录中。
+[CLI 的 Agent 名录](https://github.com/vercel-labs/skills/blob/v1.13.1/src/agents/definitions.ts)将 MiniMax Code 和 Augment 的项目及全局安装位置设为通用目录。Skill Deck 识别这两个 Agent 对通用目录的读取能力，也保留原有专用目录的关联与维护入口。目录规则和依据见[Agent 模型](./agent-model.md#已有-agent-的通用目录与兼容目录)。
+
+Skill Deck 写入 CLI 的最近选择字段 `lastSelectedAgents` 时，只保存当前参考版本能够识别的内置 Agent ID。CLI 已移除 `iflow-cli`，Skill Deck 继续识别 iFlow 的专用目录，但不再把该 ID 写入最近选择。用户添加的 Agent 定义保存在应用配置中。库应用选择保存在对应 Environment 的库应用记录中。
 
 检测结果、关联关系、安装位置分组和界面筛选由 Skill Deck 自行计算，完整规则见[Agent 模型](./agent-model.md)。
 
@@ -228,7 +232,7 @@ CLI 的最近选择字段 `lastSelectedAgents` 只保存当前参考版本能够
 
 Skill Deck 在预览中列出实际位置、保留有差异副本的选择，以及已有项目记录明确允许恢复的 Eve 目录。预览、批量执行、取消、恢复和错误反馈属于 Skill Deck 自身的工作流。比较版本时按上述内容摘要和来源版本规则判断；旧项目无法验证的摘要保留为空。
 
-项目 v1 通过历史固定样例回归，当前互操作按 CLI `1.10.0` 验证。旧 CLI 继续写入 v2 文件时可能生成与声明格式不符的摘要，应用会按实际比较结果处理。
+项目 v1 通过历史固定样例回归，当前互操作按[兼容参考版本](#兼容参考版本)验证。旧 CLI 继续写入 v2 文件时可能生成与声明格式不符的摘要，应用会按实际比较结果处理。
 
 第三方 CLI 可以从本地路径安装，并在项目 lock 中保存 `sourceType: "local"`；这类记录没有远端更新能力。Skill Deck 在复制本地来源 Skill 时保持相同含义。没有有效来源记录的 Skill 只复制实际内容，不伪造来源类型；具体规则见[Skill 生命周期](./skill-lifecycle.md#复制到项目)。
 
@@ -240,16 +244,9 @@ CLI 可写入符号链接指向的 lock。Skill Deck 的项目和全局 lock 写
 
 ## 更新参考版本
 
-更新参考版本时使用同一份检查清单：
+1. 核对 npm 包版本、Git 标签、提交和本地参考仓库的状态，查看与上一参考版本之间的变更。
+2. 同步 `package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml` 中的精确版本例外，以及本文的版本表和源码链接。关于页从开发依赖读取版本号。
+3. 仅更新参考版本时，用 `pnpm install --frozen-lockfile` 核实依赖，再运行 `node --test scripts/__tests__/skills-cli-reference.test.mjs`。涉及版本显示时补跑关于页测试。
+4. 若上游改变了共享目录、来源解析、lock 格式或安装语义，先确认对 Skill Deck 的影响，再运行受影响的[兼容测试](./testing.md#第三方-cli-安装兼容)。Agent 的读取目录另行核对官方资料。修改产品代码时按[实际变更范围](./testing.md#按改动类型选择验证)验证。
 
-| 检查项 | 需要完成的工作 |
-|---|---|
-| 参考版本 | 确认 npm 包版本、Git 标签、Git 提交和源码工作区状态，阅读两个固定版本之间的实际源码差异 |
-| 仓库内版本信息 | 同步 `package.json`、lockfile、`src/constants.ts`、CLI 兼容测试中的版本断言、About 页面测试以及本节版本表 |
-| 兼容数据 | 检查通用 Skill 目录、全局 lock、项目 lock、字段类型、排序、哈希、Eve `subagents` 和未知字段行为；新增字段时，确认两个工具是否都会读写，再决定是否补充数据类型、业务规则和兼容测试 |
-| 来源与发现 | 检查简写、URL、SSH、`ref`、Skill 子路径、Well-known、插件清单、发现顺序和排除项 |
-| Agent 信息 | 比较 Agent ID、别名、读取位置和检测方式，并根据 Agent 官方资料与实际行为复核 |
-| 安装与更新 | 检查来源重新获取、符号链接与复制、失败结果、缺失元数据和 CLI 修改 lock 后的字段保留情况 |
-| 新功能 | 区分数据兼容变化和产品功能变化；产品功能按 Skill Deck 的用户场景重新评估 |
-| 跨层同步 | 公共命令或类型变化时同步 Rust、生成的前后端类型绑定、窗口权限、国际化文案和相关测试 |
-| 验证 | 运行 CLI 兼容测试、受影响的 Rust 与前端测试，以及[贡献指南](../CONTRIBUTING.md)规定的完整检查 |
+第三方 CLI 的内部实现和独立功能由其维护方验证。项目保留的真实 CLI 用例应当检验两个工具能否继续处理对方创建的数据。

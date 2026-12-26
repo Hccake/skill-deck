@@ -76,7 +76,9 @@ Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` �
 
 ### 第三方 CLI 安装兼容
 
-兼容测试使用锁定的 `skills@1.10.0` 开发依赖，通过 Node 在隔离项目与用户目录中执行真实 CLI。先断言 CLI 的实际安装形态、v2 格式和安装提交，再由 Deck 检查更新、取消预览、确认更新、复查和移除，最后验证 CLI 再安装结果。CLI 自身执行成功不代表 Deck 已通过兼容验证。CLI 子进程只继承必要的系统环境，Home、XDG 与 Agent 配置目录指向测试目录，Git 配置和网络凭据保持隔离；遥测关闭。真实 CLI 用例同时核对旧全局记录保存后的转换结果。
+版本同步的最小检查见[更新参考版本](./skills-cli-reference.md#更新参考版本)。日常回归采用固定记录和本地 Git 仓库。需要验证互操作时，真实 CLI 在隔离的项目和用户目录中运行，独立设置 Git 配置并关闭遥测。
+
+Agent 的最近选择资格、读取目录和安装选项分别验证。
 
 旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 

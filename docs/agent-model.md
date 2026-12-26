@@ -80,6 +80,8 @@ Droid、Pi 和 Kilo Code 在全局及项目范围中都可读取通用 Skill 目
 
 | Agent | 当前专用位置 | 兼容处理 |
 |---|---|---|
+| [Augment](https://docs.augmentcode.com/cli/skills) | 项目 `.augment/skills`，全局 `~/.augment/skills` | 同时识别通用目录和专用目录 |
+| [MiniMax Code](https://github.com/MiniMax-AI/mcode-stack) | 项目 `.minimax/skills`，全局保留历史位置 `~/.minimax/skills` | 识别全局和项目通用目录，原有副本保持原位 |
 | Droid | 项目 `.factory/skills`，全局 `~/.factory/skills` | 与通用目录同时读取 |
 | Pi | 项目 `.pi/skills`，全局 `~/.pi/agent/skills` | 与通用目录同时读取 |
 | Kilo Code | 项目 `.kilo/skills`，全局 `~/.kilo/skills` | 已存在的 `.kilocode/skills` 继续读取和维护；检测兼容 `.kilo` 与 `.kilocode` |
@@ -184,13 +186,13 @@ Agent 专用 Skill 目录与当前通用 Skill 目录解析到同一文件系统
 2. 安装入口明确指定 Agent ID 时，使用这些 Agent；
 3. 入口未指定 Agent、且当前 Environment 和 Skill 位置只检测到一个 Agent 时，采用该 Agent；
 4. 入口未指定 Agent、且检测到多个 Agent 时，从当前 Environment 的 `lastSelectedAgents` 恢复仍然有效的 Agent；没有历史时不预选需要写入专用目录的 Agent；
-5. 入口未指定 Agent、且没有检测到 Agent 时，在当前有效 Agent 中采用 `claude-code`、`opencode` 和 `codex`，与参考版本的 `skills` CLI 保持一致。
+5. 入口未指定 Agent、且没有检测到 Agent 时，在当前有效 Agent 中采用 `claude-code`、`opencode` 和 `codex`。[参考版本的 CLI 默认列表](https://github.com/vercel-labs/skills/blob/v1.13.1/src/agents/definitions.ts#L936-L942)还包含 `grok`。
 
 入口通过通配符或具体 ID 指定 Agent 时，应用不读取或更新最近选择。读取通用 Skill 目录的 Agent 自动可用，不需要用户勾选，也不会因为自动可用而勾选其可选的专用目录；其余选项按照目录分组和当前可用条件预选。
 
 普通安装中，用户在 Agent 选择页确认并进入安装确认步骤时，应用把当前 `skills` CLI 能够识别的内置 Agent 写入当前 Environment 的全局 `lastSelectedAgents`。该字段记录最近确认的安装选择，不表示安装已经成功。
 
-全局安装和项目安装共用这份最近选择。用户添加的 Agent、Eve 专用目标、额外写入 Agent 自己目录的可选项和安装方式不写入该字段。
+全局安装和项目安装共用这份最近选择。用户添加的 Agent、Eve 专用目标、额外写入 Agent 自己目录的可选项和安装方式不写入该字段。CLI 已移除 `iflow-cli`，因此即使用户选择了 iFlow，应用也会从写入的 ID 列表中排除它。
 
 应用会忽略历史中已经无效或无法识别的 Agent ID，但不会为了清理历史而单独改写 lock。读取历史失败时，向导仍允许用户选择目标；保存历史失败时，本次安装仍可继续。Agent 注册表或目录状态变化导致选择快照过期时，用户需要根据最新选项重新确认。
 

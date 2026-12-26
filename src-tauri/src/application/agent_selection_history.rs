@@ -339,6 +339,7 @@ mod tests {
               "version": 3,
               "skills": {},
               "defaultTargetAgents": {"global": ["legacy"], "project": ["legacy"]},
+              "lastSelectedScope": "project",
               "lastSelectedAgents": ["codex"]
             }"#,
         )
@@ -367,6 +368,7 @@ mod tests {
             value["lastSelectedAgents"],
             serde_json::json!(["claude-code"])
         );
+        assert_eq!(value["lastSelectedScope"], "project");
         assert_eq!(
             value["defaultTargetAgents"],
             serde_json::json!({"global":["legacy"],"project":["legacy"]})

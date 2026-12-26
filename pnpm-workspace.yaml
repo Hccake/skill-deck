@@ -4,4 +4,4 @@ allowBuilds:
   geckodriver: false
   msw: true
 minimumReleaseAgeExclude:
-  - skills@1.10.0
+  - skills@1.13.1
