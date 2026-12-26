@@ -58,19 +58,29 @@ node scripts/prepare-wsl-worker.mjs
 
 模块边界、异步状态和文件操作约束见[系统架构](./docs/architecture.md)与[执行与恢复](./docs/execution-and-recovery.md)。使用 Agent 协助开发时，同时遵循 [AGENTS.md](./AGENTS.md)。
 
+## 定向测试
+
+前端使用 `pnpm test:focused`，每次指定一个完整文件路径，可用 `-t` 按名称正则筛选。Rust 使用 Cargo 的名称过滤器。
+
+```bash
+pnpm test:focused src/components/skills/add-skill/__tests__/SourceStep.test.tsx
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib skill_paths
+```
+
+确认目标用例实际通过。前端定向命令在文件不存在、全部跳过或报告无法核实时返回非零退出码。每次运行的报告与日志保存在终端提示的 `logs/focused-*` 目录。Cargo 和普通 `pnpm test` 可能在零命中时正常退出，需核对用例数。
+
 ## 提交前检查
 
-先运行相关定向测试，再完成改动类型对应的检查：
+按[测试与验证规范](./docs/testing.md#按改动类型选择验证)确定范围和平台。常用命令如下。
 
-| 改动内容 | 检查要求 |
+| 检查项 | 命令 |
 |---|---|
 | Markdown 文档 | `pnpm docs:check` |
-| 前端组件、状态或工作流 | 相关测试，以及 `pnpm lint`、`pnpm test`、`pnpm build` |
-| Rust 规则或业务用例 | 相关 Rust 测试、格式和静态检查，命令见下文 |
-| Tauri 命令、公开类型或窗口权限 | 刷新 bindings，运行 `pnpm bindings:check`，以及命令、权限和相关前端测试 |
-| 仓库脚本、CI 或发布配置 | `pnpm test:scripts`；涉及文档时增加文档检查 |
+| 前端完整检查 | `pnpm lint`、`pnpm test`、`pnpm build` |
+| 前后端类型绑定 | 刷新 bindings 后运行 `pnpm bindings:check` |
+| 仓库脚本 | `pnpm test:scripts` |
 | 原生界面、主题或窗口布局 | 在目标平台运行 `pnpm test:desktop`，检查截图和日志 |
-| WSL 脚本或传输协议 | 相关 Rust 测试与 ShellCheck，执行方式见[质量工作流](./.github/workflows/quality.yml)；涉及发行版时增加 Windows 与真实 WSL 联合检查 |
+| WSL 脚本与工作流 | ShellCheck 和工作流检查命令见[质量工作流](./.github/workflows/quality.yml) |
 
 Rust 完整检查命令如下，按本次影响范围执行：
 
@@ -81,7 +91,7 @@ cargo clippy --locked --workspace --manifest-path src-tauri/Cargo.toml --all-tar
 cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml
 ```
 
-覆盖范围及平台要求见[测试与验证规范](./docs/testing.md#按改动类型选择验证)。验证记录说明实际执行的命令、结果、平台和未验证范围；已有基线失败单独说明。
+验证记录说明实际执行的命令、结果、平台和未验证范围。已有基线失败单独说明。
 
 ## 提交 PR
 

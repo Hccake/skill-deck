@@ -12,10 +12,10 @@ Skill Deck 需要在 Windows、macOS 和 Linux 上处理文件、启动进程并
 | WSL 脚本或协议 | 跨平台协议测试、ShellCheck、Linux 脚本测试，以及 Windows、macOS 和 Linux 上的 Rust 验证；涉及真实发行版时增加 Windows 与 WSL 联合检查 |
 | Tauri 命令、bindings 或窗口权限 | 命令测试、权限测试、bindings 检查和相关前端测试；涉及应用启动、插件或窗口时增加桌面应用验收 |
 | 操作系统安全存储 | 平台适配层测试和 Windows、macOS、Linux 上的编译检查；在对应桌面平台检查系统凭据库的实际读写 |
-| 前端页面、状态或工作流 | 相关组件、状态模块或工作流测试，以及 ESLint 和前端构建；涉及真实 WebView 时增加桌面应用验收 |
+| 前端页面、状态或工作流 | 先运行相关组件、状态模块或工作流的定向测试，最终运行完整 Vitest 测试、ESLint 和前端构建。涉及真实 WebView 时增加桌面应用验收 |
 | 仓库脚本、CI 或发布策略 | 对应脚本测试、工作流检查和受影响的完整 CI 检查 |
 
-具体命令、当前 CI 任务和发布阶段要求见[贡献指南](../CONTRIBUTING.md)。
+多类改动应覆盖各自要求，相同检查只需在最终版本运行一次。具体命令见[定向测试](../CONTRIBUTING.md#定向测试)和[提交前检查](../CONTRIBUTING.md#提交前检查)。
 
 ## 测试类型与覆盖范围
 

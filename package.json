@@ -10,6 +10,7 @@
     "build": "node scripts/sync-version.mjs && tsc -b && vite build",
     "lint": "eslint src",
     "test": "vitest run --passWithNoTests",
+    "test:focused": "node scripts/test-focused.mjs",
     "test:scripts": "node --test scripts/__tests__/*.test.mjs",
     "test:desktop": "node scripts/desktop-e2e.mjs",
     "test:watch": "vitest",
