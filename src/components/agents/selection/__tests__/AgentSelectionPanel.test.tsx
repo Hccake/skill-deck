@@ -16,6 +16,18 @@ vi.mock('react-i18next', () => ({
 }));
 
 describe('AgentSelectionPanel', () => {
+  it.each(['manage', 'copyToProject'] as const)('explains directory conflicts in %s', (usage) => {
+    const controller = {
+      status: 'error',
+      error: { kind: 'skillDirectoryConflict', data: { skillName: 'alpha', otherName: 'ALPHA', directory: 'alpha', existing: true } },
+      retry: vi.fn(), setOptionSelected: vi.fn(), setMode: vi.fn(), setGroupSelected: vi.fn(),
+      setOtherAgentsExpanded: vi.fn(), setAdditionalInstallExpanded: vi.fn(), setGroupExpanded: vi.fn(),
+      acceptSnapshot: vi.fn(), confirmCurrentSelection: vi.fn(),
+    } as const;
+    render(<AgentSelectionPanel usage={usage} controller={controller} />);
+    expect(screen.getByText(/skillDirectoryInUse.*ALPHA/)).toBeTruthy();
+  });
+
   it('distinguishes current and compatible directories without losing an existing selection', () => {
     const selection = makeAgentSelectionSnapshot({
       agents: [{ kind: 'standard', id: 'kilo', displayName: 'Kilo Code', detection: 'detected',

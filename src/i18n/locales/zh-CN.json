@@ -1613,6 +1613,8 @@
         "sharedSkillLinkSource": "当前 Skill 没有可共享的通用安装位置，请选择复制方式。",
         "libraryContentTarget": "目标实际位于 Skill 库中，请从库页面维护该成员：{{path}}",
         "dependencyContentTarget": "目标实际位于依赖包中。请先调整 Skill 安装目录，包内容由包管理器维护：{{path}}",
+        "skillDirectoryConflict": "“{{skillName}}”和“{{otherName}}”都将安装到目录“{{directory}}”，请只选择一个。",
+        "skillDirectoryInUse": "“{{skillName}}”和“{{otherName}}”的安装目录名冲突（{{directory}}）。请核对安装位置后重试。",
         "skillPlacementTargetConflict": "「{{skillName}}」的目标 Skill 目录 {{targetPath}} 中存在无法管理的{{targetKind}}，请处理后重试。",
         "wellKnownScopeNotFound": "{{rootUrl}} 的 {{scopePath}} 下没有可用 Skill，请检查 scoped 地址。",
         "environmentUnavailable": "所选环境当前不可用。",

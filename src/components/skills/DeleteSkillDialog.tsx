@@ -19,6 +19,7 @@ import { useSkillDialogStore } from '@/stores/skill-dialog';
 import { executeSkillRemoval, openSkillRemoval } from '@/workflows/skill-remove';
 import type { RecoveryAction } from '@/bindings';
 import { InstallPath } from './InstallPath';
+import { formatAppError } from '@/utils/format-app-error';
 import './DeleteSkillDialog.css';
 
 export const DeleteSkillDialog = memo(function DeleteSkillDialog() {
@@ -63,6 +64,7 @@ export const DeleteSkillDialog = memo(function DeleteSkillDialog() {
     await openSkillRemoval(target.skill, target.context, target.projectPath);
   }, [target]);
 
+  const conflict = typeof feedback === 'object' ? feedback : null;
   const retryingPreview = feedback === 'previewError' && !preview;
   const recoveryRequired = recovery.length > 0;
   const hasCopies = preview?.physicalEntries.some((entry) => entry.kind === 'directory') ?? false;
@@ -103,7 +105,7 @@ export const DeleteSkillDialog = memo(function DeleteSkillDialog() {
                 <p>
                   {recoveryRequired
                     ? t('skills.deleteConfirm.recoveryRequired')
-                    : t(`skills.deleteConfirm.${feedback}`)}
+                    : conflict ? formatAppError(conflict, t) : t(`skills.deleteConfirm.${feedback}`)}
                 </p>
                 {recovery.map((action) => (
                   <RecoveryActions
@@ -173,9 +175,9 @@ export const DeleteSkillDialog = memo(function DeleteSkillDialog() {
           ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-3">
             <Button ref={cancelButtonRef} variant="outline" onClick={close} disabled={removing}>
-              {t(recoveryRequired ? 'common.close' : 'common.cancel')}
+              {t(recoveryRequired || conflict ? 'common.close' : 'common.cancel')}
             </Button>
-            {!recoveryRequired ? (
+            {!recoveryRequired && !conflict ? (
               <Button
                 variant="destructive"
                 onClick={retryingPreview ? retryPreview : confirm}

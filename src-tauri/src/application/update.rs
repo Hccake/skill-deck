@@ -28,6 +28,7 @@ use crate::application::source_evidence::{EvidenceAttempt, EvidenceFreshness};
 use crate::application::update_planner::LocalUpdateInspection;
 #[cfg(test)]
 use crate::application::update_planner::LockedUpdateSkill;
+use crate::core::lossless_lock::LosslessLockDocument;
 use crate::core::mutation::CancellationSignal;
 use crate::core::source_identity::SourceIdentity;
 use crate::environment::runtime::ObservedEntryId;
@@ -469,6 +470,11 @@ pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait UpdatePlanner: Send + Sync {
     /// 同一次预览在获取来源后共享规划数据，离开预览准备流程即释放。
     type Batch: Default + Sync;
+
+    fn current_lock<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+    ) -> UpdateFuture<'a, Result<LosslessLockDocument, AppError>>;
 
     fn inspect_items<'a>(
         &'a self,
@@ -929,6 +935,7 @@ where
                     )
                 }),
         );
+        let current_lock = tokio::sync::OnceCell::new();
         for (index, mut item) in prepared.items.into_iter().enumerate() {
             let skipped_paths = prepared
                 .preview
@@ -1004,6 +1011,20 @@ where
                     result.skipped_copy_paths =
                         (!skipped_paths.is_empty()).then_some(skipped_paths);
                     return Ok(result);
+                }
+                // 预览与确认之间可能新增争用同一目录的记录。整批只读取一次，提交时再核对。
+                for lock in item
+                    .plan
+                    .units
+                    .iter()
+                    .filter_map(|unit| unit.lock_mutation.as_ref())
+                {
+                    let document = current_lock
+                        .get_or_init(|| self.planner.current_lock(&prepared.request.context))
+                        .await
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    lock.check_directory_owners(document)?;
                 }
                 observe(UpdateExecutionProgress {
                     stage: UpdateExecutionStage::Updating,
@@ -1693,6 +1714,18 @@ mod tests {
 
     impl UpdatePlanner for Planner {
         type Batch = ();
+
+        fn current_lock<'a>(
+            &'a self,
+            _context: &'a SkillLocationRef,
+        ) -> UpdateFuture<'a, Result<LosslessLockDocument, AppError>> {
+            Box::pin(async {
+                Ok(LosslessLockDocument::empty(
+                    crate::core::lossless_lock::LockSchema::Project,
+                ))
+            })
+        }
+
         fn inspect_items<'a>(
             &'a self,
             request: &'a UpdateRequest,
@@ -2075,6 +2108,18 @@ mod tests {
 
     impl UpdatePlanner for PreparedPlanner {
         type Batch = ();
+
+        fn current_lock<'a>(
+            &'a self,
+            _context: &'a SkillLocationRef,
+        ) -> UpdateFuture<'a, Result<LosslessLockDocument, AppError>> {
+            Box::pin(async {
+                Ok(LosslessLockDocument::empty(
+                    crate::core::lossless_lock::LockSchema::Project,
+                ))
+            })
+        }
+
         fn inspect_items<'a>(
             &'a self,
             request: &'a UpdateRequest,

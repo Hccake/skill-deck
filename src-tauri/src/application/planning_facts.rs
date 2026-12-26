@@ -27,6 +27,14 @@ pub trait ScopePlanningSnapshotSource: Send + Sync {
         context: &'a SkillLocationRef,
     ) -> ScopePlanningFuture<'a, Result<ScopePlanningSnapshot, AppError>>;
 
+    /// 已准备的更新只需核对当前安装记录，无需重新计算内容或选择 Agent。
+    fn current_lock<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+    ) -> ScopePlanningFuture<'a, Result<LosslessLockDocument, AppError>> {
+        Box::pin(async move { Ok(self.snapshot(context).await?.lock_document) })
+    }
+
     /// 只读检查可以缩小旧记录的内容核验范围。写入计划始终读取完整快照。
     fn snapshot_for_check<'a>(
         &'a self,

@@ -2237,6 +2237,8 @@ async fn direct_download_commits_source_record_only_for_successful_installations
 
 #[cfg(test)]
 mod update_lifecycle {
+    mod directory_ownership;
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -3979,6 +3981,313 @@ mod update_lifecycle {
                 .join("SKILL.md")
                 .is_file());
         }
+    }
+
+    async fn eve_project() -> UpdateLifecycleFixture {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        write_json(
+            &fixture.project_path.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        fixture.install_historical_cli_fixture("eve");
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["version"] = json!(2);
+        doc["skills"]["alpha"]["computedHash"] = json!(fixture.remote.portable_hash("alpha"));
+        write_json(&lock, &doc).unwrap();
+        fixture
+    }
+
+    async fn assert_both_names_protected(fixture: &UpdateLifecycleFixture) {
+        let context = fixture.context();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        for name in ["ALPHA", "alpha"] {
+            let result = remove.preview(&context, name).await;
+            assert!(
+                matches!(result, Err(AppError::SkillDirectoryConflict { ref skill_name, ref other_name, existing:true, .. }) if skill_name == name && other_name != name),
+                "{name}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_mixed_eve_and_ordinary_names_cannot_claim_each_other() {
+        let fixture = eve_project().await;
+        let root = fixture.project_path.join(".agents/skills/alpha");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: ALPHA\ndescription: independent\n---\n",
+        )
+        .unwrap();
+        assert_both_names_protected(&fixture).await;
+        for agent in ["research", "writer"] {
+            assert!(fixture
+                .project_path
+                .join("agent/subagents")
+                .join(agent)
+                .join("skills/alpha/SKILL.md")
+                .is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_independent_links_with_different_names_cannot_be_removed_together() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        for (folder, name) in [(".codebuddy", "alpha"), (".agents", "ALPHA")] {
+            let target = fixture.project_path.join(folder).join("independent");
+            let link = fixture.project_path.join(folder).join("skills/alpha");
+            fs::create_dir_all(&target).unwrap();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            fs::write(
+                target.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: sample\n---\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            #[cfg(windows)]
+            junction::create(&target, &link).unwrap();
+        }
+        assert_both_names_protected(&fixture).await;
+    }
+
+    async fn assert_conflicting_installation_is_protected(fixture: &UpdateLifecycleFixture) {
+        let context = fixture.context();
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let original = fs::read(&lock_path).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        for name in ["alpha", "ALPHA"] {
+            assert!(
+                matches!(
+                    remove.preview(&context, name).await,
+                    Err(AppError::SkillDirectoryConflict {skill_name, other_name, directory, existing:true}) if skill_name == name && other_name != name && directory == "alpha"
+                ),
+                "removal allowed for {name}"
+            );
+        }
+        let acquirer = || {
+            InstalledSkillPayloadAcquirer::new(
+                fixture.payloads.clone(),
+                fixture.environments.clone(),
+            )
+        };
+        let copy = CopyService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.payloads.clone(),
+            acquirer(),
+            fixture.executor(),
+            RuntimeCopyProjectComparator::new(fixture.environments.clone()),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let manage = ManageAgentsService::new(
+            fixture.facts.clone(),
+            ScopeSkillPlacementResolver::new(fixture.targets.clone()),
+            fixture.targets.clone(),
+            fixture.payloads.clone(),
+            acquirer(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let copy_result = copy.selection(&context, "alpha").await;
+        let manage_result = manage.selection(&context, "alpha").await;
+        let batch = fixture
+            .update_service()
+            .prepare(
+                &UpdateRequest {
+                    context,
+                    skill_names: vec!["alpha".into(), "beta".into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            copy_result.is_err() && manage_result.is_err(),
+            "copy accepted: {}, manage accepted: {}",
+            copy_result.is_ok(),
+            manage_result.is_ok()
+        );
+        assert_eq!(batch.preview.blocked.len(), 1);
+        assert_eq!(batch.preview.blocked[0].skill_name, "alpha");
+        assert_eq!(batch.preview.skills[0].skill_name, "beta");
+        assert_eq!(fs::read(&lock_path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn native_shared_directory_blocks_copy_manage_and_only_affected_updates() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let mut locked = read_json(&lock_path).unwrap();
+        locked["skills"]["ALPHA"] = locked["skills"]["beta"].clone();
+        write_json(&lock_path, &locked).unwrap();
+        assert_conflicting_installation_is_protected(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn native_conflicting_private_copy_preserves_both_names_and_the_only_record() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        let canonical = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        let private = fixture
+            .project_path
+            .join(".codebuddy/skills/alpha/SKILL.md");
+        let original = fs::read(&canonical).unwrap();
+        let other = "---\nname: ALPHA\ndescription: private copy\n---\n";
+        fs::write(&private, other).unwrap();
+        assert_conflicting_installation_is_protected(&fixture).await;
+        assert_eq!(fs::read(&canonical).unwrap(), original);
+        assert_eq!(fs::read_to_string(&private).unwrap(), other);
+    }
+
+    #[tokio::test]
+    async fn native_conflicting_private_copy_with_unknown_owner_is_kept() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        let private = fixture
+            .project_path
+            .join(".codebuddy/skills/alpha/SKILL.md");
+        let original = fs::read(&private).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let context = fixture.context();
+        assert!(remove.preview(&context, "alpha").await.is_ok());
+        fs::write(&private, "---\nname: ALPHA\n---\n").unwrap();
+        assert!(remove.preview(&context, "alpha").await.is_err());
+        fs::remove_file(&private).unwrap();
+        assert!(remove.preview(&context, "alpha").await.is_err());
+        fs::write(&private, original).unwrap();
+        assert!(remove.preview(&context, "alpha").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_conflicting_eve_subagents_cannot_share_a_directory_name() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        write_json(
+            &fixture.project_path.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        fixture.install_historical_cli_fixture("eve");
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let mut lock = read_json(&lock_path).unwrap();
+        lock["version"] = json!(2);
+        lock["skills"]["alpha"]["subagents"] = json!(["research"]);
+        let research = fixture
+            .project_path
+            .join("agent/subagents/research/skills/alpha/SKILL.md");
+        let writer = fixture
+            .project_path
+            .join("agent/subagents/writer/skills/alpha/SKILL.md");
+        let original = fs::read(&research).unwrap();
+        assert_eq!(fs::read(&writer).unwrap(), original);
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let context = fixture.context();
+        for recorded in [true, false] {
+            if recorded {
+                lock["skills"]["ALPHA"] = lock["skills"]["alpha"].clone();
+                lock["skills"]["ALPHA"]["subagents"] = json!(["writer"]);
+                lock["skills"]["ALPHA"]["skillPath"] = json!("skills/ALPHA/SKILL.md");
+            } else {
+                lock["skills"].as_object_mut().unwrap().remove("ALPHA");
+            }
+            write_json(&lock_path, &lock).unwrap();
+            let manage = ManageAgentsService::new(
+                fixture.facts.clone(),
+                ScopeSkillPlacementResolver::new(fixture.targets.clone()),
+                fixture.targets.clone(),
+                fixture.payloads.clone(),
+                InstalledSkillPayloadAcquirer::new(
+                    fixture.payloads.clone(),
+                    fixture.environments.clone(),
+                ),
+                fixture.executor(),
+                Arc::new(EmptyLibraryCandidateSource),
+            );
+            let preview = remove.preview(&context, "alpha").await;
+            let selection = manage.selection(&context, "alpha").await;
+            let batch = fixture
+                .update_service()
+                .prepare(
+                    &UpdateRequest {
+                        context: context.clone(),
+                        skill_names: vec!["alpha".into()],
+                    },
+                    CancellationSignal::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                preview.is_err() && selection.is_err() && batch.preview.skills.is_empty(),
+                "writer recorded={recorded}: removal={}, management={}, updates={}",
+                preview.is_ok(),
+                selection.is_ok(),
+                batch.preview.skills.len()
+            );
+            assert_eq!(batch.preview.blocked[0].skill_name, "alpha");
+            assert_eq!(fs::read(&research).unwrap(), original);
+            assert_eq!(fs::read(&writer).unwrap(), original);
+            assert_eq!(read_json(&lock_path).unwrap(), lock);
+        }
+        lock["skills"]["alpha"]["subagents"] = json!(["research", "writer"]);
+        write_json(&lock_path, &lock).unwrap();
+        assert!(remove.preview(&context, "alpha").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_prepared_update_cannot_replace_a_newly_shared_directory() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        fixture.publish_change("alpha").await;
+        let service = fixture.update_service();
+        let request = UpdateRequest {
+            context: fixture.context(),
+            skill_names: vec!["alpha".into()],
+        };
+        let prepared = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 1);
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let path = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        let original = fs::read(&path).unwrap();
+        let mut locked = read_json(&lock_path).unwrap();
+        locked["skills"]["ALPHA"] = locked["skills"]["beta"].clone();
+        write_json(&lock_path, &locked).unwrap();
+        let result = service
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(read_json(&lock_path).unwrap(), locked);
+        assert!(
+            result.skills[0].mutation.is_none(),
+            "a new competing record must block the write before staging"
+        );
+        assert_no_staging_leaks(&fixture.project_path).unwrap();
     }
 
     #[tokio::test]

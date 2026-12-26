@@ -8,7 +8,11 @@ use crate::core::mutation::CancellationSignal;
 use crate::environment::content_manifest::{
     ContentManifest, ContentManifestReader, ContentManifestTarget,
 };
+use crate::environment::inspection::{
+    RawSkillMetadata, SkillMetadataSource, MAX_FRONTMATTER_BYTES_PER_FILE,
+};
 use crate::environment::native::content_manifest::NativeContentManifestReader;
+use crate::environment::native::inspection::NativeInspector;
 use crate::environment::native::tree::{inspect_entry_no_follow, project_target, NativeEntryKind};
 use crate::environment::path_mapping::{windows_storage_owner, WindowsStorageOwner};
 use crate::environment::runtime::{
@@ -21,6 +25,7 @@ use crate::environment::types::{
 };
 use crate::environment::wsl::operations::content_manifest as wsl_content_manifest;
 use crate::environment::wsl::operations::entry::inspect_entries;
+use crate::environment::wsl::operations::inspection::WslInspector;
 use crate::environment::wsl::operations::projection::{project_targets, ProjectedPosixTarget};
 use crate::environment::wsl::{WslRuntime, WslSession};
 use crate::error::AppError;
@@ -340,6 +345,13 @@ pub trait TargetFactResolver: Send + Sync {
         cancellation: Option<CancellationSignal>,
     ) -> TargetFactFuture<'a, Result<Vec<ResolvedTargetFact>, AppError>>;
 
+    fn read_skill_metadata<'a>(
+        &'a self,
+        _documents: &'a [ResourceLocator],
+    ) -> TargetFactFuture<'a, Result<Vec<RawSkillMetadata>, AppError>> {
+        Box::pin(async { Err(AppError::StaleTarget) })
+    }
+
     fn resolve_environment<'a>(
         &'a self,
         environment: &'a EnvironmentRef,
@@ -376,6 +388,29 @@ impl TargetFactResolver for RuntimeTargetFactResolver {
         cancellation: Option<CancellationSignal>,
     ) -> TargetFactFuture<'a, Result<Vec<ResolvedTargetFact>, AppError>> {
         self.resolve_environment(&context.environment, logical_destinations, cancellation)
+    }
+
+    fn read_skill_metadata<'a>(
+        &'a self,
+        documents: &'a [ResourceLocator],
+    ) -> TargetFactFuture<'a, Result<Vec<RawSkillMetadata>, AppError>> {
+        Box::pin(async move {
+            let Some(first) = documents.first() else {
+                return Ok(Vec::new());
+            };
+            match &first.environment {
+                EnvironmentRef::Native => {
+                    NativeInspector::new(EnvironmentRef::Native)
+                        .read(documents, MAX_FRONTMATTER_BYTES_PER_FILE)
+                        .await
+                }
+                EnvironmentRef::Wsl { distro_name } => {
+                    WslInspector::new(self.environments.workspace(distro_name)?)
+                        .read(documents, MAX_FRONTMATTER_BYTES_PER_FILE)
+                        .await
+                }
+            }
+        })
     }
 
     fn resolve_environment<'a>(

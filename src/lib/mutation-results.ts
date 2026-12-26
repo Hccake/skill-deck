@@ -18,6 +18,7 @@ const ERROR_CODES = new Set<OperationErrorCode>([
   'validation',
   'noUpdateTargets',
   'skillPlacementTargetConflict',
+  'skillDirectoryConflict',
   'wellKnownScopeNotFound',
   'environmentUnavailable',
   'storageUnsupported',
@@ -50,6 +51,9 @@ export function formatMutationError(error: ErrorReport, t: Translate): string {
   const parameters = code !== 'unknown' && Object.keys(error.parameters).length > 0
     ? error.parameters
     : undefined;
+  if (code === 'skillDirectoryConflict' && parameters?.existing === 'true') {
+    return t('mutation.result.errors.skillDirectoryInUse', parameters);
+  }
   if (code === 'skillPlacementTargetConflict' && parameters?.targetKind) {
     return t(`mutation.result.errors.${code}`, {
       ...parameters,

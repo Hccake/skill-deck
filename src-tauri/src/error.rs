@@ -247,6 +247,18 @@ pub enum AppError {
     #[error("download source rate limit is active")]
     DownloadRateLimited { retry_at_epoch_ms: Option<u64> },
 
+    #[error("Skills '{skill_name}' and '{other_name}' share the directory '{directory}'")]
+    SkillDirectoryConflict {
+        #[serde(rename = "skillName")]
+        #[specta(rename = "skillName")]
+        skill_name: String,
+        #[serde(rename = "otherName")]
+        #[specta(rename = "otherName")]
+        other_name: String,
+        directory: String,
+        existing: bool,
+    },
+
     #[error("Direct download cannot replace an existing target: {target}")]
     DirectDownloadConflict { target: String },
 

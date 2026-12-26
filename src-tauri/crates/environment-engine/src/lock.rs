@@ -186,7 +186,20 @@ pub fn apply(
             field: "version".into(),
         });
     }
-    for key in affected_keys(&mutation.entry) {
+    // 旧键迁移只允许涉及本次变更的键。其他同目录记录即使在预览中出现过，也不能共用写入权限。
+    let affected = affected_keys(&mutation.entry);
+    let directories = affected
+        .iter()
+        .map(|key| crate::directory::skill_directory_name(key))
+        .collect::<Vec<_>>();
+    for key in document.skills().keys() {
+        if !affected.contains(&key.as_str())
+            && directories.contains(&crate::directory::skill_directory_name(key))
+        {
+            return Err(LockError::EntryConflict { key: key.clone() });
+        }
+    }
+    for key in affected {
         let expected =
             mutation
                 .expected_entries

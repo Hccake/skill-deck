@@ -88,6 +88,19 @@ describe('DeleteSkillDialog', () => {
     });
   });
 
+  it('explains a name conflict without offering to delete from an invalid preview', () => {
+    useSkillDialogStore.setState({
+      deletePreview: null,
+      deleteFeedback: {
+        kind: 'skillDirectoryConflict',
+        data: { skillName: 'toolkit', otherName: 'Toolkit', directory: 'toolkit', existing: true },
+      },
+    });
+    render(<DeleteSkillDialog />);
+    expect(screen.getByRole('alert').textContent).toContain('skillDirectoryInUse');
+    expect(screen.queryByRole('button', { name: 'skills.deleteConfirm.confirm' })).toBeNull();
+  });
+
   it('shows the complete removal scope and submits one confirmation', async () => {
     render(<DeleteSkillDialog />);
 

@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
 use serde_json::{Map, Value};
 
 use crate::error::{AppError, LockConflictTarget};
@@ -33,6 +36,7 @@ impl LockRootSnapshot {
 #[derive(Debug, Clone)]
 pub struct LosslessLockDocument {
     root: Value,
+    directory_keys: OnceLock<BTreeMap<String, Vec<String>>>,
     project_conversion: Option<environment_engine::lock::ProjectLockConversion>,
 }
 
@@ -40,19 +44,13 @@ impl LosslessLockDocument {
     pub fn parse_scoped(bytes: &[u8], schema: LockSchema) -> Result<Self, AppError> {
         let root =
             environment_engine::lock::read_document(bytes, schema).map_err(map_document_error)?;
-        Ok(Self {
-            root,
-            project_conversion: None,
-        })
+        Ok(Self::new(root))
     }
 
     pub fn parse_for_display(bytes: &[u8], schema: LockSchema) -> Result<Self, AppError> {
         let root = environment_engine::lock::read_document_for_display(bytes, schema)
             .map_err(map_document_error)?;
-        Ok(Self {
-            root,
-            project_conversion: None,
-        })
+        Ok(Self::new(root))
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, AppError> {
@@ -65,22 +63,24 @@ impl LosslessLockDocument {
                 message: "lock skills must be a JSON object".to_string(),
             });
         }
-        Ok(Self {
-            root,
-            project_conversion: None,
-        })
+        Ok(Self::new(root))
     }
 
     pub fn empty(schema: LockSchema) -> Self {
-        let version = schema.current_version();
+        Self::new(serde_json::json!({ "version": schema.current_version(), "skills": {} }))
+    }
+
+    fn new(root: Value) -> Self {
         Self {
-            root: serde_json::json!({ "version": version, "skills": {} }),
+            root,
             project_conversion: None,
+            directory_keys: OnceLock::new(),
         }
     }
 
     /// 只读检查在计算旧摘要之前缩小记录范围，原名和旧目录名都参与冲突判断。
     pub(crate) fn select_for_check(&mut self, keys: &std::collections::BTreeSet<String>) {
+        self.directory_keys.take();
         self.root["skills"]
             .as_object_mut()
             .expect("validated skills")
@@ -159,6 +159,9 @@ impl LosslessLockDocument {
                 },
             });
         }
+        if field == "skills" {
+            self.directory_keys.take();
+        }
         self.root
             .as_object_mut()
             .expect("validated lock root")
@@ -176,6 +179,23 @@ impl LosslessLockDocument {
         self.root
     }
 
+    /// 同一份安装记录只按目录分组一次。批量预览和旧记录转换共用这一分组。
+    pub(crate) fn keys_for_directory(&self, directory: &str) -> &[String] {
+        self.directory_keys
+            .get_or_init(|| {
+                let mut keys = BTreeMap::<String, Vec<String>>::new();
+                for name in self.skills().keys() {
+                    keys.entry(crate::core::skill::sanitize_name(name))
+                        .or_default()
+                        .push(name.clone());
+                }
+                keys
+            })
+            .get(directory)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn skills(&self) -> &Map<String, Value> {
         self.root["skills"].as_object().expect("validated skills")
     }
@@ -186,10 +206,7 @@ pub fn convert_legacy_project_document(
 ) -> Result<LosslessLockDocument, AppError> {
     let root = environment_engine::lock::convert_legacy_project_document(document.root)
         .map_err(map_document_error)?;
-    Ok(LosslessLockDocument {
-        root,
-        project_conversion: None,
-    })
+    Ok(LosslessLockDocument::new(root))
 }
 
 fn map_document_error(error: environment_engine::lock::LockError) -> AppError {

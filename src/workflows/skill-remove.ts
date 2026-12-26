@@ -1,4 +1,5 @@
 import { toast } from 'sonner';
+import { skillPlacementError } from '@/utils/to-app-error';
 import { previewRemove, removeSkill } from '@/hooks/useTauriApi';
 import { getSkillIdentity, isSameSkillIdentity } from '@/lib/skills/identity';
 import { useSkillDetailStore } from '@/stores/skill-detail';
@@ -62,9 +63,9 @@ export async function openSkillRemoval(
     const current = useSkillDialogStore.getState();
     if (requestGeneration !== removalPreviewGeneration || current.deleteTarget?.skill !== skill) return;
     current.setDeletePreview(preview);
-  } catch {
+  } catch (error) {
     if (requestGeneration === removalPreviewGeneration) {
-      useSkillDialogStore.getState().setDeleteFeedback('previewError');
+      useSkillDialogStore.getState().setDeleteFeedback(skillPlacementError(error) ?? 'previewError');
     }
   } finally {
     const current = useSkillDialogStore.getState();
@@ -136,6 +137,11 @@ export async function executeSkillRemoval(): Promise<SkillRemovalOutcome> {
     if (isStaleRemovalError(error)) {
       await reloadSkillRemoval(deleteTarget);
       return { status: 'stale' };
+    }
+    const conflict = skillPlacementError(error);
+    if (conflict) {
+      useSkillDialogStore.setState({ deletePreview: null, deleteFeedback: conflict });
+      return { status: 'failed' };
     }
     useSkillDialogStore.getState().setDeleteFeedback('executionError');
     toast.error(appendCrossStorageFailureGuidance(

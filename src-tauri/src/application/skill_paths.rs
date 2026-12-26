@@ -135,24 +135,58 @@ impl SkillPathObserver {
     where
         T: TargetFactResolver + ContentManifestReader + ?Sized,
     {
-        if requests.is_empty() {
+        Self::resolve_install_targets(
+            targets,
+            root,
+            requests
+                .into_iter()
+                .map(|request| request.skill_name)
+                .collect(),
+            std::iter::empty(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn resolve_install_targets<T>(
+        targets: &T,
+        root: &ResolvedSkillRoot,
+        requested_names: Vec<String>,
+        existing_names: impl IntoIterator<Item = String>,
+        cancellation: Option<CancellationSignal>,
+    ) -> Result<Vec<ResolvedSkillTarget>, AppError>
+    where
+        T: TargetFactResolver + ContentManifestReader + ?Sized,
+    {
+        if requested_names.is_empty() {
             return Err(AppError::Validation {
                 field: Some("skills".to_string()),
                 message: "at least one Skill is required".to_string(),
             });
         }
-        let mut logical_names = BTreeSet::new();
-        let mut install_dir_names = Vec::with_capacity(requests.len());
-        let mut destinations = Vec::with_capacity(requests.len());
-        for request in &requests {
-            if !logical_names.insert(request.skill_name.clone()) {
-                return Err(skill_name_conflict(&request.skill_name));
+        let mut destinations = Vec::with_capacity(requested_names.len());
+        let mut requested = BTreeSet::new();
+        let mut directories = Vec::with_capacity(requested_names.len());
+        for name in &requested_names {
+            if !requested.insert(name.as_str()) {
+                return Err(skill_name_conflict(name));
             }
-            let install_dir_name = InstalledSkillResolver::install_dir_name(&request.skill_name)?;
-            destinations.push(root.root.join_child(&install_dir_name));
-            install_dir_names.push(install_dir_name);
+            let directory = InstalledSkillResolver::install_dir_name(name)?;
+            destinations.push(root.root.join_child(&directory));
+            directories.push(directory);
         }
 
+        // 一次解析所有目标的物理位置。历史记录只参与归属核对，不读取无关目录的内容。
+        let mut other_names = Vec::new();
+        for name in existing_names {
+            if !requested.contains(name.as_str()) {
+                destinations.push(
+                    root.root
+                        .join_child(&InstalledSkillResolver::install_dir_name(&name)?),
+                );
+                other_names.push(name);
+            }
+        }
         let facts = targets
             .resolve_environment(&root.environment, &destinations, cancellation)
             .await?;
@@ -160,18 +194,32 @@ impl SkillPathObserver {
             return Err(AppError::StaleTarget);
         }
 
-        let mut physical_skills = BTreeMap::new();
-        let mut resolved = Vec::with_capacity(requests.len());
-        for ((request, install_dir_name), canonical) in
-            requests.into_iter().zip(install_dir_names).zip(facts)
-        {
-            if let Some(existing) =
-                physical_skills.insert(canonical.key.clone(), request.skill_name.clone())
-            {
-                if existing != request.skill_name {
-                    return Err(skill_name_conflict(&request.skill_name));
-                }
+        let mut owners = BTreeMap::new();
+        for (index, fact) in facts[..requested_names.len()].iter().enumerate() {
+            if let Some(previous) = owners.insert(&fact.key, index) {
+                return Err(AppError::SkillDirectoryConflict {
+                    skill_name: requested_names[index].clone(),
+                    other_name: requested_names[previous].clone(),
+                    directory: directories[index].clone(),
+                    existing: false,
+                });
             }
+        }
+        for (other_name, fact) in other_names.into_iter().zip(&facts[requested_names.len()..]) {
+            if let Some(&index) = owners.get(&fact.key) {
+                return Err(AppError::SkillDirectoryConflict {
+                    skill_name: requested_names[index].clone(),
+                    other_name,
+                    directory: directories[index].clone(),
+                    existing: true,
+                });
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(requested_names.len());
+        for ((skill_name, install_dir_name), canonical) in
+            requested_names.into_iter().zip(directories).zip(facts)
+        {
             let target_revision = TargetRevision(stable_digest(&(
                 "skill-target-revision-v1",
                 &canonical.key,
@@ -192,7 +240,7 @@ impl SkillPathObserver {
                 ContentRevision(None)
             };
             resolved.push(ResolvedSkillTarget {
-                skill_name: request.skill_name,
+                skill_name,
                 root: root.clone(),
                 install_dir_name,
                 target: canonical,
@@ -200,44 +248,6 @@ impl SkillPathObserver {
                 content_revision,
             });
         }
-        Ok(resolved)
-    }
-
-    pub async fn resolve_install_targets<T>(
-        targets: &T,
-        root: &ResolvedSkillRoot,
-        requested_names: Vec<String>,
-        existing_names: impl IntoIterator<Item = String>,
-        cancellation: Option<CancellationSignal>,
-    ) -> Result<Vec<ResolvedSkillTarget>, AppError>
-    where
-        T: TargetFactResolver + ContentManifestReader + ?Sized,
-    {
-        if requested_names.is_empty() {
-            return Err(AppError::Validation {
-                field: Some("skills".to_string()),
-                message: "at least one Skill is required".to_string(),
-            });
-        }
-        let requested_count = requested_names.len();
-        let requested = requested_names.iter().cloned().collect::<BTreeSet<_>>();
-        let mut names = requested_names;
-        names.extend(
-            existing_names
-                .into_iter()
-                .filter(|name| !requested.contains(name)),
-        );
-        let mut resolved = Self::resolve_skill_targets(
-            targets,
-            root,
-            names
-                .into_iter()
-                .map(|skill_name| SkillTargetRequest { skill_name })
-                .collect(),
-            cancellation,
-        )
-        .await?;
-        resolved.truncate(requested_count);
         Ok(resolved)
     }
 
@@ -554,6 +564,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_targets_isolate_unrelated_existing_directory_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("ce-review");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("SKILL.md"), "original").unwrap();
+        let resolved = context(
+            EnvironmentRef::Native,
+            SkillLocation::Global,
+            &root.path().to_string_lossy(),
+            None,
+        );
+        let collection =
+            SkillPathObserver::resolve_installed_collection(&resolved, "environment-v1").unwrap();
+        let targets = RuntimeTargetFactResolver::new(Arc::new(
+            crate::environment::wsl::WslRuntime::default(),
+        ));
+        let records = ["CE Review".to_string(), "ce-review".to_string()];
+        let observed = SkillPathObserver::resolve_install_targets(
+            &targets,
+            &collection,
+            vec!["independent".into()],
+            records.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].skill_name, "independent");
+        for name in ["CE Review", "CE:Review"] {
+            let error = SkillPathObserver::resolve_install_targets(
+                &targets,
+                &collection,
+                vec![name.into()],
+                records.clone(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, AppError::SkillDirectoryConflict {
+                ref skill_name, ref other_name, ref directory, existing: true
+            } if skill_name == name && other_name != name && directory == "ce-review"));
+            let report =
+                crate::application::mutation::result::ErrorReport::from_app_error(error, None);
+            assert_eq!(report.parameters["skillName"], name);
+            assert_eq!(report.parameters["directory"], "ce-review");
+            assert_eq!(report.parameters["existing"], "true");
+        }
+        assert_eq!(
+            fs::read_to_string(existing.join("SKILL.md")).unwrap(),
+            "original"
+        );
+    }
+
+    #[tokio::test]
     async fn different_skill_names_cannot_resolve_to_one_physical_directory() {
         let resolved = context(
             EnvironmentRef::Native,
@@ -579,7 +643,8 @@ mod tests {
                 None,
             )
             .await,
-            Err(AppError::Validation { field: Some(field), .. }) if field == "skillName"
+            Err(AppError::SkillDirectoryConflict { skill_name, other_name, directory, existing: false })
+                if skill_name == "ce review" && other_name == "ce:review" && directory == "ce-review"
         ));
     }
 }

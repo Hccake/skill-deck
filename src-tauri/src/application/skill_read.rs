@@ -1298,10 +1298,7 @@ fn parse_skill_frontmatter(bytes: &[u8]) -> Option<SkillFrontmatter> {
 
 fn parse_skill_frontmatter_allow_missing_name(bytes: &[u8]) -> Option<SkillFrontmatter> {
     let content = std::str::from_utf8(bytes).ok()?;
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let rest = content.strip_prefix("---")?;
-    let end = rest.find("---")?;
-    let frontmatter: SkillFrontmatter = serde_yaml::from_str(rest[..end].trim()).ok()?;
+    let frontmatter = crate::core::skill::parse_skill_header(content).ok()?;
     (!frontmatter.description.is_empty()).then_some(frontmatter)
 }
 

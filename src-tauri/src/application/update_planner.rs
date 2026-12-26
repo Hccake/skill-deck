@@ -137,6 +137,13 @@ where
 {
     type Batch = tokio::sync::OnceCell<Result<ScopePlanningSnapshot, AppError>>;
 
+    fn current_lock<'a>(
+        &'a self,
+        context: &'a crate::environment::types::SkillLocationRef,
+    ) -> UpdateFuture<'a, Result<crate::core::lossless_lock::LosslessLockDocument, AppError>> {
+        self.facts.current_lock(context)
+    }
+
     fn inspect_items<'a>(
         &'a self,
         request: &'a UpdateRequest,
@@ -1375,6 +1382,16 @@ mod tests {
         }
 
         impl TargetFactResolver for CountingTargets {
+            fn read_skill_metadata<'a>(
+                &'a self,
+                documents: &'a [ResourceLocator],
+            ) -> crate::environment::planning::TargetFactFuture<
+                'a,
+                Result<Vec<crate::environment::inspection::RawSkillMetadata>, AppError>,
+            > {
+                self.inner.read_skill_metadata(documents)
+            }
+
             fn resolve<'a>(
                 &'a self,
                 context: &'a SkillLocationRef,

@@ -24,10 +24,12 @@ pub(crate) fn select_legacy_records(
     if document.version()? == 1 {
         let mut keys = names.clone();
         for name in names {
-            keys.insert(
-                SkillDirectoryName::try_from(name.as_str())?
-                    .as_ref()
-                    .to_owned(),
+            let directory = SkillDirectoryName::try_from(name.as_str())?;
+            keys.extend(
+                document
+                    .keys_for_directory(directory.as_ref())
+                    .iter()
+                    .cloned(),
             );
         }
         document.select_for_check(&keys);

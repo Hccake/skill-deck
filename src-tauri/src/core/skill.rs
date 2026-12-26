@@ -36,36 +36,31 @@ fn deserialize_internal<'de, D: serde::Deserializer<'de>>(
 pub struct SkillFrontmatter {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub metadata: Option<SkillMetadata>,
 }
 
-/// 解析已经由所属 Environment 读取的 SKILL.md 内容。
-///
-/// Discovery selector 通过该入口共享 Native 与 WSL 的 frontmatter 语义，
-/// filesystem 访问仍由各自的 inventory collector 负责。
-pub fn parse_skill_md_content(content: &str) -> Result<SkillFrontmatter, AppError> {
+/// 读取文件头中的已有字段。核对安装名称时，旧文件可能没有描述。
+pub(crate) fn parse_skill_header(content: &str) -> Result<SkillFrontmatter, AppError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    // 检查是否以 --- 开头
-    if !content.starts_with("---") {
-        return Err(AppError::InvalidSkillMd {
+    let rest = content
+        .strip_prefix("---")
+        .ok_or_else(|| AppError::InvalidSkillMd {
             message: "Missing frontmatter delimiter".to_string(),
-        });
-    }
+        })?;
+    let (yaml, _) = rest
+        .split_once("---")
+        .ok_or_else(|| AppError::InvalidSkillMd {
+            message: "Unclosed frontmatter delimiter".to_string(),
+        })?;
+    Ok(serde_yaml::from_str(yaml.trim())?)
+}
 
-    // 找到第二个 ---
-    let rest = &content[3..];
-    let end_pos = rest.find("---").ok_or_else(|| AppError::InvalidSkillMd {
-        message: "Unclosed frontmatter delimiter".to_string(),
-    })?;
-
-    // 提取 YAML 部分（跳过开头的换行符）
-    let yaml_content = rest[..end_pos].trim();
-
-    // 解析 YAML
-    let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml_content)?;
-
+/// 发现和安装 Skill 时同时校验名称与描述。
+pub fn parse_skill_md_content(content: &str) -> Result<SkillFrontmatter, AppError> {
+    let frontmatter = parse_skill_header(content)?;
     // 验证必填字段
     if frontmatter.name.is_empty() {
         return Err(AppError::InvalidSkillMd {
@@ -81,45 +76,7 @@ pub fn parse_skill_md_content(content: &str) -> Result<SkillFrontmatter, AppErro
     Ok(frontmatter)
 }
 
-/// Sanitize skill 名称
-/// 对应 CLI: sanitizeName (installer.ts:39-54)
-pub fn sanitize_name(name: &str) -> String {
-    let sanitized: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-
-    // 合并连续的 -
-    let mut result = String::new();
-    let mut prev_hyphen = false;
-    for c in sanitized.chars() {
-        if c == '-' {
-            if !prev_hyphen {
-                result.push(c);
-            }
-            prev_hyphen = true;
-        } else {
-            result.push(c);
-            prev_hyphen = false;
-        }
-    }
-
-    // 去除首尾的 . 和 -
-    let trimmed = result.trim_matches(|c| c == '.' || c == '-');
-
-    if trimmed.is_empty() {
-        "unnamed-skill".to_string()
-    } else {
-        trimmed.chars().take(255).collect()
-    }
-}
+pub use environment_engine::directory::skill_directory_name as sanitize_name;
 
 /// 已安装 Skill 的位置类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

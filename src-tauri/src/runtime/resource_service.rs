@@ -9,12 +9,10 @@ use crate::application::resources::{
     AuthorizedResourceOpener, AuthorizedResourceReader, ResolvedResourceContext,
     ResourceContextSource, ResourceFuture, ResourceService, SkillIdentity,
 };
-use crate::application::scope_skill_placements::{
-    observe_scope_skill_placements, readable_placements,
-};
+use crate::application::scope_skill_placements::{locate_skill_placements, readable_placements};
 use crate::application::skill_libraries::SkillLibraryRepository;
 use crate::environment::opener::SystemResourceOpener;
-use crate::environment::planning::RuntimeTargetFactResolver;
+use crate::environment::planning::{RuntimeTargetFactResolver, TargetFactResolver};
 use crate::environment::types::{EnvironmentRef, ResourceLocator, SkillLocationRef};
 use crate::environment::wsl::WslRuntime;
 use crate::error::AppError;
@@ -64,19 +62,45 @@ impl ResourceContextSource for RuntimeResourceContextSource {
                 &std::collections::BTreeSet::from([skill]),
             )
             .await?;
-            let observed = observe_scope_skill_placements(
+            let observed = locate_skill_placements(
                 &self.targets,
                 &identity.context,
                 &identity.skill_name,
-                &facts,
+                &facts.lock_document,
                 &catalog,
             )
             .await?;
             let placements = observed.describe(&catalog, &libraries)?;
-            Ok(readable_placements(&placements)
-                .into_iter()
-                .map(|placement| placement.entry.fact.destination.clone())
-                .collect())
+            let candidates = readable_placements(&placements);
+            let documents = candidates
+                .iter()
+                .map(|placement| placement.entry.fact.destination.join_child("SKILL.md"))
+                .collect::<Vec<_>>();
+            let metadata = self.targets.read_skill_metadata(&documents).await?;
+            if metadata.len() != candidates.len() {
+                return Err(AppError::StaleTarget);
+            }
+            let mut matches = Vec::new();
+            for ((candidate, path), data) in candidates.into_iter().zip(documents).zip(metadata) {
+                if path != data.locator {
+                    return Err(AppError::StaleTarget);
+                }
+                if data.error_code.is_some() {
+                    continue;
+                }
+                let belongs = if candidate.content.uses_eve_payload() {
+                    observed.resolved.lock_key == identity.skill_name
+                } else {
+                    std::str::from_utf8(&data.bytes)
+                        .ok()
+                        .and_then(|text| crate::core::skill::parse_skill_header(text).ok())
+                        .is_some_and(|header| header.name == identity.skill_name)
+                };
+                if belongs {
+                    matches.push(candidate.entry.fact.destination.clone());
+                }
+            }
+            Ok(matches)
         })
     }
 

@@ -13,7 +13,6 @@ import type {
   AgentSelectionSubmission,
   InstalledSkill,
   ManageAgentSelectionSnapshot,
-  RecoveryAction,
   SkillLocationRef,
 } from '@/bindings';
 import { AgentSelectionPanel } from '@/components/agents/selection/AgentSelectionPanel';
@@ -22,6 +21,7 @@ import {
   type AgentSelectionSessionController,
   type ManageAgentSelectionSessionRequest,
 } from '@/hooks/useAgentSelectionSession';
+import { formatAppError } from '@/utils/format-app-error';
 import { RecoveryActions } from '@/components/recovery/RecoveryActions';
 import { useBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 import { useDialogReturnFocus } from '@/hooks/useDialogReturnFocus';
@@ -126,15 +126,16 @@ function ReadySession({
 }) {
   const { t } = useTranslation();
   const writeBlocked = useBusinessWriteBlocked();
-  const [feedback, setFeedback] = useState<ManageAgentsOutcome['status'] | null>(null);
-  const [recovery, setRecovery] = useState<RecoveryAction[]>([]);
+  const [feedback, setFeedback] = useState<ManageAgentsOutcome | null>(null);
+  const recovery = feedback?.status === 'recoveryRequired' ? feedback.recovery : [];
+  const error = feedback?.status === 'failed' ? feedback.error : undefined;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const automaticRepair = useMemo(() => agentSelection.optionStates.some((state) => (
     state.initialSelected && state.selectedEffect === 'repair'
   )), [agentSelection.optionStates]);
   const userModified = agentSelection.isDirty;
   const hasActionableChanges = userModified || automaticRepair;
-  const confirmationRequired = feedback === 'confirmationRequired';
+  const confirmationRequired = feedback?.status === 'confirmationRequired';
 
   const requestClose = useCallback(() => {
     if (userModified) setConfirmDiscard(true);
@@ -146,7 +147,6 @@ function ReadySession({
   }, [onClose, requestClose, requestCloseRef]);
   const save = async () => {
     setFeedback(null);
-    setRecovery([]);
     onSavingChange(true);
     try {
       const outcome = await onSave(agentSelection.submission, confirmationRequired);
@@ -154,11 +154,10 @@ function ReadySession({
         agentSelection.acceptSnapshot(outcome.snapshot);
         setFeedback(null);
       } else {
-        setFeedback(outcome.status);
+        setFeedback(outcome);
       }
-      if (outcome.status === 'recoveryRequired') setRecovery(outcome.recovery);
     } catch {
-      setFeedback('failed');
+      setFeedback({ status: 'failed' });
     } finally {
       onSavingChange(false);
     }
@@ -171,12 +170,12 @@ function ReadySession({
         data-slot="manage-agents-scroll-content"
         className="min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-6 py-5"
       >
-        {feedback && feedback !== 'succeeded' ? (
+        {feedback && feedback.status !== 'succeeded' ? (
           <div role="alert" className="mb-4 flex gap-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm">
             <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
             <span className="space-y-1">
-              <span className="block font-medium">{t(`skills.manageAgents.${feedback}`)}</span>
-              {feedback === 'failed' ? <span className="block text-muted-foreground">{t('skills.manageAgents.failedDescription')}</span> : null}
+              <span className="block font-medium">{error ? formatAppError(error, t) : t(`skills.manageAgents.${feedback.status}`)}</span>
+              {feedback.status === 'failed' && !error ? <span className="block text-muted-foreground">{t('skills.manageAgents.failedDescription')}</span> : null}
               {recovery.map((action) => <RecoveryActions key={action.resourceId} recovery={action} onResolved={onClose} />)}
             </span>
           </div>

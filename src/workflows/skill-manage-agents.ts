@@ -1,4 +1,5 @@
 import { toast } from 'sonner';
+import { skillPlacementError } from '@/utils/to-app-error';
 import {
   getManageAgentSelection,
   manageSkillAgents,
@@ -8,6 +9,7 @@ import { isBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 import { useSkillDialogStore } from '@/stores/skill-dialog';
 import { t } from '@/stores/skills-utils';
 import type {
+  AppError,
   AgentSelectionSubmission,
   SkillLocationRef,
   ManageAgentSelectionSnapshot,
@@ -32,7 +34,7 @@ export type ManageAgentsOutcome =
   | { status: 'stale'; snapshot: ManageAgentSelectionSnapshot }
   | { status: 'confirmationRequired' }
   | { status: 'recoveryRequired'; response: ManageAgentsResponse; recovery: RecoveryAction[] }
-  | { status: 'failed' };
+  | { status: 'failed'; error?: AppError };
 
 function recoveryActions(units: MutationUnitResult[]): RecoveryAction[] {
   const seen = new Set<string>();
@@ -60,6 +62,8 @@ async function reloadManageAgentSelection(
       snapshot: await getManageAgentSelection(context, skillName),
     };
   } catch (error) {
+    const conflict = skillPlacementError(error);
+    if (conflict) return { status: 'failed', error: conflict };
     console.warn('Failed to refresh Agent management selection:', error);
     return { status: 'failed' };
   }
@@ -119,6 +123,8 @@ export async function executeManageAgentChanges(
     if (isStaleError(error)) {
       return reloadManageAgentSelection(manageAgentsContext, manageAgentsSkill.name);
     }
+    const conflict = skillPlacementError(error);
+    if (conflict) return { status: 'failed', error: conflict };
     console.error('[executeManageAgentChanges] Failed:', error);
     return { status: 'failed' };
   }

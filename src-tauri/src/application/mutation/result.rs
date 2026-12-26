@@ -29,6 +29,7 @@ pub enum OperationErrorCode {
     Validation,
     NoUpdateTargets,
     SkillPlacementTargetConflict,
+    SkillDirectoryConflict,
     WellKnownScopeNotFound,
     EnvironmentUnavailable,
     StorageUnsupported,
@@ -159,6 +160,21 @@ impl ErrorReport {
                 report
             }
             AppError::ProjectMatchesEnvironmentHome => Self::new(OperationErrorCode::Validation),
+            AppError::SkillDirectoryConflict {
+                skill_name,
+                other_name,
+                directory,
+                existing,
+            } => {
+                let mut report = Self::new(OperationErrorCode::SkillDirectoryConflict);
+                report.parameters = BTreeMap::from([
+                    ("skillName".into(), skill_name),
+                    ("otherName".into(), other_name),
+                    ("directory".into(), directory),
+                    ("existing".into(), existing.to_string()),
+                ]);
+                report
+            }
             AppError::SkillPlacementTargetConflict {
                 skill_name,
                 agent_ids,

@@ -448,6 +448,65 @@ struct FixtureCleanup {
 
 #[tokio::test]
 #[ignore = "requires Windows and a matching real WSL 2 Worker"]
+async fn real_wsl2_install_targets_isolate_directory_conflicts() -> Result<(), AppError> {
+    use crate::application::skill_paths::SkillPathObserver;
+
+    let distro = std::env::var("SKILL_DECK_TEST_WSL_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
+    let root = format!(
+        "/tmp/skill-deck-cli-update-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let _cleanup = FixtureCleanup {
+        distro: distro.clone(),
+        root: root.clone(),
+    };
+    run_fixture(
+        &distro,
+        r#"mkdir -p "$1/home/.config" "$1/skills/ce-review" && ln -s skills "$1/alias""#,
+        std::slice::from_ref(&root),
+    )
+    .await?;
+    let runtime = Arc::new(WslRuntime::for_wsl_test());
+    runtime
+        .connect_in_test_home(&distro, &format!("{root}/home"))
+        .await?;
+    let environment = EnvironmentRef::Wsl {
+        distro_name: distro,
+    };
+    let collection = SkillPathObserver::resolve_collection(
+        environment.clone(),
+        ResourceLocator {
+            environment,
+            native_path: format!("{root}/alias"),
+        },
+        "test",
+    )?;
+    let targets = RuntimeTargetFactResolver::new(runtime);
+    let records = ["CE Review".to_string(), "ce-review".to_string()];
+    let observed = SkillPathObserver::resolve_install_targets(
+        &targets,
+        &collection,
+        vec!["independent".into()],
+        records.clone(),
+        None,
+    )
+    .await?;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].skill_name, "independent");
+    assert!(SkillPathObserver::resolve_install_targets(
+        &targets,
+        &collection,
+        vec!["CE Review".into()],
+        records,
+        None,
+    )
+    .await
+    .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Windows and a matching real WSL 2 Worker"]
 async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_storage(
 ) -> Result<(), AppError> {
     use crate::application::agent_selection::test_submission_for_agents_and_own_directories;
@@ -1488,6 +1547,60 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
     .unwrap();
     assert_eq!(listed.skills.len(), 1);
     assert_eq!(listed.skills[0].name, "alpha");
+
+    if eve {
+        let mut records = observed_facts.lock_document.clone().into_value();
+        records["skills"]["alpha"]["subagents"] = serde_json::json!(["research"]);
+        for include_writer in [false, true] {
+            if include_writer {
+                records["skills"]["ALPHA"] = records["skills"]["alpha"].clone();
+                records["skills"]["ALPHA"]["subagents"] = serde_json::json!(["writer"]);
+            }
+            let mut conflict = observed_facts.clone();
+            conflict.lock_document = crate::core::lossless_lock::LosslessLockDocument::parse(
+                &serde_json::to_vec(&records).unwrap(),
+            )
+            .unwrap();
+            let result =
+                observe_scope_skill_placements(&targets, &context, "alpha", &conflict, &catalog)
+                    .await;
+            if include_writer {
+                assert!(matches!(
+                    result,
+                    Err(AppError::SkillDirectoryConflict { existing: true, .. })
+                ));
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::CapabilityUnavailable {capability,..}) if capability == "installedSkillSourceAmbiguous")
+                );
+            }
+        }
+    }
+
+    if workflow == WslWorkflow::PrivateUpdate || eve {
+        let extra = format!("{project}/.agents/skills/alpha");
+        run_fixture(
+            &distro,
+            r#"set -eu
+mkdir -p "$1"
+printf '%s\n' '---' 'name: ALPHA' 'description: other' '---' > "$1/SKILL.md"
+"#,
+            std::slice::from_ref(&extra),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(observe_scope_skill_placements(&targets, &context, "alpha", &observed_facts, &catalog).await,
+            Err(AppError::SkillDirectoryConflict {other_name, ..}) if other_name == "ALPHA")
+        );
+        run_fixture(
+            &distro,
+            r#"rm -- "$1/SKILL.md" && rmdir -- "$1""#,
+            std::slice::from_ref(&extra),
+        )
+        .await
+        .unwrap();
+    }
 
     let writer = format!("{project}/agent/subagents/writer/skills/alpha");
     if eve {

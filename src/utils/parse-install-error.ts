@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { AppError, AvailableSkill } from '@/bindings';
 import type { InstallError } from '@/components/skills/add-skill/types';
+import { skillPlacementError } from './to-app-error';
 import { formatAppError } from './format-app-error';
 
 interface ErrorContext {
@@ -336,7 +337,7 @@ export function parseInstallError(
         suggestions: [t('addSkill.error.suggestion.chooseAccessiblePath')],
       };
     case 'capabilityUnavailable':
-      if (error.data.capability === 'installedSkillContentWrite' || error.data.capability === 'installedSkillCopy') {
+      if (skillPlacementError(error) || error.data.capability === 'installedSkillContentWrite' || error.data.capability === 'installedSkillCopy') {
         return { message: formatAppError(error, t) };
       }
       if (error.kind === 'capabilityUnavailable'
@@ -391,6 +392,9 @@ export function parseInstallError(
         message: t('libraries.referenceConflict', { count: error.data.usages.length }),
         suggestions: [t('addSkill.error.suggestion.retryOrContact')],
       };
+
+    case 'skillDirectoryConflict':
+      return { message: formatAppError(error, t) };
 
     case 'skillPlacementTargetConflict':
       return {

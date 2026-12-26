@@ -15,7 +15,9 @@ use crate::application::scope_skill_planning::ScopeSkillPlacementSet;
 use crate::application::skill_entry_projection::{
     observed_entry_kind, ObservedEntryReader, ObservedPhysicalEntry, ObservedPlannedEntry,
 };
-use crate::environment::planning::{TargetEntryKind, TargetFactResolver};
+use crate::environment::planning::{
+    locator_comparison_key, ResolvedTargetFact, TargetEntryKind, TargetFactResolver,
+};
 use crate::environment::runtime::observed_entry_id;
 use crate::environment::types::SkillLocationRef;
 use crate::error::AppError;
@@ -32,6 +34,15 @@ pub(crate) fn ambiguous_installed_source(path: &str) -> AppError {
     AppError::CapabilityUnavailable {
         capability: "installedSkillSourceAmbiguous".into(),
         path: Some(path.into()),
+    }
+}
+
+fn directory_conflict(name: &str, other_name: &str, directory: &str) -> AppError {
+    AppError::SkillDirectoryConflict {
+        skill_name: name.to_owned(),
+        other_name: other_name.to_owned(),
+        directory: directory.to_owned(),
+        existing: true,
     }
 }
 
@@ -60,16 +71,16 @@ pub(crate) fn eve_target_ids(subagents: Option<&[String]>) -> Result<Vec<String>
     Ok(ids)
 }
 
-pub(crate) fn recorded_eve_target_ids(
-    name: &str,
+fn recorded_eve_target_ids(
+    lock_key: &str,
     document: &crate::core::lossless_lock::LosslessLockDocument,
 ) -> Result<Option<Vec<String>>, AppError> {
     use crate::core::local_lock::LocalSkillLockEntry;
-    let resolved = InstalledSkillResolver::resolve(name, document)?;
-    let Some(value) = document.entry_snapshot(&resolved.lock_key).value().cloned() else {
+    use serde::Deserialize;
+    let Some(value) = document.skills().get(lock_key) else {
         return Ok(None);
     };
-    let Ok(entry) = serde_json::from_value::<LocalSkillLockEntry>(value) else {
+    let Ok(entry) = LocalSkillLockEntry::deserialize(value) else {
         return Ok(None);
     };
     if entry.source.trim().is_empty() || entry.source_type.trim().is_empty() {
@@ -297,7 +308,136 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
     Ok(observed)
 }
 
+/// 普通目录和独立链接以文件声明为准。Eve 派生文件可能没有名称，身份由对应位置的记录提供。
+pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>(
+    targets: &T,
+    catalog: &AgentSelectionCatalog,
+    document: &crate::core::lossless_lock::LosslessLockDocument,
+    entries: impl IntoIterator<Item = (&'a str, &'a DirectoryPlacementId, &'a ResolvedTargetFact)>,
+) -> Result<(), AppError> {
+    let mut directories = BTreeMap::new();
+    for (name, id, fact) in entries {
+        if fact.entry_kind == TargetEntryKind::Missing {
+            continue;
+        }
+        if let DirectoryPlacementId::Option(id) = id {
+            let option = catalog.option(id).ok_or(AppError::StaleTarget)?;
+            if option.placement.content.uses_eve_payload() {
+                if !matches!(
+                    catalog.context().scope,
+                    crate::environment::types::SkillLocation::Project { .. }
+                ) {
+                    continue;
+                }
+                let resolved = InstalledSkillResolver::resolve(name, document)?;
+                if resolved.requires_lock_key_migration() {
+                    return Err(directory_conflict(
+                        name,
+                        &resolved.lock_key,
+                        &resolved.install_dir_name,
+                    ));
+                }
+                if !recorded_eve_target_ids(&resolved.lock_key, document)?
+                    .is_some_and(|ids| option.adapter_target_ids.iter().any(|id| ids.contains(id)))
+                {
+                    return Err(ambiguous_installed_source(name));
+                }
+                continue;
+            }
+        }
+        let identity = match fact.entry_kind {
+            TargetEntryKind::Directory => locator_comparison_key(&fact.destination),
+            TargetEntryKind::Symlink | TargetEntryKind::Junction => fact
+                .link_target_identity
+                .as_ref()
+                .map(|target| target.comparison_key()),
+            _ => continue,
+        }
+        .ok_or_else(|| ambiguous_installed_source(&fact.destination.native_path))?;
+        // 同一安装的通用目录和多个 Agent 链接只读取一次。
+        let location = directories.entry((name, identity)).or_insert(fact);
+        if fact.entry_kind == TargetEntryKind::Directory {
+            *location = fact;
+        }
+    }
+    if directories.is_empty() {
+        return Ok(());
+    }
+    let (locations, files): (Vec<_>, Vec<_>) = directories
+        .into_iter()
+        .map(|((name, _), fact)| {
+            (
+                (name, fact.entry_kind),
+                fact.destination.join_child("SKILL.md"),
+            )
+        })
+        .unzip();
+    let metadata = targets.read_skill_metadata(&files).await?;
+    if metadata.len() != files.len() {
+        return Err(AppError::StaleTarget);
+    }
+    let mut declared = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (((name, kind), path), data) in locations.into_iter().zip(files).zip(metadata) {
+        if data.locator != path {
+            return Err(AppError::StaleTarget);
+        }
+        if data.error_code.as_deref() == Some("missing") && kind == TargetEntryKind::Directory {
+            missing.push((name, path));
+            continue;
+        }
+        if data.error_code.is_some() {
+            return Err(ambiguous_installed_source(&path.native_path));
+        }
+        // 用户可能已编辑整个正文。没有文件头时，仍交给原有的本地修改检查。
+        let text = std::str::from_utf8(&data.bytes)
+            .map_err(|_| ambiguous_installed_source(&path.native_path))?;
+        let text = text.trim_start_matches('\u{feff}');
+        if !text.starts_with("---") && kind == TargetEntryKind::Directory {
+            continue;
+        }
+        let header = crate::core::skill::parse_skill_header(text)
+            .map_err(|_| ambiguous_installed_source(&path.native_path))?;
+        if header.name.is_empty() {
+            return Err(ambiguous_installed_source(&path.native_path));
+        }
+        declared.insert(name);
+        if header.name != name {
+            let directory = InstalledSkillResolver::install_dir_name(name)?;
+            return Err(directory_conflict(name, &header.name, &directory));
+        }
+    }
+    // 一个位置已有明确的安装，另一个位置却只剩同名目录时，不能连带清理后者。
+    if let Some((_, path)) = missing.iter().find(|(name, _)| declared.contains(name)) {
+        return Err(ambiguous_installed_source(&path.native_path));
+    }
+    Ok(())
+}
+
 pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?Sized>(
+    targets: &T,
+    context: &SkillLocationRef,
+    skill_name: &str,
+    document: &crate::core::lossless_lock::LosslessLockDocument,
+    catalog: &AgentSelectionCatalog,
+) -> Result<ResolvedScopeSkillPlacements, AppError> {
+    let observed = locate_skill_placements(targets, context, skill_name, document, catalog).await?;
+    verify_skill_directories(
+        targets,
+        catalog,
+        document,
+        observed
+            .placements
+            .facts()
+            .iter()
+            .map(|(id, fact)| (skill_name, id, fact)),
+    )
+    .await?;
+    Ok(observed)
+}
+
+/// 读取时允许跳过不可用的链接。写入方还需核对所有相关安装的归属。
+pub(crate) async fn locate_skill_placements<T: TargetFactResolver + ?Sized>(
     targets: &T,
     context: &SkillLocationRef,
     skill_name: &str,
@@ -310,13 +450,21 @@ pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?S
     }
     let resolved_identity = InstalledSkillResolver::resolve(skill_name, document)?;
     let install_dir_name = &resolved_identity.install_dir_name;
+    // 安装记录按名称保存。即使 Eve 的子目录不同，也不能用同一个目录名区分两份安装。
+    if let Some(other) = document
+        .keys_for_directory(install_dir_name)
+        .iter()
+        .find(|key| *key != &resolved_identity.lock_key)
+    {
+        return Err(directory_conflict(skill_name, other, install_dir_name));
+    }
     let mut destinations = vec![standard.root.join_child(install_dir_name)];
     let mut placement_ids = vec![DirectoryPlacementId::Standard];
     let recorded_eve = if matches!(
         context.scope,
         crate::environment::types::SkillLocation::Project { .. }
     ) {
-        recorded_eve_target_ids(skill_name, document)?
+        recorded_eve_target_ids(&resolved_identity.lock_key, document)?
     } else {
         None
     };
@@ -371,59 +519,6 @@ pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?S
         .into_iter()
         .zip(resolved.iter().cloned())
         .collect::<BTreeMap<_, _>>();
-    if let Some(ids) = &recorded_eve {
-        let owned = |ids: &[String]| {
-            placement_facts
-                .iter()
-                .filter_map(|(id, fact)| {
-                    let DirectoryPlacementId::Option(id) = id else {
-                        return None;
-                    };
-                    catalog
-                        .option(id)
-                        .filter(|option| {
-                            option.adapter_target_ids.iter().any(|id| ids.contains(id))
-                        })
-                        .map(|_| fact)
-                })
-                .collect::<Vec<_>>()
-        };
-        let current = owned(ids);
-        if let Some(records) = document
-            .root_snapshot("skills")
-            .value()
-            .and_then(serde_json::Value::as_object)
-        {
-            for name in records.keys() {
-                if name == &resolved_identity.lock_key
-                    || InstalledSkillResolver::install_dir_name(name)
-                        .ok()
-                        .as_deref()
-                        != Some(install_dir_name.as_str())
-                {
-                    continue;
-                }
-                let Some(ids) = recorded_eve_target_ids(name, document)? else {
-                    continue;
-                };
-                if owned(&ids).iter().any(|other| {
-                    current.iter().any(|target| {
-                        other.key == target.key
-                            || other
-                                .link_target_identity
-                                .as_ref()
-                                .is_some_and(|identity| identity.matches(&target.destination))
-                            || target
-                                .link_target_identity
-                                .as_ref()
-                                .is_some_and(|identity| identity.matches(&other.destination))
-                    })
-                }) {
-                    return Err(ambiguous_installed_source(skill_name));
-                }
-            }
-        }
-    }
     Ok(ResolvedScopeSkillPlacements {
         resolved: resolved_identity,
         placements: ScopeSkillPlacementSet::new(context.clone(), placement_facts),
@@ -465,6 +560,26 @@ mod tests {
     struct PathTargets;
 
     impl TargetFactResolver for PathTargets {
+        fn read_skill_metadata<'a>(
+            &'a self,
+            documents: &'a [ResourceLocator],
+        ) -> crate::environment::planning::TargetFactFuture<
+            'a,
+            Result<Vec<crate::environment::inspection::RawSkillMetadata>, AppError>,
+        > {
+            Box::pin(async move {
+                Ok(documents
+                    .iter()
+                    .map(|locator| crate::environment::inspection::RawSkillMetadata {
+                        locator: locator.clone(),
+                        bytes: b"---\nname: demo\ndescription: sample\n---\n".to_vec(),
+                        truncated: false,
+                        error_code: None,
+                    })
+                    .collect())
+            })
+        }
+
         fn resolve<'a>(
             &'a self,
             _context: &'a SkillLocationRef,

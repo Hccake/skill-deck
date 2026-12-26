@@ -179,6 +179,16 @@ impl ScopePlanningSnapshotSource for RuntimePlanningFactSource {
         Box::pin(async move { self.capture_install(None, context).await })
     }
 
+    fn current_lock<'a>(
+        &'a self,
+        context: &'a SkillLocationRef,
+    ) -> ScopePlanningFuture<'a, Result<LosslessLockDocument, AppError>> {
+        Box::pin(async move {
+            let base = self.capture_context_base(context).await?;
+            load_current_lock(&base).await
+        })
+    }
+
     fn snapshot_for_check<'a>(
         &'a self,
         context: &'a SkillLocationRef,

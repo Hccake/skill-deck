@@ -163,6 +163,25 @@ describe('skill workflows', () => {
     mocks.copySkillToProjects.mockResolvedValue({ units: [{ status: 'succeeded' }] });
   });
 
+  it('keeps directory conflict details when removal cannot be previewed', async () => {
+    const conflict = {
+      kind: 'skillDirectoryConflict',
+      data: { skillName: skill.name, otherName: 'Toolkit', directory: 'toolkit', existing: true },
+    };
+    mocks.previewRemove.mockRejectedValueOnce(conflict);
+    await openSkillRemoval(skill, context);
+    expect(useSkillDialogStore.getState().deleteFeedback).toEqual(conflict);
+    expect(useSkillDialogStore.getState().deletePreview).toBeNull();
+  });
+
+  it('keeps the Eve restriction when a selection cannot be saved', async () => {
+    const error = { kind: 'capabilityUnavailable', data: { capability: 'eveInstallationRecordRequired', path: null } };
+    useSkillDialogStore.setState({ manageAgentsSkill: skill, manageAgentsContext: context });
+    mocks.previewManageSkillAgents.mockRejectedValueOnce(error);
+    expect(await executeManageAgentChanges(manageSubmission)).toEqual({ status: 'failed', error });
+    expect(mocks.manageSkillAgents).not.toHaveBeenCalled();
+  });
+
   it('executes removal from the preview captured by dialog state', async () => {
     useSkillDialogStore.setState({
       deleteTarget: { skill, scope: 'project', projectPath: '/source', context },

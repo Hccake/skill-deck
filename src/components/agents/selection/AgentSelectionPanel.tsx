@@ -4,6 +4,8 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { skillPlacementError } from '@/utils/to-app-error';
+import { formatAppError } from '@/utils/format-app-error';
 import { AgentSelectionModeControl } from './AgentSelectionModeControl';
 import {
   AgentSelectionUnavailableNotice,
@@ -56,6 +58,10 @@ export function AgentSelectionPanel<TSnapshot extends AgentSelectionEnvelope>({
   const presentation = useAgentSelectionPresentation(usage);
 
   if (controller.status === 'error') {
+    const conflict = skillPlacementError(controller.error);
+    if (conflict) {
+      return <Alert><AlertDescription className="break-words">{formatAppError(conflict, t)}</AlertDescription></Alert>;
+    }
     return (
       <Alert>
         <AlertDescription className="flex items-center justify-between gap-3">

@@ -146,6 +146,10 @@ export function formatAppError(error: AppError, t: TFunction): string {
       return t('addSkill.error.selfCopy');
     case 'libraryReferenceConflict':
       return t('libraries.referenceConflict', { count: error.data.usages.length });
+    case 'skillDirectoryConflict':
+      return t(error.data.existing
+        ? 'mutation.result.errors.skillDirectoryInUse'
+        : 'mutation.result.errors.skillDirectoryConflict', error.data);
     case 'skillPlacementTargetConflict':
       return t('mutation.result.errors.skillPlacementTargetConflict', {
         skillName: error.data.skillName,

@@ -40,10 +40,9 @@ impl LockExpectedState {
             project_conversion: document.project_conversion().cloned(),
             entry_snapshots: entries
                 .into_iter()
-                .map(|name| {
-                    let name = name.as_ref().to_string();
-                    let snapshot = document.entry_snapshot(&name);
-                    (name, snapshot)
+                .map(|entry| {
+                    let name = entry.as_ref();
+                    (name.to_owned(), document.entry_snapshot(name))
                 })
                 .collect(),
             root_snapshots: root_fields
@@ -108,7 +107,31 @@ impl PreparedLockMutation {
         )))
     }
 
-    #[cfg(test)]
+    pub(crate) fn check_directory_owners(
+        &self,
+        document: &LosslessLockDocument,
+    ) -> Result<(), AppError> {
+        let directory = crate::core::skill::sanitize_name(self.skill_name());
+        for key in document.keys_for_directory(&directory) {
+            let expected = match &self.expected.project_conversion {
+                Some(conversion) => conversion.original["skills"].get(key),
+                None => self
+                    .expected
+                    .entry_snapshots
+                    .get(key)
+                    .and_then(LockEntrySnapshot::value),
+            };
+            if expected != document.original_value()["skills"].get(key) {
+                return Err(AppError::LockConflict {
+                    target: crate::error::LockConflictTarget::Skill {
+                        skill_name: key.clone(),
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn skill_name(&self) -> &str {
         match &self.entry {
             LockEntryMutation::Replace { key, .. } | LockEntryMutation::Remove { key } => key,
@@ -444,6 +467,94 @@ mod tests {
             root_replacements: Default::default(),
             expected,
         }
+    }
+
+    #[test]
+    fn confirmation_compares_the_original_record_even_after_in_memory_conversion() {
+        let raw = LosslessLockDocument::parse(
+            br#"{"version":1,"skills":{"demo":{"computedHash":"old"}}}"#,
+        )
+        .unwrap();
+        let mut converted = raw.clone();
+        converted
+            .convert_project_hashes(BTreeMap::from([("demo".to_owned(), "a".repeat(64))]))
+            .unwrap();
+        let plan = mutation(LockExpectedState::capture(
+            &converted,
+            ["demo"],
+            std::iter::empty::<&str>(),
+        ));
+        plan.check_directory_owners(&raw).unwrap();
+        plan.check_directory_owners(&converted).unwrap();
+        let conflicting = LosslessLockDocument::parse(
+            br#"{"version":1,"skills":{"demo":{"computedHash":"old"},"Demo":{}}}"#,
+        )
+        .unwrap();
+        assert!(plan.check_directory_owners(&conflicting).is_err());
+    }
+
+    #[test]
+    fn confirmation_rejects_a_new_exact_key_alongside_the_legacy_key() {
+        let (_, _, document) = setup();
+        let mut plan = mutation(LockExpectedState::capture(
+            &document,
+            ["demo", "Demo"],
+            std::iter::empty::<&str>(),
+        ));
+        plan.entry = LockEntryMutation::MoveAndReplace {
+            from: "demo".into(),
+            to: "Demo".into(),
+            replacement: json!({}),
+        };
+        plan.check_directory_owners(&document).unwrap();
+        let mut external = initial();
+        external["skills"]["Demo"] = external["skills"]["other"].clone();
+        let changed = LosslessLockDocument::parse(&serde_json::to_vec(&external).unwrap()).unwrap();
+        assert!(plan.check_directory_owners(&changed).is_err());
+    }
+
+    #[tokio::test]
+    async fn preexisting_directory_claim_cannot_authorize_a_second_owner() {
+        let (io, committer, _) = setup();
+        let mut lock = initial();
+        lock["skills"]["DEMO"] = lock["skills"]["other"].clone();
+        let bytes = serde_json::to_vec(&lock).unwrap();
+        let document = LosslessLockDocument::parse(&bytes).unwrap();
+        io.files
+            .lock()
+            .unwrap()
+            .insert(locator().native_path, bytes.clone());
+        let expected = LockExpectedState::capture(&document, ["demo"], std::iter::empty::<&str>());
+        assert!(matches!(
+            committer.commit(mutation(expected)).await,
+            Err(DocumentWriteFailure {
+                error: AppError::LockConflict { .. },
+                ..
+            })
+        ));
+        assert_eq!(io.files.lock().unwrap()[&locator().native_path], bytes);
+    }
+
+    #[tokio::test]
+    async fn new_directory_claim_invalidates_an_otherwise_unchanged_entry() {
+        let (io, committer, document) = setup();
+        let expected = LockExpectedState::capture(&document, ["demo"], std::iter::empty::<&str>());
+        let mut external = initial();
+        external["skills"]["DEMO"] = external["skills"]["other"].clone();
+        let bytes = serde_json::to_vec(&external).unwrap();
+        io.files
+            .lock()
+            .unwrap()
+            .insert(locator().native_path, bytes.clone());
+        assert!(matches!(
+            committer.commit(mutation(expected)).await,
+            Err(DocumentWriteFailure {
+                error: AppError::LockConflict { .. },
+                publication: crate::storage::atomic_document::PublicationState::NotPublished,
+                ..
+            })
+        ));
+        assert_eq!(io.files.lock().unwrap()[&locator().native_path], bytes);
     }
 
     #[tokio::test]

@@ -1,6 +1,45 @@
 use std::fmt;
 use std::path::PathBuf;
 
+/// 安装规划和提交记录时使用同一套目录名规则。
+pub fn skill_directory_name(name: &str) -> String {
+    let sanitized: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+
+    // 合并连续的 -
+    let mut result = String::new();
+    let mut prev_hyphen = false;
+    for c in sanitized.chars() {
+        if c == '-' {
+            if !prev_hyphen {
+                result.push(c);
+            }
+            prev_hyphen = true;
+        } else {
+            result.push(c);
+            prev_hyphen = false;
+        }
+    }
+
+    // 去除首尾的 . 和 -
+    let trimmed = result.trim_matches(|c| c == '.' || c == '-');
+
+    if trimmed.is_empty() {
+        "unnamed-skill".to_string()
+    } else {
+        trimmed.chars().take(255).collect()
+    }
+}
+
 pub fn plain_descendant_directory(
     root: &std::path::Path,
     relative: &std::path::Path,

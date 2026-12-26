@@ -220,24 +220,6 @@ where
                 placements: Vec::new(),
             });
         }
-        let mut record_names = facts
-            .lock_document
-            .clone()
-            .into_value()
-            .get("skills")
-            .and_then(serde_json::Value::as_object)
-            .map(|skills| {
-                skills
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        record_names.extend(
-            validated_payloads
-                .iter()
-                .map(|payload| payload.name().to_string()),
-        );
         let prepared_targets = SkillPathObserver::resolve_install_targets(
             &self.targets,
             &collection,
@@ -245,7 +227,7 @@ where
                 .iter()
                 .map(|payload| payload.name().to_string())
                 .collect(),
-            record_names,
+            facts.lock_document.skills().keys().cloned(),
             None,
         )
         .await?;
@@ -321,6 +303,21 @@ where
                 }
             }));
         }
+        crate::application::scope_skill_placements::verify_skill_directories(
+            &self.targets,
+            &catalog,
+            &facts.lock_document,
+            canonical_skills
+                .iter()
+                .zip(&seeds)
+                .flat_map(|(name, seed)| {
+                    seed.placements
+                        .iter()
+                        .map(move |placement| (name.as_str(), &placement.id, &placement.fact))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await?;
         validate_payload_targets(&payloads, &derived_payloads, &seeds).await?;
 
         let target_facts = seeds
@@ -878,6 +875,16 @@ mod tests {
     }
 
     impl TargetFactResolver for CountingTargets {
+        fn read_skill_metadata<'a>(
+            &'a self,
+            documents: &'a [ResourceLocator],
+        ) -> crate::environment::planning::TargetFactFuture<
+            'a,
+            Result<Vec<crate::environment::inspection::RawSkillMetadata>, AppError>,
+        > {
+            self.inner.read_skill_metadata(documents)
+        }
+
         fn resolve<'a>(
             &'a self,
             context: &'a SkillLocationRef,
@@ -1181,6 +1188,39 @@ mod tests {
         assert_eq!(fixture.single_candidate_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.batch_candidate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.option_resolve_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn installation_refuses_a_private_copy_with_another_declared_name() {
+        let mut fixture = MultiSkillInstallFixture::new().await;
+        let original = fixture.canonical_root.join("demo");
+        let private = fixture.private_root.join("demo");
+        for (path, name) in [(&original, "demo"), (&private, "DEMO")] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: sample\n---\n"),
+            )
+            .unwrap();
+        }
+        let facts = &fixture.planner.facts.0;
+        fixture.request.agent_selection = test_submission_for_agents(
+            &fixture.request.context,
+            &facts.agent_runtime,
+            &facts.eve_targets,
+            &facts.resolved_context.skill_root,
+            &fixture.planner.targets,
+            &["custom-private"],
+            InstallMode::Symlink,
+        )
+        .await;
+        assert!(
+            matches!(fixture.planner.preview(&fixture.request, fixture.leases().await).await,
+            Err(AppError::SkillDirectoryConflict {skill_name,other_name,directory, existing:true}) if skill_name == "demo" && other_name == "DEMO" && directory == "demo")
+        );
+        assert!(fs::read_to_string(private.join("SKILL.md"))
+            .unwrap()
+            .contains("name: DEMO"));
     }
 
     #[tokio::test]

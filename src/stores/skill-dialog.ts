@@ -12,6 +12,7 @@ import {
 import { projectSnapshotFor } from './projects';
 import { isBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 import type {
+  AppError,
   InstalledSkill,
   SkillLocationRef,
   RemovePreview,
@@ -22,7 +23,7 @@ interface SkillDialogState {
   // Delete dialog
   deleteTarget: DeleteTarget | null;
   deletePreview: RemovePreview | null;
-  deleteFeedback: 'previewError' | 'executionError' | 'stale' | null;
+  deleteFeedback: 'previewError' | 'executionError' | 'stale' | AppError | null;
   loadingAgentDetails: boolean;
 
   // Manage agents dialog
