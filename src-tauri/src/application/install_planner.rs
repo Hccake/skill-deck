@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::application::agent_selection::{
-    build_agent_selection_catalog, resolve_agent_selection_submission, AgentInstallOptionId,
-    AgentSelectionCatalog, AgentSelectionResolution, DirectoryContentKind, DirectoryPlacementId,
+    build_agent_selection_catalog, resolve_agent_selection_submission, AgentSelectionCatalog,
+    AgentSelectionResolution, DirectoryContentKind, DirectoryPlacementId,
     InstallAgentSelectionSnapshot,
 };
 use crate::application::install::{
@@ -32,7 +32,7 @@ use crate::application::skill_paths::SkillPathObserver;
 use crate::core::lossless_lock::LockSchema;
 use crate::core::skill_payload::{validate_manifest_for_target, PayloadId, TargetPathProfile};
 use crate::environment::content_manifest::ContentManifestReader;
-use crate::environment::planning::{ResolvedTargetFact, TargetFactResolver};
+use crate::environment::planning::{ResolvedTargetFact, TargetEntryKind, TargetFactResolver};
 use crate::environment::runtime::ExecutionBackend;
 use crate::environment::types::same_environment_identity;
 use crate::error::AppError;
@@ -137,11 +137,6 @@ struct PendingInstallOption {
     direct: bool,
 }
 
-struct InstallSelection {
-    selected_option_ids: BTreeSet<AgentInstallOptionId>,
-    eve_subagents: BTreeSet<String>,
-}
-
 impl<F, T> ConcreteInstallPlanner<F, T>
 where
     F: ScopePlanningSnapshotSource,
@@ -178,19 +173,27 @@ where
             &self.targets,
         )
         .await?;
-        match resolve_agent_selection_submission(&catalog, &request.agent_selection)? {
-            AgentSelectionResolution::Ready(_) => {}
-            AgentSelectionResolution::Stale => {
-                return Ok(BuiltInstallOutcome::SelectionStale(
-                    InstallAgentSelectionSnapshot {
-                        selection: catalog.snapshot().clone(),
-                        selection_history_warning: None,
-                    },
-                ));
-            }
-        }
-        let selection = install_selection(&catalog, &request.agent_selection.selected_option_ids)?;
-        let has_eve_targets = !selection.eve_subagents.is_empty();
+        let selection =
+            match resolve_agent_selection_submission(&catalog, &request.agent_selection)? {
+                AgentSelectionResolution::Ready(selection) => selection,
+                AgentSelectionResolution::Stale => {
+                    return Ok(BuiltInstallOutcome::SelectionStale(
+                        InstallAgentSelectionSnapshot {
+                            selection: catalog.snapshot().clone(),
+                            selection_history_warning: None,
+                        },
+                    ));
+                }
+            };
+        let selected = selection
+            .selected_options()
+            .iter()
+            .map(|option| &option.public.id)
+            .collect::<BTreeSet<_>>();
+        let has_eve_targets = selection
+            .selected_options()
+            .iter()
+            .any(|option| option.placement.content.uses_eve_payload());
 
         let original_payload_count = payloads.len();
         let collection = SkillPathObserver::resolve_installed_collection(
@@ -274,7 +277,7 @@ where
                     PendingInstallOption {
                         id: DirectoryPlacementId::Option(option.public.id.clone()),
                         content: option.placement.content.clone(),
-                        direct: selection.selected_option_ids.contains(&option.public.id),
+                        direct: selected.contains(&option.public.id),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -311,9 +314,17 @@ where
             canonical_skills
                 .iter()
                 .zip(&seeds)
-                .flat_map(|(name, seed)| {
+                .zip(&library_candidate_sets)
+                .flat_map(|((name, seed), libraries)| {
                     seed.placements
                         .iter()
+                        .filter(move |placement| {
+                            !libraries
+                                .candidates()
+                                .recognized()
+                                .iter()
+                                .any(|candidate| candidate.matches_target(&placement.fact))
+                        })
                         .map(move |placement| (name.as_str(), &placement.id, &placement.fact))
                 })
                 .collect::<Vec<_>>(),
@@ -412,11 +423,21 @@ where
                 payload,
                 seed.eve_payload_index.map(|index| &derived_payloads[index]),
             )?;
+            // 未勾选的已有副本会原位保留，记录也要保留其子 Agent。
+            let eve_subagents = seed
+                .placements
+                .iter()
+                .filter(|placement| {
+                    placement.direct || placement.fact.entry_kind != TargetEntryKind::Missing
+                })
+                .filter_map(|placement| placement.content.eve_subagent())
+                .map(crate::core::eve::lock_subagent_value)
+                .collect();
             let unit = build_unit(
                 request,
                 &facts,
                 payload,
-                &selection.eve_subagents,
+                &eve_subagents,
                 entries,
                 install_mode.unwrap_or_else(|| request.agent_selection.requested_mode.clone()),
                 (self.now)(),
@@ -443,24 +464,6 @@ where
         });
         Ok(BuiltInstallOutcome::Ready(BuiltInstall { preview, plan }))
     }
-}
-
-fn install_selection(
-    catalog: &AgentSelectionCatalog,
-    selected_option_ids: &[AgentInstallOptionId],
-) -> Result<InstallSelection, AppError> {
-    let selected_option_ids = selected_option_ids.iter().cloned().collect::<BTreeSet<_>>();
-    let mut eve_subagents = BTreeSet::new();
-    for option_id in &selected_option_ids {
-        let option = catalog.option(option_id).ok_or(AppError::StaleTarget)?;
-        if let Some(subagent) = option.placement.content.eve_subagent() {
-            eve_subagents.insert(subagent.unwrap_or("").to_string());
-        }
-    }
-    Ok(InstallSelection {
-        selected_option_ids,
-        eve_subagents,
-    })
 }
 
 fn library_snapshot_digest(snapshot: &LibraryCandidateSnapshot) -> Result<String, AppError> {
@@ -651,6 +654,17 @@ fn build_unit(
     now: String,
 ) -> Result<MutationUnitDraft, AppError> {
     let metadata = payload.planning_metadata();
+    let lock_mutation = (metadata.source_type != "download"
+        || crate::core::download_source::maintenance_url(metadata.source_url.as_deref()).is_some())
+    .then(|| lock_mutation(facts, metadata, eve_subagents, &install_mode, now))
+    .transpose()?;
+    if !eve_subagents.is_empty() {
+        crate::application::scope_skill_placements::require_eve_installation_record(
+            lock_mutation
+                .as_ref()
+                .and_then(PreparedLockMutation::replacement),
+        )?;
+    }
     Ok(MutationUnitDraft {
         id: format!("install:{}", metadata.install_dir_name),
         skill_name: metadata.skill_name.clone(),
@@ -658,11 +672,7 @@ fn build_unit(
         target: request.context.clone(),
         expected_revisions: facts.revisions.clone(),
         entries,
-        lock_mutation: (metadata.source_type != "download"
-            || crate::core::download_source::maintenance_url(metadata.source_url.as_deref())
-                .is_some())
-        .then(|| lock_mutation(facts, metadata, eve_subagents, &install_mode, now))
-        .transpose()?,
+        lock_mutation,
     })
 }
 

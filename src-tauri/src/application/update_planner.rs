@@ -299,12 +299,15 @@ where
     ) -> Result<Vec<SkillSeed>, AppError> {
         let mut seeds = Vec::with_capacity(locked.len());
         for (locked_index, skill) in locked.iter().enumerate() {
+            let directory = SkillDirectoryName::try_from(skill.name.as_str())?;
             let observed = observe_scope_skill_placements(
                 &self.targets,
                 &request.context,
                 &skill.name,
                 facts,
                 catalog,
+                crate::application::scope_skill_placements::NameCheck::Update,
+                |fact| libraries.owner(&directory, fact).is_some(),
             )
             .await?;
             let placements = observed
@@ -1695,6 +1698,15 @@ mod tests {
             }];
             fs::write(
                 eve_target.join("SKILL.md"),
+                b"---\nname: demo\ndescription: Demo\n---\nold",
+            )
+            .unwrap();
+            // Eve 已有记录时，空的通用目录不能直接作为同一份安装覆盖。
+            assert!(matches!(planner.inspect_items(&request).await.remove(0).1,
+                Err(AppError::CapabilityUnavailable { capability, .. }) if capability == "installedSkillSourceAmbiguous"
+            ));
+            fs::write(
+                canonical_root.join("demo/SKILL.md"),
                 b"---\nname: demo\ndescription: Demo\n---\nold",
             )
             .unwrap();

@@ -160,12 +160,15 @@ impl<F: ScopePlanningSnapshotSource, T: TargetFactResolver> InstalledUpdateRecor
             for record in records.records {
                 let observation = async {
                     let (catalog, libraries) = scope.as_ref().map_err(Clone::clone)?;
+                    let directory = SkillDirectoryName::try_from(record.skill_name.as_str())?;
                     let observed = observe_scope_skill_placements(
                         &self.targets,
                         context,
                         &record.skill_name,
                         &facts,
                         catalog,
+                        crate::application::scope_skill_placements::NameCheck::Update,
+                        |fact| libraries.owner(&directory, fact).is_some(),
                     )
                     .await?;
                     let placements = observed.describe(catalog, libraries)?;

@@ -17,6 +17,7 @@ export function formatCapabilityError(
     case 'eveSingleFile':
     case 'installedSkillSourceAmbiguous':
       return t(`mutation.result.errors.${capability}`, { path: path ?? undefined });
+    case 'eveInstallationRecordRequired':
     case 'installedSkillContentWrite':
     case 'installedSkillCopy':
       return t(`mutation.result.errors.${capability}`);

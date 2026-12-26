@@ -1602,6 +1602,7 @@
         "unknown": "The operation failed for an unknown reason.",
         "validation": "The request is no longer valid. Review it and try again.",
         "noUpdateTargets": "No update locations were confirmed. Existing content was kept.",
+        "eveInstallationRecordRequired": "This Skill has no source record to track its Eve installation. Deselect Eve and try again.",
         "eveSingleFile": "Only directory-based Eve Skills are supported. This single-file installation cannot be maintained: {{path}}",
         "installedSkillSourceAmbiguous": "The Skill source or installation location is ambiguous: {{path}}",
         "installedSkillFormat": "The source Skill requires a valid name and description before copying or adding Agent associations: {{path}}",

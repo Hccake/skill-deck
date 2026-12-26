@@ -147,8 +147,7 @@ impl PreparedLockMutation {
         }
     }
 
-    #[cfg(test)]
-    pub fn replacement(&self) -> Option<&Value> {
+    pub(crate) fn replacement(&self) -> Option<&Value> {
         match &self.entry {
             LockEntryMutation::Replace { replacement, .. }
             | LockEntryMutation::MoveAndReplace { replacement, .. } => Some(replacement),

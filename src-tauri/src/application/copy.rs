@@ -448,11 +448,17 @@ where
             &self.targets,
         )
         .await?;
+        let library_candidates = self.current_library_candidates(context, skill_name).await?;
         let observed = self
             .observer
-            .observe(context, skill_name, &facts, &catalog)
+            .observe(
+                context,
+                skill_name,
+                &facts,
+                &catalog,
+                library_candidates.candidates().recognized(),
+            )
             .await?;
-        let library_candidates = self.current_library_candidates(context, skill_name).await?;
         let (option_states, plan) =
             copy_observed_option_states(&catalog, &observed, &library_candidates)?;
         let selection = copy_observed_selection(&catalog, &option_states, &library_candidates)?;
@@ -495,7 +501,13 @@ where
                 .await?;
                 let observed = self
                     .observer
-                    .observe(&context, &request.skill_name, &facts, &catalog)
+                    .observe(
+                        &context,
+                        &request.skill_name,
+                        &facts,
+                        &catalog,
+                        library_candidates.candidates().recognized(),
+                    )
                     .await?;
                 let (option_states, _) =
                     copy_observed_option_states(&catalog, &observed, &library_candidates)?;
@@ -1248,6 +1260,11 @@ fn build_copy_unit(
         }
         replacement
     });
+    if !eve_target_ids.is_empty() {
+        crate::application::scope_skill_placements::require_eve_installation_record(
+            replacement.as_ref(),
+        )?;
+    }
     let lock_mutation = PreparedLockMutation {
         target: target.facts.resolved_context.lock.clone(),
         legacy_target: target.facts.resolved_context.legacy_project_lock(),

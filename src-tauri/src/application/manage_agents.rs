@@ -510,11 +510,17 @@ where
             &self.targets,
         )
         .await?;
+        let library_candidates = self.library_candidates(context, skill_name).await?;
         let observed = self
             .observer
-            .observe(context, skill_name, &facts, &catalog)
+            .observe(
+                context,
+                skill_name,
+                &facts,
+                &catalog,
+                library_candidates.candidates().recognized(),
+            )
             .await?;
-        let library_candidates = self.library_candidates(context, skill_name).await?;
         build_observed_agent_selection(skill_name, catalog, facts, observed, &library_candidates)
     }
 
@@ -539,6 +545,24 @@ where
             AgentSelectionResolution::Stale => return Ok(None),
         };
         let add_options = resolved.selected_options().to_vec();
+        if add_options
+            .iter()
+            .any(|option| option.placement.content.uses_eve_payload())
+        {
+            let identity = &loaded.observed.placements.resolved;
+            let record = loaded
+                .observed
+                .facts
+                .lock_document
+                .skills()
+                .get(&identity.lock_key);
+            crate::application::scope_skill_placements::require_eve_installation_record(
+                record.filter(|entry| {
+                    !identity.requires_lock_key_migration()
+                        || !environment_engine::lock::protects_content(&identity.lock_key, entry)
+                }),
+            )?;
+        }
         let add = resolved
             .intents
             .into_iter()

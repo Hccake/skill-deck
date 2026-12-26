@@ -131,7 +131,7 @@ async fn observe_skill(
     )
     .await?;
     let observed = observer
-        .observe(context, skill_name, &planning, &catalog)
+        .observe(context, skill_name, &planning, &catalog, &[])
         .await?;
     let candidates = LibraryCandidateSet::empty();
     ScopeSkillPlanner::plan_direct_change(DirectSkillChangeRequest {
@@ -4000,6 +4000,101 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_reinstall_preserves_existing_eve_placements() {
+        let fixture = eve_project().await;
+        fixture.install().await;
+        let saved = read_json(&fixture.project_path.join("skills-lock.json")).unwrap();
+        assert_eq!(
+            saved["skills"]["alpha"]["subagents"],
+            json!(["research", "writer"])
+        );
+        for subagent in ["research", "writer"] {
+            assert!(fixture
+                .project_path
+                .join("agent/subagents")
+                .join(subagent)
+                .join("skills/alpha/SKILL.md")
+                .is_file());
+        }
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        remove.preview(&fixture.context(), "alpha").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_untracked_skill_cannot_add_an_unidentifiable_eve_copy() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let context = fixture.context();
+        write_json(
+            &fixture.project_path.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.project_path.join("agent/subagents/research")).unwrap();
+        let root = fixture.project_path.join(".agents/skills/alpha");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: alpha\ndescription: local skill\n---\nhello",
+        )
+        .unwrap();
+        let manage = ManageAgentsService::new(
+            fixture.facts.clone(),
+            ScopeSkillPlacementResolver::new(fixture.targets.clone()),
+            fixture.targets.clone(),
+            fixture.payloads.clone(),
+            InstalledSkillPayloadAcquirer::new(
+                fixture.payloads.clone(),
+                fixture.environments.clone(),
+            ),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let snapshot = manage.selection(&context, "alpha").await.unwrap();
+        let request = |agent: &str| ManageAgentsPreviewRequest {
+            context: context.clone(),
+            skill_name: "alpha".into(),
+            agent_selection: manage_submission(
+                &snapshot,
+                |option| option.agent_ids.iter().any(|id| id.as_str() == agent),
+                InstallMode::Copy,
+            ),
+        };
+        let eve = request("eve");
+        assert!(!eve.agent_selection.selected_option_ids.is_empty());
+        assert!(
+            matches!(manage.preview(&eve).await, Err(AppError::CapabilityUnavailable {capability, ..}) if capability=="eveInstallationRecordRequired")
+        );
+        let ordinary = request("codebuddy");
+        let preview = ready_manage_preview(manage.preview(&ordinary).await.unwrap());
+        let result = manage
+            .execute(
+                &ManageAgentsRequest {
+                    context: context.clone(),
+                    skill_name: "alpha".into(),
+                    token: preview.token,
+                    agent_selection: ordinary.agent_selection,
+                    confirm_entity_directories: false,
+                    original_payload: preview.original_payload,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        assert!(!fixture.project_path.join("agent/skills/alpha").exists());
+        assert!(fixture
+            .project_path
+            .join(".codebuddy/skills/alpha/SKILL.md")
+            .is_file());
+        manage.selection(&context, "alpha").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn native_legacy_directory_key_keeps_verified_hash_after_an_unrelated_removal() {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
         let root = fixture.project_path.join(".agents/skills/alpha");
@@ -4191,6 +4286,96 @@ mod update_lifecycle {
             saved["skills"]["beta"]["computedHash"],
             fixture.remote.portable_hash("beta")
         );
+    }
+
+    #[tokio::test]
+    async fn native_prepared_update_rechecks_unrecorded_eve_locations() {
+        let fixture = eve_project().await;
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["skills"]["alpha"]["subagents"] = json!(["research"]);
+        write_json(&lock, &doc).unwrap();
+        let research = fixture
+            .project_path
+            .join("agent/subagents/research/skills/alpha/SKILL.md");
+        let writer = fixture
+            .project_path
+            .join("agent/subagents/writer/skills/alpha");
+        let hidden = fixture.project_path.join("saved-writer");
+        fs::rename(&writer, &hidden).unwrap();
+        let before = fs::read(&research).unwrap();
+        fixture.publish_change("alpha").await;
+        let service = fixture.update_service();
+        let request = UpdateRequest {
+            context: fixture.context(),
+            skill_names: vec!["alpha".into()],
+        };
+        let prepared = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 1);
+        let selected = prepared.preview.skills[0]
+            .targets
+            .iter()
+            .filter_map(|target| target.selectable_entry_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(selected.len(), 1);
+        fs::rename(&hidden, &writer).unwrap();
+        let result = service
+            .execute_prepared(prepared, &selected, CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, UpdateOutcome::Failed);
+        assert_eq!(fs::read(&research).unwrap(), before);
+        assert!(writer.join("SKILL.md").is_file());
+        assert_eq!(read_json(&lock).unwrap(), doc);
+        assert_no_staging_leaks(&fixture.project_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_distinct_eve_records_allow_only_unambiguous_reads() {
+        let fixture = eve_project().await;
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["skills"]["ALPHA"] = doc["skills"]["alpha"].clone();
+        doc["skills"]["ALPHA"]["subagents"] = json!(["writer"]);
+        doc["skills"]["alpha"]["subagents"] = json!(["research"]);
+        write_json(&lock, &doc).unwrap();
+        for agent in ["research", "writer"] {
+            let path = fixture
+                .project_path
+                .join("agent/subagents")
+                .join(agent)
+                .join("skills/alpha/SKILL.md");
+            fs::write(path, format!("---\ndescription: individual\n---\n{agent}")).unwrap();
+        }
+        let resources = ResourceService::new(
+            RuntimeResourceContextSource::new(
+                fixture.facts.clone(),
+                fixture.targets.clone(),
+                update_library_repository(fixture._root.path()),
+            ),
+            fixture.targets.clone(),
+            crate::environment::opener::SystemResourceOpener,
+            RuntimeResourceReader::new(fixture.environments.clone()),
+        );
+        let identity = |name: &str| SkillIdentity {
+            context: fixture.context(),
+            skill_name: name.into(),
+        };
+        for (name, agent) in [("alpha", "research"), ("ALPHA", "writer")] {
+            assert_eq!(
+                resources.read_skill(&identity(name)).await.unwrap().trim(),
+                agent
+            );
+        }
+        assert_both_names_protected(&fixture).await;
+        doc["skills"]["ALPHA"]["subagents"] = json!(["research"]);
+        write_json(&lock, &doc).unwrap();
+        for name in ["alpha", "ALPHA"] {
+            assert!(resources.read_skill(&identity(name)).await.is_err());
+        }
     }
 
     async fn assert_both_names_protected(fixture: &UpdateLifecycleFixture) {

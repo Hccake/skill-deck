@@ -1602,6 +1602,7 @@
         "unknown": "操作因未知原因失败。",
         "validation": "当前请求已失效，请检查后重试。",
         "noUpdateTargets": "没有已确认的更新位置，已保留现有内容。",
+        "eveInstallationRecordRequired": "此 Skill 没有可用于记录 Eve 安装位置的来源信息。请取消选择 Eve 后重试。",
         "eveSingleFile": "当前仅支持 Eve 目录型 Skill，暂不支持此单文件安装：{{path}}",
         "installedSkillSourceAmbiguous": "无法唯一确定此 Skill 的来源或安装位置：{{path}}",
         "installedSkillFormat": "源 Skill 缺少有效的名称或描述，无法复制或新增 Agent 关联：{{path}}",

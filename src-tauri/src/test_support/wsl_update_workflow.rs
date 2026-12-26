@@ -1492,10 +1492,17 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
     )
     .await
     .unwrap();
-    let observed =
-        observe_scope_skill_placements(&targets, &context, "alpha", &observed_facts, &catalog)
-            .await
-            .unwrap();
+    let observed = observe_scope_skill_placements(
+        &targets,
+        &context,
+        "alpha",
+        &observed_facts,
+        &catalog,
+        crate::application::scope_skill_placements::NameCheck::Exact,
+        |_| false,
+    )
+    .await
+    .unwrap();
     let placements = observed.describe(&catalog, &known).unwrap();
     let readable = readable_placements(&placements);
     let selected = readable.first().unwrap();
@@ -1561,9 +1568,16 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
                 &serde_json::to_vec(&records).unwrap(),
             )
             .unwrap();
-            let result =
-                observe_scope_skill_placements(&targets, &context, "alpha", &conflict, &catalog)
-                    .await;
+            let result = observe_scope_skill_placements(
+                &targets,
+                &context,
+                "alpha",
+                &conflict,
+                &catalog,
+                crate::application::scope_skill_placements::NameCheck::Exact,
+                |_| false,
+            )
+            .await;
             if include_writer {
                 assert!(matches!(
                     result,
@@ -1590,12 +1604,12 @@ printf '%s\n' '---' 'name: ALPHA' 'description: other' '---' > "$1/SKILL.md"
         .await
         .unwrap();
         assert!(
-            matches!(observe_scope_skill_placements(&targets, &context, "alpha", &observed_facts, &catalog).await,
+            matches!(observe_scope_skill_placements(&targets, &context, "alpha", &observed_facts, &catalog, crate::application::scope_skill_placements::NameCheck::Exact, |_| false).await,
             Err(AppError::SkillDirectoryConflict {other_name, ..}) if other_name == "ALPHA")
         );
         if eve {
             assert!(matches!(
-                observe_scope_skill_placements(&targets, &context, "ALPHA", &observed_facts, &catalog).await,
+                observe_scope_skill_placements(&targets, &context, "ALPHA", &observed_facts, &catalog, crate::application::scope_skill_placements::NameCheck::Exact, |_| false).await,
                 Err(AppError::SkillDirectoryConflict {other_name, ..}) if other_name == "alpha"
             ));
         }

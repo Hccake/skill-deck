@@ -89,12 +89,14 @@ pub(crate) async fn convert_project_lock(
             continue;
         };
         let verified = async {
+            let directory = SkillDirectoryName::try_from(name.as_str())?;
             let observed = observe_recorded_skill_placements(
                 targets,
                 &resolved.context,
                 name,
                 document,
                 &catalog,
+                |fact| known.owner(&directory, fact).is_some(),
                 NameCheck::LegacyProjectKey,
             )
             .await?;

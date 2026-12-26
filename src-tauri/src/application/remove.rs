@@ -114,8 +114,8 @@ where
                 message: "Skill name is required".to_string(),
             });
         }
-        let (facts, catalog, observed) = self.observe(context, skill_name).await?;
-        let library_candidates = self.library_candidates(context, skill_name).await?;
+        let (facts, catalog, observed, library_candidates) =
+            self.observe(context, skill_name).await?;
         let plan = current_remove_plan(skill_name, &catalog, &observed, &library_candidates)?;
         let entries = plan
             .project_observed_entries()
@@ -138,11 +138,8 @@ where
         request: &RemoveRequest,
         cancellation: CancellationSignal,
     ) -> Result<RemoveResponse, AppError> {
-        let (facts, catalog, observed) =
+        let (facts, catalog, observed, library_candidates) =
             self.observe(&request.context, &request.skill_name).await?;
-        let library_candidates = self
-            .library_candidates(&request.context, &request.skill_name)
-            .await?;
         let current_plan = current_remove_plan(
             &request.skill_name,
             &catalog,
@@ -233,6 +230,7 @@ where
             ScopePlanningSnapshot,
             crate::application::agent_selection::AgentSelectionCatalog,
             ResolvedScopeSkillPlacements,
+            LibraryCandidateSnapshot,
         ),
         AppError,
     > {
@@ -245,11 +243,18 @@ where
             &self.targets,
         )
         .await?;
+        let library_candidates = self.library_candidates(context, skill_name).await?;
         let observed = self
             .observer
-            .observe(context, skill_name, &facts, &catalog)
+            .observe(
+                context,
+                skill_name,
+                &facts,
+                &catalog,
+                library_candidates.candidates().recognized(),
+            )
             .await?;
-        Ok((facts, catalog, observed))
+        Ok((facts, catalog, observed, library_candidates))
     }
 }
 
