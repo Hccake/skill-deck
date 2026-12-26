@@ -5,7 +5,7 @@ use crate::application::installed_skill_resolver::SkillDirectoryName;
 use crate::application::library_candidates::ResolvedLibraryCandidateIndex;
 use crate::application::payload_session::{PayloadSessionStorage, PayloadStorageKey};
 use crate::application::scope_skill_placements::{
-    observe_recorded_skill_placements, readable_placements,
+    observe_recorded_skill_placements, readable_placements, NameCheck,
 };
 use crate::application::skill_libraries::SkillLibraryRepository;
 use crate::core::lossless_lock::LosslessLockDocument;
@@ -95,6 +95,7 @@ pub(crate) async fn convert_project_lock(
                 name,
                 document,
                 &catalog,
+                NameCheck::LegacyProjectKey,
             )
             .await?;
             let placements = observed.describe(&catalog, &known)?;

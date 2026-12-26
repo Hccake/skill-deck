@@ -267,6 +267,7 @@ where
             skill_name: request.skill_name.clone(),
             revisions: loaded.facts.revisions.clone(),
             lock_version: loaded.facts.lock_document.version()?,
+            lock_key: source.resolved.lock_key.clone(),
             lock_entry: source_lock_entry,
             project_identity: self.comparator.capture_source(&loaded.facts).await?,
             standard_identity: source_identity,
@@ -385,6 +386,7 @@ where
             skill_name: request.skill_name.clone(),
             revisions: loaded.facts.revisions.clone(),
             lock_version: loaded.facts.lock_document.version()?,
+            lock_key: loaded.observed.resolved.lock_key.clone(),
             lock_entry: copy_source_record(&loaded.facts, &loaded.observed.resolved.lock_key),
             project_identity: self.comparator.capture_source(&loaded.facts).await?,
             standard_identity: source_identity,
@@ -399,6 +401,7 @@ where
         }
         if snapshot.revisions.context != current.revisions.context
             || snapshot.lock_version != current.lock_version
+            || snapshot.lock_key != current.lock_key
             || snapshot.lock_entry != current.lock_entry
             || snapshot.project_identity != current.project_identity
             || snapshot.standard_identity != current.standard_identity
@@ -622,7 +625,7 @@ where
             &request.skill_name,
             &original_payload.manifest().payload_id(),
             &original_payload.manifest().payload_root_hash,
-            source_lock_entry,
+            (&source.lock_key, source_lock_entry),
             (
                 &source.project_identity.key,
                 &source.project_identity.fingerprint,
@@ -638,6 +641,10 @@ where
                             .root_snapshot("version")
                             .value()
                             .cloned(),
+                        target
+                            .facts
+                            .lock_document
+                            .directory_records(&target.observed.resolved.install_dir_name),
                         target
                             .target_facts
                             .iter()
@@ -2999,6 +3006,27 @@ mod tests {
             }
         };
         assert_eq!(preview.targets.len(), 2);
+        let target_record = serde_json::json!({"version":target_version,"skills":{"demo":{"source":"owner/other","sourceType":"git","computedHash":"changed"}}});
+        let original = {
+            let mut guard = facts.lock().unwrap();
+            let entry = guard.get_mut(&first).unwrap();
+            std::mem::replace(
+                &mut entry.lock_document,
+                LosslessLockDocument::parse(&serde_json::to_vec(&target_record).unwrap()).unwrap(),
+            )
+        };
+        let stale = service
+            .execute(
+                &CopyExecutionRequest {
+                    request: request.clone(),
+                    token: preview.token.clone(),
+                    payload: preview.payload.clone(),
+                },
+                CancellationSignal::default(),
+            )
+            .await;
+        assert!(matches!(stale, Err(AppError::StaleContext)), "{stale:?}");
+        facts.lock().unwrap().get_mut(&first).unwrap().lock_document = original;
 
         facts
             .lock()

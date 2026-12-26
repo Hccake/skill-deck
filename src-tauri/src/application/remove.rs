@@ -383,9 +383,7 @@ fn remove_preview(
             .collect::<Vec<_>>(),
         facts
             .lock_document
-            .entry_snapshot(&snapshot.resolved.lock_key)
-            .value()
-            .cloned(),
+            .directory_records(&snapshot.resolved.install_dir_name),
         library_candidates.evidence_digest(),
         library_candidates.selected_agent_ids(),
         library_candidates

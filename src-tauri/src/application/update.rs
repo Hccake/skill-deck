@@ -936,6 +936,7 @@ where
                 }),
         );
         let current_lock = tokio::sync::OnceCell::new();
+        let mut project_converted = false;
         for (index, mut item) in prepared.items.into_iter().enumerate() {
             let skipped_paths = prepared
                 .preview
@@ -1013,11 +1014,12 @@ where
                     return Ok(result);
                 }
                 // 预览与确认之间可能新增争用同一目录的记录。整批只读取一次，提交时再核对。
+                let mut converts_project = false;
                 for lock in item
                     .plan
                     .units
-                    .iter()
-                    .filter_map(|unit| unit.lock_mutation.as_ref())
+                    .iter_mut()
+                    .filter_map(|unit| unit.lock_mutation.as_mut())
                 {
                     let document = current_lock
                         .get_or_init(|| self.planner.current_lock(&prepared.request.context))
@@ -1025,6 +1027,11 @@ where
                         .as_ref()
                         .map_err(Clone::clone)?;
                     lock.check_directory_owners(document)?;
+                    // 同一项目的各项共用转换后的预期值。首次提交后只需按 v2 核对各自的记录。
+                    if project_converted {
+                        lock.expected.project_conversion = None;
+                    }
+                    converts_project |= lock.expected.project_conversion.is_some();
                 }
                 observe(UpdateExecutionProgress {
                     stage: UpdateExecutionStage::Updating,
@@ -1046,6 +1053,9 @@ where
                     .await
                     .into_iter()
                     .find(|result| result.skill_name == item.name);
+                if converts_project && mutation.as_ref().is_some_and(|unit| unit.lock_committed) {
+                    project_converted = true;
+                }
                 let (coverage, warnings, retryable) =
                     update_coverage(mutation.as_ref(), preserved, &prepared.request.context);
                 Ok::<_, AppError>(UpdateSkillResult {

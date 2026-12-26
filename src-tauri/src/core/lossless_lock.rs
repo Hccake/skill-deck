@@ -196,6 +196,15 @@ impl LosslessLockDocument {
             .unwrap_or_default()
     }
 
+    /// 预览只绑定当前目录的记录。保留原始键和值，避免内存转换掩盖外部变更。
+    pub(crate) fn directory_records(&self, directory: &str) -> Vec<(&str, &Value)> {
+        let original = &self.original_value()["skills"];
+        self.keys_for_directory(directory)
+            .iter()
+            .filter_map(|key| original.get(key).map(|entry| (key.as_str(), entry)))
+            .collect()
+    }
+
     pub(crate) fn skills(&self) -> &Map<String, Value> {
         self.root["skills"].as_object().expect("validated skills")
     }

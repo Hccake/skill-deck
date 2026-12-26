@@ -307,6 +307,7 @@ where
             &self.targets,
             &catalog,
             &facts.lock_document,
+            crate::application::scope_skill_placements::NameCheck::Exact,
             canonical_skills
                 .iter()
                 .zip(&seeds)
@@ -752,14 +753,9 @@ fn observed_digest(
                     skill_name,
                     &facts.lock_document,
                 )?;
-            Ok((
-                resolved.lock_key.clone(),
-                facts
-                    .lock_document
-                    .entry_snapshot(&resolved.lock_key)
-                    .value()
-                    .cloned(),
-            ))
+            Ok(facts
+                .lock_document
+                .directory_records(&resolved.install_dir_name))
         })
         .collect::<Result<Vec<_>, AppError>>()?;
     let targets = target_facts

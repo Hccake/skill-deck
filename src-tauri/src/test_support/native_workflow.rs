@@ -3999,6 +3999,200 @@ mod update_lifecycle {
         fixture
     }
 
+    #[tokio::test]
+    async fn native_legacy_directory_key_keeps_verified_hash_after_an_unrelated_removal() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let root = fixture.project_path.join(".agents/skills/alpha");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: ALPHA\ndescription: installed skill\n---\n",
+        )
+        .unwrap();
+        let payload = environment_engine::payload::build_payload(
+            &root,
+            &fixture._root.path().join("original"),
+        )
+        .unwrap();
+        let lock = fixture.project_path.join("skills-lock.json");
+        let beta = fixture.project_path.join(".agents/skills/beta");
+        fs::create_dir_all(&beta).unwrap();
+        fs::write(
+            beta.join("SKILL.md"),
+            "---\nname: beta\ndescription: another skill\n---\n",
+        )
+        .unwrap();
+        write_json(&lock,&json!({"version":1,"skills":{
+            "alpha":{"source":"owner/repo","sourceType":"git","skillPath":"skills/ALPHA/SKILL.md","computedHash":payload.computed_hash},
+            "beta":{"source":"owner/repo","sourceType":"git","computedHash":""}
+        }})).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let context = fixture.context();
+        let preview = remove.preview(&context, "beta").await.unwrap();
+        let result = remove
+            .execute(
+                &RemoveRequest {
+                    token: preview.token,
+                    context,
+                    skill_name: "beta".into(),
+                    intent: RemoveIntent::FullSkill,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        let saved = read_json(&lock).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(
+            saved["skills"]["alpha"]["computedHash"],
+            payload.portable_hash
+        );
+        assert!(saved["skills"].get("beta").is_none());
+    }
+
+    async fn prepare_legacy_updates(
+        private_only: bool,
+    ) -> (UpdateLifecycleFixture, PreparedUpdate) {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["version"] = json!(1);
+        let root = fixture.project_path.join(".agents/skills");
+        fs::copy(
+            root.join("alpha/SKILL.md"),
+            fixture
+                .project_path
+                .join(".codebuddy/skills/alpha/SKILL.md"),
+        )
+        .unwrap();
+        for name in ["alpha", "beta"] {
+            let data = environment_engine::payload::build_payload(
+                &root.join(name),
+                &fixture._root.path().join(format!("old-{name}")),
+            )
+            .unwrap();
+            doc["skills"][name]["computedHash"] = json!(data.computed_hash);
+            fixture.publish_change(name).await;
+        }
+        write_json(&lock, &doc).unwrap();
+        if private_only {
+            fs::remove_dir_all(root.join("alpha")).unwrap();
+        }
+        let prepared = fixture
+            .update_service()
+            .prepare(
+                &UpdateRequest {
+                    context: fixture.context(),
+                    skill_names: vec!["alpha".into(), "beta".into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.preview.skills.len(),
+            2,
+            "{:?}",
+            prepared.preview.blocked
+        );
+        (fixture, prepared)
+    }
+
+    #[tokio::test]
+    async fn native_legacy_batch_converts_once_and_checks_later_external_changes() {
+        for external in [false, true] {
+            let (fixture, prepared) = prepare_legacy_updates(false).await;
+            let lock = fixture.project_path.join("skills-lock.json");
+            let beta = fixture.project_path.join(".agents/skills/beta/SKILL.md");
+            let before = fs::read(&beta).unwrap();
+            let result = fixture
+                .update_service()
+                .execute_prepared(prepared, &[], CancellationSignal::default(), |progress| {
+                    if external
+                        && progress.subject.as_deref() == Some("beta")
+                        && progress.stage
+                            == crate::application::update::UpdateExecutionStage::Validating
+                    {
+                        let mut doc = read_json(&lock).unwrap();
+                        assert_eq!(doc["version"], 2);
+                        doc["skills"]["beta"]["source"] = json!("someone/other");
+                        write_json(&lock, &doc).unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+            let saved = read_json(&lock).unwrap();
+            assert_eq!(saved["version"], 2);
+            assert_eq!(
+                saved["skills"]["alpha"]["computedHash"],
+                fixture.remote.portable_hash("alpha")
+            );
+            if external {
+                assert_eq!(result.outcome, UpdateOutcome::Partial);
+                assert_eq!(saved["skills"]["beta"]["source"], "someone/other");
+                assert_eq!(fs::read(&beta).unwrap(), before);
+            } else {
+                assert_eq!(result.outcome, UpdateOutcome::Succeeded, "{result:?}");
+                assert_eq!(
+                    saved["skills"]["beta"]["computedHash"],
+                    fixture.remote.portable_hash("beta")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_legacy_batch_waits_for_a_write_when_the_first_item_is_skipped() {
+        let (fixture, prepared) = prepare_legacy_updates(true).await;
+        let alpha = fixture
+            .project_path
+            .join(".codebuddy/skills/alpha/SKILL.md");
+        let before = fs::read(&alpha).unwrap();
+        let result = fixture
+            .update_service()
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert!(result
+            .skills
+            .iter()
+            .any(|skill| skill.skill_identity.skill_name == "alpha" && skill.mutation.is_none()));
+        assert_eq!(fs::read(alpha).unwrap(), before);
+        let saved = read_json(&fixture.project_path.join("skills-lock.json")).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(
+            saved["skills"]["beta"]["computedHash"],
+            fixture.remote.portable_hash("beta")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_legacy_batch_converts_on_first_success_after_a_stale_target() {
+        let (fixture, prepared) = prepare_legacy_updates(false).await;
+        let path = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        fs::write(&path, "edited after preview").unwrap();
+        let result = fixture
+            .update_service()
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, UpdateOutcome::Partial);
+        assert_eq!(fs::read_to_string(path).unwrap(), "edited after preview");
+        let saved = read_json(&fixture.project_path.join("skills-lock.json")).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(
+            saved["skills"]["beta"]["computedHash"],
+            fixture.remote.portable_hash("beta")
+        );
+    }
+
     async fn assert_both_names_protected(fixture: &UpdateLifecycleFixture) {
         let context = fixture.context();
         let remove = RemoveService::new(
@@ -4205,6 +4399,12 @@ mod update_lifecycle {
             Arc::new(EmptyLibraryCandidateSource),
         );
         let context = fixture.context();
+        // 预览时只有 research，随后另一个工具在 writer 安装了 ALPHA。
+        let saved_writer = fixture.project_path.join("saved-writer");
+        fs::rename(writer.parent().unwrap(), &saved_writer).unwrap();
+        write_json(&lock_path, &lock).unwrap();
+        let token = remove.preview(&context, "alpha").await.unwrap().token;
+        fs::rename(&saved_writer, writer.parent().unwrap()).unwrap();
         for recorded in [true, false] {
             if recorded {
                 lock["skills"]["ALPHA"] = lock["skills"]["alpha"].clone();
@@ -4214,6 +4414,23 @@ mod update_lifecycle {
                 lock["skills"].as_object_mut().unwrap().remove("ALPHA");
             }
             write_json(&lock_path, &lock).unwrap();
+            if recorded {
+                let stale = remove
+                    .execute(
+                        &RemoveRequest {
+                            token: token.clone(),
+                            context: context.clone(),
+                            skill_name: "alpha".into(),
+                            intent: RemoveIntent::FullSkill,
+                        },
+                        CancellationSignal::default(),
+                    )
+                    .await;
+                assert!(matches!(
+                    stale,
+                    Err(AppError::SkillDirectoryConflict { existing: true, .. })
+                ));
+            }
             let manage = ManageAgentsService::new(
                 fixture.facts.clone(),
                 ScopeSkillPlacementResolver::new(fixture.targets.clone()),
@@ -4254,6 +4471,98 @@ mod update_lifecycle {
         lock["skills"]["alpha"]["subagents"] = json!(["research", "writer"]);
         write_json(&lock_path, &lock).unwrap();
         assert!(remove.preview(&context, "alpha").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_remove_rejects_a_changed_record_key_but_accepts_unrelated_edits() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let context = fixture.context();
+        let root = fixture.project_path.join(".agents/skills/alpha");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("SKILL.md");
+        let original = "---\nname: ALPHA\ndescription: test\n---\n";
+        fs::write(&path, original).unwrap();
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let record = json!({"source":"owner/repo","sourceType":"git","computedHash":"saved"});
+        write_json(&lock_path, &json!({"version":2,"skills":{"ALPHA":record}})).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let request = |token| RemoveRequest {
+            token,
+            context: context.clone(),
+            skill_name: "ALPHA".into(),
+            intent: RemoveIntent::FullSkill,
+        };
+        let first = remove.preview(&context, "ALPHA").await.unwrap();
+        let rekeyed = json!({"version":2,"skills":{"alpha":record}});
+        write_json(&lock_path, &rekeyed).unwrap();
+        assert!(matches!(
+            remove
+                .execute(&request(first.token), CancellationSignal::default())
+                .await,
+            Err(AppError::StaleContext)
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(read_json(&lock_path).unwrap(), rekeyed);
+
+        let fresh = remove.preview(&context, "ALPHA").await.unwrap();
+        let beta = json!({"source":"owner/other","sourceType":"git","computedHash":"other"});
+        write_json(&lock_path,&json!({"version":2,"skills":{"alpha":record,"beta":beta},"lastSelectedScope":"project"})).unwrap();
+        let result = remove
+            .execute(&request(fresh.token), CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        assert!(!path.exists());
+        let saved = read_json(&lock_path).unwrap();
+        assert_eq!(saved["skills"], json!({"beta":beta}));
+        assert_eq!(saved["lastSelectedScope"], "project");
+    }
+
+    #[tokio::test]
+    async fn native_prepared_update_skips_only_the_removed_record_before_execution() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install().await;
+        fixture.publish_change("alpha").await;
+        fixture.publish_change("beta").await;
+        let service = fixture.update_service();
+        let request = UpdateRequest {
+            context: fixture.context(),
+            skill_names: vec!["alpha".into(), "beta".into()],
+        };
+        let prepared = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 2);
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let alpha = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        let beta = fixture.project_path.join(".agents/skills/beta/SKILL.md");
+        let before = fs::read(&alpha).unwrap();
+        let sibling = fs::read(&beta).unwrap();
+        let mut locked = read_json(&lock_path).unwrap();
+        locked["skills"].as_object_mut().unwrap().remove("alpha");
+        write_json(&lock_path, &locked).unwrap();
+        let result = service
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        let skipped = result
+            .skills
+            .iter()
+            .find(|item| item.skill_identity.skill_name == "alpha")
+            .unwrap();
+        assert!(skipped.mutation.is_none(), "{skipped:?}");
+        assert_eq!(fs::read(&alpha).unwrap(), before);
+        assert_ne!(fs::read(&beta).unwrap(), sibling);
+        assert!(read_json(&lock_path).unwrap()["skills"]
+            .get("alpha")
+            .is_none());
+        assert_no_staging_leaks(&fixture.project_path).unwrap();
     }
 
     #[tokio::test]
@@ -4336,6 +4645,28 @@ mod update_lifecycle {
                 .await
                 .unwrap(),
         );
+        let switched = json!({"version":2,"skills":{"ce:review":record}});
+        write_json(&lock_path, &switched).unwrap();
+        let stale = manage
+            .execute(
+                &ManageAgentsRequest {
+                    token: preview.token.clone(),
+                    context: context.clone(),
+                    skill_name: "ce:review".into(),
+                    agent_selection: selection.clone(),
+                    confirm_entity_directories: false,
+                    original_payload: preview.original_payload.clone(),
+                },
+                CancellationSignal::default(),
+            )
+            .await;
+        assert!(matches!(stale, Err(AppError::StaleContext)));
+        assert_eq!(read_json(&lock_path).unwrap(), switched);
+        write_json(
+            &lock_path,
+            &json!({"version":2,"skills":{"ce-review":record}}),
+        )
+        .unwrap();
         let result = manage
             .execute(
                 &ManageAgentsRequest {

@@ -1593,6 +1593,12 @@ printf '%s\n' '---' 'name: ALPHA' 'description: other' '---' > "$1/SKILL.md"
             matches!(observe_scope_skill_placements(&targets, &context, "alpha", &observed_facts, &catalog).await,
             Err(AppError::SkillDirectoryConflict {other_name, ..}) if other_name == "ALPHA")
         );
+        if eve {
+            assert!(matches!(
+                observe_scope_skill_placements(&targets, &context, "ALPHA", &observed_facts, &catalog).await,
+                Err(AppError::SkillDirectoryConflict {other_name, ..}) if other_name == "alpha"
+            ));
+        }
         run_fixture(
             &distro,
             r#"rm -- "$1/SKILL.md" && rmdir -- "$1""#,
@@ -2002,6 +2008,45 @@ cat "$1/project/skills-lock.json"
         run_fixture(&distro, "rm -rf -- \"$1\"", std::slice::from_ref(&writer))
             .await
             .unwrap();
+        prepared = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+    }
+    if workflow == WslWorkflow::PrivateUpdate {
+        run_fixture(
+            &distro,
+            r#"set -eu
+cd "$1"
+mv skills-lock.json before-confirmation.json
+cp .codebuddy/skills/alpha/SKILL.md before-confirmation.md
+"#,
+            std::slice::from_ref(&project),
+        )
+        .await
+        .unwrap();
+        let selected = prepared.preview.skills[0]
+            .targets
+            .iter()
+            .filter_map(|target| target.selectable_entry_id.clone())
+            .collect::<Vec<_>>();
+        let result = service
+            .execute_prepared(prepared, &selected, CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert!(result.skills[0].mutation.is_none());
+        run_fixture(
+            &distro,
+            r#"set -eu
+cd "$1"
+test ! -e skills-lock.json
+cmp .codebuddy/skills/alpha/SKILL.md before-confirmation.md
+mv before-confirmation.json skills-lock.json
+"#,
+            std::slice::from_ref(&project),
+        )
+        .await
+        .unwrap();
         prepared = service
             .prepare(&request, CancellationSignal::default())
             .await

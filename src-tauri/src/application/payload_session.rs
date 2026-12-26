@@ -210,6 +210,7 @@ pub struct CopySourceSnapshot {
     pub skill_name: String,
     pub revisions: RuntimeRevisions,
     pub lock_version: u64,
+    pub lock_key: String,
     pub lock_entry: Option<Value>,
     pub project_identity: ResolvedTargetFact,
     /// 本次复制选定的实际直接安装目录。
@@ -2029,6 +2030,7 @@ mod tests {
                 context: ContextSnapshotRevision::parse("context-source-1").unwrap(),
             },
             lock_version: 1,
+            lock_key: "demo".into(),
             lock_entry: Some(serde_json::json!({
                 "source": "owner/repo",
                 "sourceType": "github"

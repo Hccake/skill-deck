@@ -299,6 +299,7 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
         skill_name,
         &facts.lock_document,
         catalog,
+        NameCheck::Exact,
     )
     .await?;
     observed.placements = observed
@@ -308,14 +309,22 @@ pub(crate) async fn observe_scope_skill_placements<T: TargetFactResolver + ?Size
     Ok(observed)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameCheck {
+    Exact,
+    LegacyProjectKey,
+}
+
 /// 普通目录和独立链接以文件声明为准。Eve 派生文件可能没有名称，身份由对应位置的记录提供。
 pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>(
     targets: &T,
     catalog: &AgentSelectionCatalog,
     document: &crate::core::lossless_lock::LosslessLockDocument,
+    check: NameCheck,
     entries: impl IntoIterator<Item = (&'a str, &'a DirectoryPlacementId, &'a ResolvedTargetFact)>,
 ) -> Result<(), AppError> {
     let mut directories = BTreeMap::new();
+    let mut declared = BTreeMap::new();
     for (name, id, fact) in entries {
         if fact.entry_kind == TargetEntryKind::Missing {
             continue;
@@ -342,6 +351,7 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
                 {
                     return Err(ambiguous_installed_source(name));
                 }
+                declared.insert(name, resolved.lock_key);
                 continue;
             }
         }
@@ -376,7 +386,6 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
     if metadata.len() != files.len() {
         return Err(AppError::StaleTarget);
     }
-    let mut declared = BTreeSet::new();
     let mut missing = Vec::new();
     for (((name, kind), path), data) in locations.into_iter().zip(files).zip(metadata) {
         if data.locator != path {
@@ -401,14 +410,26 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
         if header.name.is_empty() {
             return Err(ambiguous_installed_source(&path.native_path));
         }
-        declared.insert(name);
-        if header.name != name {
-            let directory = InstalledSkillResolver::install_dir_name(name)?;
-            return Err(directory_conflict(name, &header.name, &directory));
+        // 只有转换旧摘要时，记录键才可能是目录名。所有实际副本仍须声明同一个原名。
+        let matches_legacy_key = check == NameCheck::LegacyProjectKey
+            && InstalledSkillResolver::install_dir_name(&header.name)? == name;
+        if header.name != name && !matches_legacy_key {
+            return Err(directory_conflict(
+                name,
+                &header.name,
+                &InstalledSkillResolver::install_dir_name(name)?,
+            ));
+        }
+        if let Some(previous) = declared.get(name) {
+            if previous != &header.name {
+                return Err(directory_conflict(previous, &header.name, name));
+            }
+        } else {
+            declared.insert(name, header.name);
         }
     }
     // 一个位置已有明确的安装，另一个位置却只剩同名目录时，不能连带清理后者。
-    if let Some((_, path)) = missing.iter().find(|(name, _)| declared.contains(name)) {
+    if let Some((_, path)) = missing.iter().find(|(name, _)| declared.contains_key(name)) {
         return Err(ambiguous_installed_source(&path.native_path));
     }
     Ok(())
@@ -420,12 +441,14 @@ pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?S
     skill_name: &str,
     document: &crate::core::lossless_lock::LosslessLockDocument,
     catalog: &AgentSelectionCatalog,
+    check: NameCheck,
 ) -> Result<ResolvedScopeSkillPlacements, AppError> {
     let observed = locate_skill_placements(targets, context, skill_name, document, catalog).await?;
     verify_skill_directories(
         targets,
         catalog,
         document,
+        check,
         observed
             .placements
             .facts()
