@@ -113,6 +113,41 @@ impl From<serde_json::Error> for WorkerMutationError {
     }
 }
 
+// 同一批中的早先安装可能创建了父目录。只有原祖先身份保持不变时，才允许使用更近的父目录。
+fn mutation_parent(
+    entry: &environment_protocol::MutationEntry,
+) -> Result<ParentIdentity, EngineMutationError> {
+    use environment_engine::linux_mutation::parent_identity;
+    let expected = ParentIdentity {
+        device: entry.expected_anchor_device,
+        inode: entry.expected_anchor_inode,
+    };
+    if entry.anchor_depth == 1 {
+        return Ok(expected);
+    }
+    let destination = Path::new(&entry.destination);
+    let anchor = destination
+        .ancestors()
+        .nth(entry.anchor_depth as usize)
+        .ok_or(EngineMutationError::InvalidRequest)?;
+    if entry.anchor_depth == 0 || parent_identity(anchor).ok() != Some(expected) {
+        return Err(EngineMutationError::StaleTarget);
+    }
+    // 后续 validate_intents 会再次校验规范路径、父目录身份和目标内容。
+    for parent in destination
+        .ancestors()
+        .skip(1)
+        .take(entry.anchor_depth as usize - 1)
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => return parent_identity(parent),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err(EngineMutationError::StaleTarget),
+        }
+    }
+    Ok(expected)
+}
+
 impl MutationManager {
     pub fn new(namespace: PathBuf) -> Result<Self, WorkerMutationError> {
         Ok(Self {
@@ -160,10 +195,7 @@ impl MutationManager {
                 };
                 Ok(EntryIntent {
                     destination: PathBuf::from(&entry.destination),
-                    expected_parent: ParentIdentity {
-                        device: entry.expected_anchor_device,
-                        inode: entry.expected_anchor_inode,
-                    },
+                    expected_parent: mutation_parent(entry)?,
                     expected_fingerprint: entry.expected_fingerprint.clone(),
                     expected_content_hash: entry.expected_content_hash.clone(),
                     action,

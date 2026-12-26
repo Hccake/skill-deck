@@ -571,6 +571,7 @@ pub struct MutationEntry {
     pub destination: String,
     pub expected_anchor_device: u64,
     pub expected_anchor_inode: u64,
+    pub anchor_depth: u32,
     pub expected_fingerprint: String,
     pub expected_content_hash: Option<String>,
     pub action: MutationEntryAction,

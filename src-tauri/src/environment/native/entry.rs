@@ -200,8 +200,7 @@ pub fn recheck_entry_set(entries: &NativeEntrySet) -> Result<(), AppError> {
             .parent()
             .ok_or_else(|| unsafe_destination(&entry.intent.destination))?;
         let target_is_current = if matches!(entry.intent.action, NativeEntryAction::Keep) {
-            projected_key_for_destination(&entry.intent.destination, &entry.intent.target.backend)?
-                == entry.intent.target
+            matches_projected_target(&entry.intent)?
         } else {
             physical_parent_identity(parent)? == entry.parent_identity
         };
@@ -304,9 +303,7 @@ fn preflight_initial_intents(intents: &[NativeEntryIntent]) -> Result<(), AppErr
         if !keys.insert(intent.target.clone()) {
             return Err(AppError::StaleTarget);
         }
-        if projected_key_for_destination(&intent.destination, &intent.target.backend)?
-            != intent.target
-        {
+        if !matches_projected_target(intent)? {
             return Err(AppError::StaleTarget);
         }
         if inspect_entry_no_follow(&intent.destination)?.fingerprint != intent.expected_fingerprint
@@ -317,15 +314,43 @@ fn preflight_initial_intents(intents: &[NativeEntryIntent]) -> Result<(), AppErr
     Ok(())
 }
 
-fn projected_key_for_destination(
-    destination: &Path,
-    backend: &ExecutionBackend,
-) -> Result<PhysicalTargetKey, AppError> {
-    let projection = project_target(destination, backend.clone())?;
-    if projection.physical_destination != destination {
+fn matches_projected_target(intent: &NativeEntryIntent) -> Result<bool, AppError> {
+    let expected = &intent.target;
+    let projection = project_target(&intent.destination, expected.backend.clone())?;
+    if projection.physical_destination != intent.destination {
         return Err(AppError::StaleTarget);
     }
-    Ok(projection.key)
+    if projection.key == *expected {
+        return Ok(true);
+    }
+    // 同批前一项可能已创建公共父目录。仍须从预览时的祖先核对完整相对路径。
+    let depth = expected.normalized_final_child_name.split('/').count();
+    if depth <= 1
+        || projection
+            .key
+            .normalized_final_child_name
+            .split('/')
+            .count()
+            >= depth
+    {
+        return Ok(false);
+    }
+    let ancestor = intent
+        .destination
+        .ancestors()
+        .nth(depth)
+        .ok_or(AppError::StaleTarget)?;
+    let relative = intent
+        .destination
+        .strip_prefix(ancestor)
+        .map_err(|_| AppError::StaleTarget)?;
+    let original = crate::environment::runtime::projected_physical_target_key(
+        expected.backend.clone(),
+        physical_parent_identity(ancestor)?,
+        relative.iter().map(|part| part.to_string_lossy()),
+        !matches!(expected.backend, ExecutionBackend::NativeWindows),
+    )?;
+    Ok(original == *expected)
 }
 
 fn unsafe_destination(destination: &Path) -> AppError {
@@ -901,6 +926,28 @@ mod tests {
         assert!(destination.join("SKILL.md").is_file());
         cleanup_entry_set(entries).expect("cleanup");
         assert!(destination.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn projected_install_rejects_a_replaced_ancestor_even_after_the_parent_appears() {
+        let temp = tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("project");
+        fs::create_dir(&root).unwrap();
+        let destination = root.join("skills/文档生成");
+        let projection = project_target(&destination, native_backend()).unwrap();
+        let intent = NativeEntryIntent {
+            target: projection.key,
+            destination,
+            expected_fingerprint: projection.fingerprint,
+            expected_content_manifest_hash: None,
+            action: NativeEntryAction::Materialize { payload: payload() },
+        };
+        fs::rename(&root, root.with_file_name("original")).unwrap();
+        fs::create_dir_all(root.join("skills")).unwrap();
+        assert!(matches!(
+            stage_entry_set(&[intent]),
+            Err(AppError::StaleTarget)
+        ));
     }
 
     #[test]

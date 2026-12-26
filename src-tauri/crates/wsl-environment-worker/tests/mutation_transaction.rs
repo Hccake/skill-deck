@@ -86,6 +86,7 @@ fn accepted_transaction_commits_directory_and_lock_before_exact_ack_cleanup() {
             unit_id: "unit-1".to_string(),
             initial_marker_json: marker,
             entries: vec![MutationEntry {
+                anchor_depth: 1,
                 destination: destination.to_string_lossy().into_owned(),
                 expected_anchor_device: parent_identity(destination.parent().unwrap())
                     .unwrap()
@@ -229,6 +230,7 @@ fn lock_conflict_restores_the_directory_and_keeps_typed_conflict_evidence() {
         unit_id: "unit-2".to_string(),
         initial_marker_json: marker,
         entries: vec![MutationEntry {
+            anchor_depth: 1,
             destination: destination.to_string_lossy().into_owned(),
             expected_anchor_device: anchor.device,
             expected_anchor_inode: anchor.inode,
@@ -291,6 +293,7 @@ fn authoritative_accept_preserves_stale_target_classification() {
         unit_id: "unit-3".to_string(),
         initial_marker_json: Vec::new(),
         entries: vec![MutationEntry {
+            anchor_depth: 1,
             destination: destination.to_string_lossy().into_owned(),
             expected_anchor_device: anchor.device,
             expected_anchor_inode: anchor.inode,
@@ -360,6 +363,7 @@ fn lock_only_transaction_is_accepted_and_keeps_recovery_evidence_until_ack() {
         unit_id: "unit-4".to_string(),
         initial_marker_json: marker,
         entries: vec![MutationEntry {
+            anchor_depth: 1,
             destination: destination.to_string_lossy().into_owned(),
             expected_anchor_device: anchor.device,
             expected_anchor_inode: anchor.inode,
@@ -410,4 +414,42 @@ fn lock_only_transaction_is_accepted_and_keeps_recovery_evidence_until_ack() {
         .path()
         .join(format!("skill-deck-operation-{resource_id}"))
         .exists());
+}
+
+#[test]
+fn batch_install_accepts_new_plain_parents_below_the_original_anchor_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let destination = project.join(".agents/skills/文档生成");
+    let anchor = parent_identity(&project).unwrap();
+    let manager = MutationManager::new(temp.path().to_owned()).unwrap();
+    let payloads = PayloadManager::new(temp.path().to_owned()).unwrap();
+    let request = MutationUnitRequest {
+        resource_id: "b".repeat(64),
+        operation_id: "project-install".into(),
+        unit_id: "second".into(),
+        initial_marker_json: Vec::new(),
+        entries: vec![MutationEntry {
+            anchor_depth: 3,
+            destination: destination.to_string_lossy().into_owned(),
+            expected_anchor_device: anchor.device,
+            expected_anchor_inode: anchor.inode,
+            expected_fingerprint: fingerprint_path(&destination).unwrap(),
+            expected_content_hash: None,
+            action: MutationEntryAction::Keep,
+        }],
+        lock: None,
+        deadline_millis: 10000,
+    };
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    manager
+        .accept(request.clone(), &payloads, || false)
+        .unwrap();
+    std::fs::rename(&project, temp.path().join("original")).unwrap();
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    assert!(matches!(
+        manager.accept(request, &payloads, || false),
+        Err(WorkerMutationError::Engine(MutationError::StaleTarget))
+    ));
 }

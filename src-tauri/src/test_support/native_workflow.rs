@@ -2740,6 +2740,16 @@ mod update_lifecycle {
         }
 
         async fn install_ref(&self, reference: &str) {
+            self.install_names(reference, &["alpha", "beta"], false)
+                .await;
+            fs::write(
+                self.project_path.join(".codebuddy/skills/alpha/SKILL.md"),
+                b"local alpha conflict\n",
+            )
+            .expect("write preserved conflict");
+        }
+
+        async fn install_names(&self, reference: &str, names: &[&str], together: bool) {
             let clones_before = self.clone_count();
             let discovery = SourceDiscoveryService::with_git_transport(
                 self.payloads.clone(),
@@ -2765,10 +2775,10 @@ mod update_lifecycle {
             let handles = SelectedPayloadAcquisitionService::new(self.payloads.clone())
                 .acquire(AcquireSelectedPayloadsRequest {
                     discovery_session: discovery.discovery_session.clone(),
-                    skill_paths: vec![
-                        "skills/alpha/SKILL.md".to_string(),
-                        "skills/beta/SKILL.md".to_string(),
-                    ],
+                    skill_paths: names
+                        .iter()
+                        .map(|name| format!("skills/{name}/SKILL.md"))
+                        .collect(),
                 })
                 .await
                 .expect("acquire lifecycle payloads");
@@ -2783,7 +2793,18 @@ mod update_lifecycle {
                 ),
                 self.executor(),
             );
-            for (skill_name, handle) in ["alpha", "beta"].into_iter().zip(handles) {
+            let mut batches = Vec::new();
+            if together {
+                batches.push((names.iter().map(|name| name.to_string()).collect(), handles));
+            } else {
+                batches.extend(
+                    names
+                        .iter()
+                        .zip(handles)
+                        .map(|(name, handle)| (vec![name.to_string()], vec![handle])),
+                );
+            }
+            for (skills, payloads) in batches {
                 let context = self.context();
                 let selection_facts = ScopePlanningSnapshotSource::snapshot(&self.facts, &context)
                     .await
@@ -2802,8 +2823,8 @@ mod update_lifecycle {
                     context,
                     source: self.remote.source(),
                     discovery_session: discovery.discovery_session.clone(),
-                    payloads: vec![handle],
-                    skills: vec![skill_name.to_string()],
+                    payloads,
+                    skills,
                     agent_selection,
                     acknowledge_redirect: true,
                 };
@@ -2821,11 +2842,6 @@ mod update_lifecycle {
                 assert_succeeded(&installed.units);
             }
             assert_eq!(self.clone_count(), clones_before + 1);
-            fs::write(
-                self.project_path.join(".codebuddy/skills/alpha/SKILL.md"),
-                b"local alpha conflict\n",
-            )
-            .expect("write preserved conflict");
         }
 
         async fn check_automatic(&self) {
@@ -3947,6 +3963,22 @@ mod update_lifecycle {
             .into();
         assert!(comparator.capture_source(&missing).await.is_err());
         assert!(comparator.compare(&source, &missing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn native_batch_install_creates_shared_agent_roots_once() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture
+            .install_names("main", &["alpha", "beta"], true)
+            .await;
+        for name in ["alpha", "beta"] {
+            assert!(fixture
+                .project_path
+                .join(".agents/skills")
+                .join(name)
+                .join("SKILL.md")
+                .is_file());
+        }
     }
 
     #[tokio::test]

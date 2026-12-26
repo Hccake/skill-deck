@@ -244,6 +244,7 @@ fn mutation_request_round_trips_one_unit_with_payload_handle_and_lock_evidence()
         unit_id: "unit-1".to_string(),
         initial_marker_json: br#"{"kind":"inProgress"}"#.to_vec(),
         entries: vec![environment_protocol::MutationEntry {
+            anchor_depth: 1,
             destination: "/home/alice/.agents/skills/demo".to_string(),
             expected_anchor_device: 1,
             expected_anchor_inode: 2,

@@ -1041,6 +1041,7 @@ async fn worker_executes_one_accepted_mutation_and_acknowledges_cleanup_over_std
         unit_id: "stdio-unit".to_string(),
         initial_marker_json: marker,
         entries: vec![MutationEntry {
+            anchor_depth: 1,
             destination: destination.to_string_lossy().into_owned(),
             expected_anchor_device: anchor.device,
             expected_anchor_inode: anchor.inode,

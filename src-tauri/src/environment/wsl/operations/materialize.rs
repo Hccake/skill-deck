@@ -415,6 +415,8 @@ impl PreparedUnitExecutor for WslPreparedUnitExecutor {
                         destination: mutation.destination.clone(),
                         expected_anchor_device,
                         expected_anchor_inode,
+                        anchor_depth: planned.key.normalized_final_child_name.split('/').count()
+                            as u32,
                         expected_fingerprint: mutation.expected_fingerprint.0.clone(),
                         expected_content_hash: mutation
                             .expected_content_manifest_hash
