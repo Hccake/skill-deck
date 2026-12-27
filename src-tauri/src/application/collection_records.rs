@@ -288,15 +288,16 @@ pub(crate) fn library_update_metadata(
     })
 }
 
-/// 安装和更新共享来源记录格式，安装方式、关联关系及提交由各自的流程写入。
+/// 安装提交用于复现本次内容，后续更新仍按 ref 跟踪来源。
 pub(crate) fn encode_installation_record(
     facts: &crate::application::planning_facts::ScopePlanningSnapshot,
     metadata: &crate::application::payload_session::PayloadPlanningMetadata,
+    git_commit: Option<&str>,
     installed_at: Option<&str>,
     now: &str,
 ) -> Result<serde_json::Value, AppError> {
     use serde_json::{json, Map, Value};
-    Ok(match facts.lock_schema {
+    let mut record = match facts.lock_schema {
         LockSchema::Global => {
             let well_known = metadata.well_known.as_ref();
             json!({
@@ -347,7 +348,14 @@ pub(crate) fn encode_installation_record(
             }
             Value::Object(entry)
         }
-    })
+    };
+    if let Some(commit) = git_commit.filter(|id| {
+        matches!(metadata.source_type.as_str(), "git" | "github" | "gitlab")
+            && environment_engine::git_ref::is_full_commit(id)
+    }) {
+        record["commit"] = json!(commit);
+    }
+    Ok(record)
 }
 
 pub(crate) fn normalize_record(
@@ -400,6 +408,52 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn installation_commit_does_not_select_the_revision_to_fetch() {
+        use crate::models::GitRefKind;
+
+        let installed = "b".repeat(40);
+        for (reference, kind) in [
+            (None, None),
+            (Some("release"), Some(GitRefKind::Branch)),
+            (Some(installed.as_str()), Some(GitRefKind::Commit)),
+        ] {
+            let mut entry = serde_json::json!({
+                "source": "owner/repo",
+                "sourceType": "git",
+                "sourceUrl": "https://example.com/repo.git",
+                "skillPath": "skills/demo/SKILL.md",
+                "computedHash": "a".repeat(64),
+                "commit": installed
+            });
+            if let (Some(reference), Some(kind)) = (reference, kind) {
+                entry["ref"] = serde_json::json!(reference);
+                entry["refKind"] = serde_json::json!(kind);
+            }
+            let document = serde_json::json!({"version": 2, "skills": {"demo": entry}});
+            let lock =
+                LosslessLockDocument::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+            let result = LockCollectionRecordReader::new(
+                &EnvironmentRef::Native,
+                LockSchema::Project,
+                &lock,
+                None,
+            )
+            .load_snapshot(BTreeSet::from(["demo".to_string()]))
+            .unwrap();
+            let metadata = result.records[0].projection.metadata().unwrap();
+            assert_eq!(
+                metadata.record_context.tracked_commit.as_deref(),
+                Some(installed.as_str())
+            );
+            assert_eq!(
+                (metadata.ref_name.as_deref(), metadata.ref_kind),
+                (reference, kind),
+                "安装时的提交号不应改变下一次获取内容时使用的引用"
+            );
+        }
     }
 
     #[test]

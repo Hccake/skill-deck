@@ -240,7 +240,7 @@ where
         };
         let source_lock_entry = copy_source_record(&loaded.facts, &source.resolved.lock_key);
         if source_lock_entry.as_ref().is_some_and(|entry| {
-            entry.get("computedHashScope").is_some()
+            environment_engine::lock::has_declared_hash_scope(entry)
                 || environment_engine::lock::source_alias(&source.resolved.lock_key, entry)
                     .is_some()
         }) {
@@ -1229,11 +1229,8 @@ fn build_copy_unit(
         .flat_map(|option| option.adapter_target_ids.iter().cloned())
         .collect::<Vec<_>>();
     let resolved = &target.observed.resolved;
-    target
-        .facts
-        .lock_document
-        .require_content_writable(&resolved.lock_key)?;
     let replacement = project_lock_replacement_at(
+        &request.skill_name,
         match request.source.scope {
             crate::environment::types::SkillLocation::Global => LockSchema::Global,
             crate::environment::types::SkillLocation::Project { .. } => LockSchema::Project,
@@ -1257,6 +1254,10 @@ fn build_copy_unit(
         }
         replacement
     });
+    target
+        .facts
+        .lock_document
+        .require_content_writable(&resolved.lock_key, replacement.as_ref())?;
     if !eve_target_ids.is_empty() {
         crate::application::scope_skill_placements::require_eve_installation_record(
             replacement.as_ref(),
@@ -1466,6 +1467,7 @@ fn project_lock_replacement(
     eve_target_ids: &[String],
 ) -> Option<Value> {
     project_lock_replacement_at(
+        "demo",
         LockSchema::Project,
         source,
         computed_hash,
@@ -1475,6 +1477,7 @@ fn project_lock_replacement(
 }
 
 fn project_lock_replacement_at(
+    skill_name: &str,
     schema: LockSchema,
     source: Option<&Value>,
     computed_hash: &str,
@@ -1483,6 +1486,17 @@ fn project_lock_replacement_at(
 ) -> Option<Value> {
     let metadata = normalize_copy_metadata(schema, source)?;
     let mut entry = Map::new();
+    // 本地编辑过的副本不能声称仍能由原提交复现。
+    let hash_field = match schema {
+        LockSchema::Project => "computedHash",
+        LockSchema::Global => "skillFolderHash",
+    };
+    if let Some(commit) = source
+        .filter(|record| record[hash_field] == computed_hash && !computed_hash.is_empty())
+        .and_then(|record| environment_engine::lock::tracked_git_commit(skill_name, record))
+    {
+        entry.insert("commit".into(), serde_json::json!(commit));
+    }
     let source = if metadata.source_type == "local" {
         project_root
             .map(|root| {
@@ -1542,6 +1556,18 @@ mod tests {
         let source = serde_json::json!({ "source": "https://example.com/review.zip?token=secret", "sourceType": "download",
             "sourceUrl": "https://example.com/review.zip?token=secret", "skillPath": "review/SKILL.md", "computedHash": "content" });
         assert!(project_lock_replacement(Some(&source), "copied-content", &[]).is_none());
+    }
+
+    #[test]
+    fn copy_only_reuses_a_git_commit_when_the_copied_content_still_matches() {
+        let hash = "1".repeat(64);
+        let source = serde_json::json!({
+            "source":"owner/repo", "sourceType":"github", "commit":"c".repeat(40),
+            "skillPath":"skills/demo/SKILL.md", "computedHash":hash,
+        });
+        let copy = |hash| project_lock_replacement(Some(&source), hash, &[]).unwrap();
+        assert_eq!(copy(&hash)["commit"], source["commit"]);
+        assert!(copy(&"2".repeat(64)).get("commit").is_none());
     }
 
     #[test]
@@ -1922,6 +1948,7 @@ mod tests {
         });
 
         let target = project_lock_replacement_at(
+            "demo",
             LockSchema::Global,
             Some(&source),
             "target-computed",
@@ -1944,6 +1971,7 @@ mod tests {
         });
 
         let target = project_lock_replacement_at(
+            "demo",
             LockSchema::Project,
             Some(&source),
             "target-computed",
@@ -2725,11 +2753,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copy_preview_refuses_an_alias_before_losing_its_source_name() {
-        let lock=LosslessLockDocument::parse(br#"{"version":2,"skills":{"demo":{"skillName":"original","source":"owner/repo","sourceType":"github"}}}"#).unwrap();
-        assert!(
-            matches!(preview_with_source_lock(lock,vec!["target".into()],false).await, Err(AppError::CapabilityUnavailable {capability,path:None}) if capability=="installedSkillCopy")
-        );
+    async fn copy_preview_preserves_source_identity_and_respects_declared_hash_scope() {
+        use serde_json::json;
+        for (extra, allowed) in [
+            (json!({}), true),
+            (json!({"commit": "a".repeat(40)}), true),
+            (json!({"skillName": "original"}), false),
+            (json!({"computedHashScope": null}), false),
+            (json!({"computedHashScope": "skill-file"}), false),
+            (
+                json!({"computedHashScope": "future", "commit": "a".repeat(40)}),
+                false,
+            ),
+        ] {
+            let mut entry =
+                json!({"source":"owner/repo","sourceType":"github","skillPath":"skills/demo"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let document = json!({"version": 2, "skills":{"demo": entry}});
+            let lock =
+                LosslessLockDocument::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+            let result = preview_with_source_lock(lock, vec!["target".into()], false).await;
+            if allowed {
+                assert!(
+                    matches!(result, Ok(CopyPreviewOutcome::Ready { .. })),
+                    "{extra}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::CapabilityUnavailable {capability,path:None}) if capability=="installedSkillCopy"),
+                    "{extra}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

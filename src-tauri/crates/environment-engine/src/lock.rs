@@ -115,9 +115,14 @@ pub fn source_alias<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
         .filter(|name| !name.trim().is_empty() && *name != key)
 }
 
+/// 显式声明的摘要范围由写入方解释，空值和未知值也不能当作完整目录摘要。
+pub fn has_declared_hash_scope(record: &Value) -> bool {
+    record.get("computedHashScope").is_some()
+}
+
 pub fn protects_content(key: &str, record: &Value) -> bool {
     record.get("commit").is_some()
-        || record.get("computedHashScope").is_some()
+        || has_declared_hash_scope(record)
         || source_alias(key, record).is_some()
 }
 
@@ -126,8 +131,10 @@ pub fn tracked_git_commit<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
     if !matches!(
         record.get("sourceType")?.as_str()?,
         "git" | "github" | "gitlab"
-    ) || record.get("computedHashScope").is_some()
-        || record.get("via").is_some()
+    ) || has_declared_hash_scope(record)
+        || record
+            .get("via")
+            .is_some_and(|via| via.as_str().is_none_or(|name| name.trim().is_empty()))
         || record.get("version").is_some()
         || record.get("eveHash").is_some()
         || source_alias(key, record).is_some()
@@ -138,6 +145,23 @@ pub fn tracked_git_commit<'a>(key: &str, record: &'a Value) -> Option<&'a str> {
         .get("commit")?
         .as_str()
         .filter(|id| crate::git_ref::is_full_commit(id))
+}
+
+/// 预览和提交共用此判断。已记录的 Git 提交只能由同一来源的已验证提交替换。
+pub fn can_replace_content(key: &str, record: &Value, replacement: Option<&Value>) -> bool {
+    if !protects_content(key, record) {
+        return true;
+    }
+    replacement.is_some_and(|next| {
+        tracked_git_commit(key, record).is_some()
+            && tracked_git_commit(key, next).is_some()
+            && record.get("source") == next.get("source")
+            && record.get("sourceType") == next.get("sourceType")
+            && record
+                .get("sourceUrl")
+                .and_then(Value::as_str)
+                .is_none_or(|url| next.get("sourceUrl").and_then(Value::as_str) == Some(url))
+    })
 }
 
 fn placement_only(current: &Value, replacement: &Value) -> bool {
@@ -219,12 +243,19 @@ pub fn apply(
                 EntryMutation::Remove { .. } => true,
                 EntryMutation::Replace { replacement, .. } => {
                     placement_only(record, replacement)
-                        || (tracked_git_commit(key, record).is_some()
-                            && tracked_git_commit(key, replacement).is_some()
-                            && record.get("source") == replacement.get("source")
-                            && record.get("sourceType") == replacement.get("sourceType"))
+                        || can_replace_content(key, record, Some(replacement))
                 }
-                EntryMutation::MoveAndReplace { .. } => false,
+                EntryMutation::MoveAndReplace {
+                    from,
+                    to,
+                    replacement,
+                } => {
+                    key == from
+                        && document.entry(to).is_none()
+                        && (crate::directory::legacy_directory_name(to) == *from
+                            || crate::directory::skill_directory_name(to) == *from)
+                        && can_replace_content(from, record, Some(replacement))
+                }
             };
             if !allowed {
                 return Err(LockError::EntryConflict { key: key.into() });
@@ -457,9 +488,16 @@ impl Document {
     }
 
     fn move_and_replace(&mut self, schema: LockSchema, from: &str, to: &str, replacement: Value) {
-        let replacement = merge_entry_fields(schema, self.entry(from), replacement);
+        let mut merged = merge_entry_fields(schema, self.entry(from), replacement);
+        // 旧键下的同名字段只重复了目录名。迁移后保留它会把普通安装变为别名。
+        // 真正的别名已由 apply 在旧键上保护。
+        if let Some(fields) = merged.as_object_mut() {
+            if fields.get("skillName").and_then(Value::as_str) == Some(from) {
+                fields.remove("skillName");
+            }
+        }
         self.skills_mut().remove(from);
-        self.skills_mut().insert(to.to_string(), replacement);
+        self.skills_mut().insert(to.to_string(), merged);
     }
 
     fn replace_root(

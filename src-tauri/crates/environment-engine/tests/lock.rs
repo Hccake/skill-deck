@@ -472,6 +472,7 @@ fn global_git_update_advances_the_commit_without_losing_other_fields() {
 fn protected_records_allow_placement_edits_but_reject_content_replacement() {
     for extension in [
         json!({"commit":"recorded"}),
+        json!({"computedHashScope": null}),
         json!({"computedHashScope":"skill-file"}),
         json!({"computedHashScope":"future","commit":"a".repeat(40)}),
         json!({"skillName":"upstream"}),
@@ -511,6 +512,12 @@ fn protected_records_allow_placement_edits_but_reject_content_replacement() {
             serde_json::from_slice::<serde_json::Value>(&updated.bytes).unwrap()["skills"]["alias"],
             entry
         );
+        mutation.entry = EntryMutation::Remove {
+            key: "alias".into(),
+        };
+        let removed = apply(Some(&bytes), None, &mutation).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&removed.bytes).unwrap();
+        assert!(document["skills"].get("alias").is_none());
     }
 }
 
@@ -568,4 +575,34 @@ fn project_write_requires_version_and_rejects_unknown_legacy_formats() {
             supported: 3
         })
     ));
+}
+
+#[test]
+fn migrated_git_record_keeps_tracking_the_original_source() {
+    let old = json!({"source":"owner/repo","sourceType":"github","commit":"a".repeat(40),
+        "skillName":"ce-review","computedHash":"1".repeat(64),"extension":42});
+    let before = json!({"version":2,"skills":{"ce-review":old}});
+    let mutation = LockMutation {
+        schema: LockSchema::Project,
+        project_conversion: None,
+        entry: EntryMutation::MoveAndReplace {
+            from: "ce-review".into(),
+            to: "ce:review".into(),
+            replacement: json!({"source":"owner/repo","sourceType":"github","commit":"b".repeat(40),"computedHash":"2".repeat(64)}),
+        },
+        root_replacements: BTreeMap::new(),
+        expected_entries: BTreeMap::from([
+            ("ce-review".into(), Some(old)),
+            ("ce:review".into(), None),
+        ]),
+        expected_roots: BTreeMap::from([("version".into(), Some(json!(2)))]),
+    };
+    let applied = apply(Some(&serde_json::to_vec(&before).unwrap()), None, &mutation).unwrap();
+    let next = applied.receipt.entries["ce:review"].as_ref().unwrap();
+    assert_eq!(next["extension"], 42);
+    assert!(next.get("skillName").is_none());
+    assert_eq!(
+        environment_engine::lock::tracked_git_commit("ce:review", next),
+        Some("b".repeat(40).as_str())
+    );
 }

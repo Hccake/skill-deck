@@ -434,9 +434,11 @@ where
                 .map(|placement| placement.fact.clone())
                 .collect::<Vec<_>>();
             let direct_download_conflict = direct_download_conflict(payload, &direct_facts);
-            facts
-                .lock_document
-                .require_content_writable(&installed.lock_key)?;
+            if metadata.source_type == "download" {
+                facts
+                    .lock_document
+                    .require_content_writable(&installed.lock_key, None)?;
+            }
             let replaces_dependency = facts
                 .lock_document
                 .entry_snapshot(&installed.lock_key)
@@ -722,6 +724,7 @@ fn build_unit(
         lock_mutation(
             facts,
             metadata,
+            payload.lease().git_commit.as_deref(),
             installed,
             eve_subagents,
             &install_mode,
@@ -750,6 +753,7 @@ fn build_unit(
 fn lock_mutation(
     facts: &ScopePlanningSnapshot,
     metadata: &crate::application::payload_session::PayloadPlanningMetadata,
+    git_commit: Option<&str>,
     resolved: ResolvedInstalledSkill,
     eve_subagents: &BTreeSet<String>,
     install_mode: &InstallMode,
@@ -785,9 +789,13 @@ fn lock_mutation(
     let mut replacement = crate::application::collection_records::encode_installation_record(
         facts,
         metadata,
+        git_commit,
         installed_at,
         &now,
     )?;
+    facts
+        .lock_document
+        .require_content_writable(&resolved.lock_key, Some(&replacement))?;
     if facts.lock_schema == LockSchema::Project
         && eve_subagents.iter().any(|target| !target.is_empty())
     {
@@ -1833,6 +1841,7 @@ mod tests {
         let no_targets_mutation = lock_mutation(
             &facts,
             &metadata,
+            None,
             InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &no_targets,
             &InstallMode::Symlink,
@@ -1846,6 +1855,7 @@ mod tests {
         let root_only_mutation = lock_mutation(
             &facts,
             &metadata,
+            None,
             InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &root_only,
             &InstallMode::Symlink,
@@ -1859,6 +1869,7 @@ mod tests {
         let named_and_root_mutation = lock_mutation(
             &facts,
             &metadata,
+            None,
             InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &named_and_root,
             &InstallMode::Symlink,
@@ -2059,6 +2070,7 @@ mod tests {
         let global = lock_mutation(
             &facts,
             &metadata,
+            None,
             InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &eve_subagents,
             &InstallMode::Symlink,
@@ -2080,6 +2092,7 @@ mod tests {
         let project = lock_mutation(
             &project_facts,
             &metadata,
+            None,
             InstalledSkillResolver::resolve(&metadata.skill_name, &project_facts.lock_document)
                 .unwrap(),
             &eve_subagents,

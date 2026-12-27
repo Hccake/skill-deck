@@ -65,7 +65,7 @@ impl InstallationRecordContext {
             has_commit: entry.get("commit").is_some(),
             tracked_commit: environment_engine::lock::tracked_git_commit(key, entry)
                 .map(str::to_owned),
-            scoped_hash: entry.get("computedHashScope").is_some(),
+            scoped_hash: environment_engine::lock::has_declared_hash_scope(entry),
             legacy_project_id: None,
         }
     }

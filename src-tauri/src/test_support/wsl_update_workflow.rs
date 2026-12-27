@@ -1349,7 +1349,7 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
         legacy["version"] = serde_json::json!(1);
         legacy["skills"]["alpha"]["computedHash"] =
             serde_json::json!(remote.computed_hash("alpha"));
-        legacy["skills"]["missing"] = serde_json::json!({"source":"kept","sourceType":"git","computedHash":"a".repeat(64),"commit":"recorded","future":true});
+        legacy["skills"]["missing"] = serde_json::json!({"computedHashScope":null,"source":"kept","sourceType":"git","computedHash":"a".repeat(64),"commit":"recorded","future":true});
         let bytes = serde_json::to_vec(&legacy).unwrap();
         io.replace(target, original, bytes.clone()).await.unwrap();
         let converted = ScopePlanningSnapshotSource::snapshot(&facts, &context)
@@ -1412,6 +1412,10 @@ cp "$1/project/.codebuddy/skills/alpha/SKILL.md" "$1/pinned-content.md"
         assert_eq!(missing.value().unwrap()["computedHash"], "");
         assert_eq!(missing.value().unwrap()["commit"], "recorded");
         assert_eq!(missing.value().unwrap()["future"], true);
+        assert_eq!(
+            missing.value().unwrap().get("computedHashScope"),
+            Some(&serde_json::Value::Null)
+        );
         let after = saved.into_value();
         let mut marker = RecoveryMarker {
             schema_version: RECOVERY_MARKER_SCHEMA_VERSION,

@@ -124,12 +124,14 @@ impl LosslessLockDocument {
             })
     }
 
-    pub fn require_content_writable(&self, key: &str) -> Result<(), AppError> {
-        if self
-            .skills()
-            .get(key)
-            .is_some_and(|record| environment_engine::lock::protects_content(key, record))
-        {
+    pub fn require_content_writable(
+        &self,
+        key: &str,
+        replacement: Option<&Value>,
+    ) -> Result<(), AppError> {
+        if self.skills().get(key).is_some_and(|record| {
+            !environment_engine::lock::can_replace_content(key, record, replacement)
+        }) {
             return Err(AppError::CapabilityUnavailable {
                 capability: "installedSkillContentWrite".into(),
                 path: None,
@@ -255,7 +257,7 @@ mod tests {
             let bytes =
                 serde_json::to_vec(&json!({"version":2,"skills":{"demo":extension}})).unwrap();
             let document = LosslessLockDocument::parse(&bytes).unwrap();
-            assert!(matches!(document.require_content_writable("demo"),
+            assert!(matches!(document.require_content_writable("demo", None),
                 Err(crate::error::AppError::CapabilityUnavailable {capability, path: None}) if capability == "installedSkillContentWrite"));
         }
     }

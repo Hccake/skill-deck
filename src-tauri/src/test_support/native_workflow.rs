@@ -2540,13 +2540,7 @@ mod update_lifecycle {
             .unwrap();
         }
 
-        async fn install_with_cli(
-            &self,
-            skills: &[&str],
-            agents: &[&str],
-            copy: bool,
-            subagents: &[&str],
-        ) {
+        async fn isolated_cli(&self) -> tokio::process::Command {
             let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("repository root")
@@ -2555,19 +2549,6 @@ mod update_lifecycle {
                 cli.is_file(),
                 "run pnpm install --frozen-lockfile before CLI tests"
             );
-            let mut node: tokio::process::Command =
-                crate::background_process::std_command("node").into();
-            let resolved_node = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                node.args(["-p", "process.execPath"])
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .expect("Node resolution timed out")
-            .expect("resolve the Node executable before isolating home");
-            assert!(resolved_node.status.success());
-            let node = String::from_utf8(resolved_node.stdout).expect("Node executable path");
             let home = self._root.path().join("home");
             let git_config = home.join("cli-git-config");
             fs::write(
@@ -2579,10 +2560,20 @@ mod update_lifecycle {
                 ),
             )
             .expect("write isolated CLI Git URL mapping");
-            let mut command: tokio::process::Command =
-                crate::background_process::std_command(node.trim()).into();
+            let mut command = isolated_skills_node(&home).await;
+            command.arg(cli);
             command
-                .arg(cli)
+        }
+
+        async fn install_with_cli(
+            &self,
+            skills: &[&str],
+            agents: &[&str],
+            copy: bool,
+            subagents: &[&str],
+        ) {
+            let mut command = self.isolated_cli().await;
+            command
                 .arg("add")
                 .arg(self.remote.source())
                 .arg("--skill")
@@ -2590,40 +2581,7 @@ mod update_lifecycle {
                 .arg("--agent")
                 .args(agents)
                 .arg("--yes")
-                .current_dir(&self.project_path)
-                .env_clear()
-                .envs(std::env::vars_os().filter(|(name, _)| {
-                    matches!(
-                        name.to_string_lossy().to_ascii_uppercase().as_str(),
-                        "PATH"
-                            | "PATHEXT"
-                            | "SYSTEMROOT"
-                            | "COMSPEC"
-                            | "WINDIR"
-                            | "TMPDIR"
-                            | "TEMP"
-                            | "TMP"
-                            | "LANG"
-                            | "LC_ALL"
-                            | "TZ"
-                    )
-                }))
-                .env("HOME", &home)
-                .env("USERPROFILE", &home)
-                .env("XDG_CONFIG_HOME", home.join(".config"))
-                .env("XDG_DATA_HOME", home.join(".local").join("share"))
-                .env("XDG_STATE_HOME", home.join(".local").join("state"))
-                .env("XDG_CACHE_HOME", home.join(".cache"))
-                .env("APPDATA", home.join("AppData").join("Roaming"))
-                .env("LOCALAPPDATA", home.join("AppData").join("Local"))
-                .env("CODEX_HOME", home.join(".codex"))
-                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-                .env("GIT_CONFIG_GLOBAL", &git_config)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("DISABLE_TELEMETRY", "1")
-                .env("DO_NOT_TRACK", "1")
-                .env("NO_COLOR", "1")
-                .kill_on_drop(true);
+                .current_dir(&self.project_path);
             if copy {
                 command.arg("--copy");
             }
@@ -3292,6 +3250,65 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_git_reinstall_advances_commit_and_pins_new_batch_members() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let path = fixture.project_path.join("skills-lock.json");
+        fixture.install_names("main", &["alpha"], false).await;
+        let mut lock = read_json(&path).unwrap();
+        let first = crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap();
+        let entry = &mut lock["skills"]["alpha"];
+        entry["commit"] = json!(first);
+        entry.as_object_mut().unwrap().remove("ref");
+        entry.as_object_mut().unwrap().remove("refKind");
+        entry["extra"] = json!(42);
+        write_json(&path, &lock).unwrap();
+
+        fixture.remote.publish_change("alpha");
+        let next = crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap();
+        fixture
+            .install_names("main", &["beta", "alpha"], true)
+            .await;
+        let installed = read_json(&path).unwrap();
+        for name in ["alpha", "beta"] {
+            assert_eq!(installed["skills"][name]["commit"], next);
+            assert_eq!(installed["skills"][name]["ref"], "main");
+        }
+        assert_eq!(installed["skills"]["alpha"]["extra"], 42);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node and the pinned skills CLI"]
+    async fn native_cli_v2_restores_deck_installation_after_branch_moves() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install_names("main", &["alpha"], false).await;
+        let initial = fs::read(fixture.project_path.join(".agents/skills/alpha/SKILL.md")).unwrap();
+        let lock = fs::read(fixture.project_path.join("skills-lock.json")).unwrap();
+        fixture.remote.publish_change("alpha");
+        let clean = fixture._root.path().join("restored");
+        fs::create_dir(&clean).unwrap();
+        fs::write(clean.join("skills-lock.json"), &lock).unwrap();
+        let mut command = fixture.isolated_cli().await;
+        command
+            .args(["install", "--frozen-lockfile", "--agent", "codebuddy"])
+            .current_dir(&clean);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(clean.join(".codebuddy/skills/alpha/SKILL.md")).unwrap(),
+            initial
+        );
+        assert_eq!(fs::read(clean.join("skills-lock.json")).unwrap(), lock);
+    }
+
+    #[tokio::test]
     #[ignore = "requires Node and the pinned skills CLI; run this filter with --ignored"]
     async fn native_cli_v2_installation_preserves_commit_and_accepts_deck_records() {
         for (url, eve) in [
@@ -3403,6 +3420,18 @@ mod update_lifecycle {
                 checked.skills[0].status,
                 SkillUpdateCheckStatus::UpToDate,
                 "{checked:#?}"
+            );
+            fixture
+                .install_with_cli(&["beta"], &agents, false, &subagents)
+                .await;
+            let both = read_json(&path).unwrap();
+            assert!(both["skills"]["beta"].is_object(), "{url}");
+            assert_eq!(both["skills"]["alpha"], updated["skills"]["alpha"], "{url}");
+            let rechecked = check_service.check(&check).await.unwrap();
+            assert_eq!(
+                rechecked.skills[0].status,
+                SkillUpdateCheckStatus::UpToDate,
+                "{url}"
             );
             let remove = RemoveService::new(
                 fixture.facts.clone(),
@@ -4031,6 +4060,7 @@ mod update_lifecycle {
                     .unwrap()
                     .remove(name)
                     .unwrap();
+                records["skills"]["unnamed-skill"]["skillName"] = json!("unnamed-skill");
                 write_json(&lock, &records).unwrap();
             }
             let preserved = fs::read(root.join("文档生成/SKILL.md")).unwrap();
@@ -4076,6 +4106,18 @@ mod update_lifecycle {
                 saved["skills"][name]["computedHash"],
                 fixture.remote.portable_hash(name)
             );
+            if legacy_key {
+                let second = service
+                    .prepare(&request, CancellationSignal::default())
+                    .await
+                    .unwrap();
+                assert!(
+                    second.preview.blocked.is_empty(),
+                    "{:?}",
+                    second.preview.blocked
+                );
+                assert_eq!(second.preview.skills.len(), 1);
+            }
             assert!(saved["skills"].get("unnamed-skill").is_none());
         }
     }
@@ -6736,9 +6778,11 @@ mod update_lifecycle {
             .await
             .unwrap();
         assert_eq!(updated.outcome, UpdateOutcome::Succeeded);
+        let updated_record = &read_json(&lock_path).unwrap()["skills"]["alpha"];
+        assert_eq!(updated_record["via"], "@example/tools");
         assert_eq!(
-            read_json(&lock_path).unwrap()["skills"]["alpha"]["via"],
-            "@example/tools"
+            updated_record["commit"],
+            crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap()
         );
 
         fixture.install().await;

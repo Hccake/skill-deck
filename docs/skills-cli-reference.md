@@ -74,6 +74,8 @@ Skill Deck 的运行状态、预览信息、内容快照、恢复记录和用户
 | `refKind` | Skill Deck | 可选的分支、标签或固定提交类型；旧记录缺失时按未分类引用解析 |
 | `skillPath` | `skills` CLI | 来源中定位 Skill 的相对路径，可以指向目录或以 `SKILL.md` 结尾，保留目录部分的实际大小写 |
 | `skillFolderHash` | `skills` CLI | 用于跟踪来源版本的哈希 |
+| `commit` | `skills` CLI | 安装内容对应的 Git 提交 |
+| `skillName` | `skills` CLI | 使用别名安装时，记录来源中的原名 |
 | `installedAt` | `skills` CLI | 首次安装时间 |
 | `updatedAt` | `skills` CLI | 最近更新时间 |
 | `pluginName` | `skills` CLI | 能够识别时记录的来源插件名称 |
@@ -102,15 +104,16 @@ CLI 还会用全局根字段 `lastSelectedScope` 记录最近选择的安装范�
 | `sourceType` | `skills` CLI | 来源类型 |
 | `skillPath` | `skills` CLI | 来源中定位 Skill 的相对路径，可以指向目录或以 `SKILL.md` 结尾 |
 | `computedHash` | `skills` CLI | 按项目根版本选择算法计算的 Skill 内容哈希 |
+| `computedHashScope` | `skills` CLI | 从仓库根目录的单文件链接安装时，`skill-file` 表示只计算该文件的摘要。省略时按目录计算 |
 | `subagents` | `skills` CLI | Eve 根 Agent 或具名子 Agent 的安装位置 |
 | `sourceUrl` | `skills` CLI 的 Git、GitLab 和 Well-known 字段；Skill Deck 也为 GitHub 保存 | Git 来源保留获取内容所需的完整地址；Well-known 来源使用能够重新定位索引的输入地址（CLI 自 v1.5.22 支持） |
 | `wellKnownDigest` | `skills` CLI v1.5.22 Well-known 字段 | 索引提供或根据旧版内容计算的 Skill 版本摘要 |
 | `remoteHash` | Skill Deck 扩展 | 来源能够提供的远端版本标识 |
 | `pluginName` | Skill Deck 扩展 | 用于界面展示的来源插件信息 |
-| `version` | 新版 CLI 依赖同步字段 | 同步时记录的 npm 包版本，由依赖同步工具维护 |
-| `via` | 新版 CLI 依赖声明字段 | 声明 Skill 的包名；`.` 表示当前项目 |
-| `commit` | 新版 CLI 安装字段 | 内容获取时的 Git 提交；与固定引用 `refKind: "commit"` 的用途不同 |
-| `skillName` | 新版 CLI 别名字段 | 安装名与来源原名不同时，保存来源中的原名 |
+| `version` | `skills` CLI 依赖同步字段 | 同步时记录的 npm 包版本，由依赖同步工具维护 |
+| `via` | `skills` CLI 依赖声明字段 | 声明 Skill 的包名，`.` 表示当前项目 |
+| `commit` | `skills` CLI 安装字段 | 安装内容对应的 Git 提交。CLI 按此提交恢复安装，更新时仍可跟随分支 |
+| `skillName` | `skills` CLI 别名字段 | 安装名与来源原名不同时，保存来源中的原名 |
 
 Skill Deck 可识别外部工具写入的 `sourceType: "node_modules"` 项目记录。这类 Skill 的内容由项目依赖提供，应用展示记录信息，并按实际目录提供复制、管理 Agent 和移除。包版本升级由包管理器负责，安装关联或副本由原同步工具维护。带有 `via` 声明字段的 Git 来源按原 Git 来源检查，能否更新还取决于安装记录的维护范围。
 
@@ -182,9 +185,11 @@ Skill Deck 修改全局或当前格式的项目 lock 时，只替换本次操作
 - 根对象中的未知字段；
 - 其他进程在本次操作期间写入、且不与本次修改冲突的内容。
 
-普通 Git 目录安装可以带有 `commit` 字段。全局和项目更新都沿用已保存的引用，预览和执行使用同一份来源快照。内容成功写入后，已有的 `commit` 与内容摘要一起更新。只读检查、取消、失败和仅调整 Agent 关联都保留原提交。提交无效或无法确定本次获取的提交时，应用不会覆盖原内容。
+普通 Git 目录安装在取得完整提交号后，将 `commit` 与内容摘要一起写入全局或项目 lock。重装和更新已有记录时，应用核对来源和本次取得的提交。缺少提交号的旧记录可在下次安装或更新时补齐。来源变化、原提交无效或本次提交无法核实时，已有提交记录和内容都保留。仅调整关联、取消操作或检查更新时也保留原提交。
 
-外部别名和显式指定 `computedHashScope` 的记录保留原字段，允许调整 Agent 关联和移除。应用暂停这些记录的版本比较、内容替换及保留来源的复制，避免把单文件摘要与整个目录比较。应用按实际 lock 键识别这些记录，未涉及的字段继续保留。
+更新保留 Git 来源的有效 `via` 声明。用户确认独立重装后，该安装解除与声明方的关系。跨项目复制仅在复制内容的摘要与来源记录一致时沿用 Git 提交号。
+
+只要记录中存在 `computedHashScope` 字段，就视为显式声明了摘要范围，值为 `null` 或未知类型时也一样。带有这项声明或外部别名的记录保留原字段，允许调整 Agent 关联和移除。应用暂停这些记录的版本比较、内容替换及保留来源的复制，避免把单文件摘要与整个目录比较。应用按实际 lock 键识别这些记录，未涉及的字段继续保留。旧记录的 `skillName` 与旧键完全相同时，该字段只重复了原键。确认目录归属并迁移到 Skill 原名时，应用会省略这个冗余字段，避免下次更新时误判为别名。
 
 如果其他进程修改了本次操作负责的同一字段、Skill 记录或项目根格式版本，Skill Deck 会报告冲突。首次转换时，整份原文档的变化都会使待提交结果失效。同一批更新由第一个成功写入的 Skill 完成转换，后续各项按转换后的记录核对外部变更。写入项目 v2 时，lock 末级目标必须为普通文件。多个进程同时修改 lock 文件时的完整处理规则见[执行与恢复](./execution-and-recovery.md#原子写入与-lock-提交)。
 

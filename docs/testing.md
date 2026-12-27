@@ -78,11 +78,11 @@ Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` �
 
 版本同步的最小检查见[更新参考版本](./skills-cli-reference.md#更新参考版本)。日常回归采用固定记录和本地 Git 仓库。需要验证互操作时，真实 CLI 在隔离的项目和用户目录中运行，独立设置 Git 配置并关闭遥测。
 
-Agent 的最近选择资格、读取目录和安装选项分别验证。
+`native_git_reinstall` 核对同源重装和新安装的提交号。Agent 的最近选择资格、读取目录和安装选项分别验证。
 
 旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 
-Native 入口集中在 `src-tauri/src/test_support/native_workflow.rs`。旧数据回归覆盖实际位置读取、原位置更新、差异确认、复制、管理 Agent、移除、库归属和必要位置失败时的整项保护。新版真实 CLI 用例 `native_cli_v2_installation_preserves_commit_and_accepts_deck_records` 使用 `#[ignore]` 标明 Node 条件，三平台质量任务准备依赖后显式执行并核对成功测试名。
+Native 入口集中在 `src-tauri/src/test_support/native_workflow.rs`。旧数据回归覆盖实际位置读取、原位置更新、差异确认、复制、管理 Agent、移除、库归属和必要位置失败时的整项保护。以 `native_cli_v2_` 开头的互操作用例需要 Node，默认标记为 `#[ignore]`。它们覆盖两端交替安装和更新、混合 URL、最近选择的 Agent ID，以及分支推进后从 Deck 生成的 lock 恢复原始内容。测试在隔离目录内使用离线 Git 仓库。
 
 Windows 与真实 WSL 的对应测试见[Unix Shell 与 WSL](#unix-shell-与-wsl)。需要真实 CLI 的用例通过 `SKILL_DECK_TEST_WSL_NODE` 与 `SKILL_DECK_TEST_WSL_CLI` 指定目标发行版中的 Node 和当前固定版本 CLI。历史维护流程使用固定样例；目录观察、内容存储、事务和 lock 提交均经过真实 Worker。
 
@@ -99,7 +99,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml -p environment-engine -
 cargo test --locked --manifest-path src-tauri/Cargo.toml -p environment-engine --test lock
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib historical_conversion_respects
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_planning_and_execute_revisions_share_one_scoped_fact_model
-cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_installation_preserves_commit_and_accepts_deck_records -- --ignored
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_ -- --ignored
 ```
 
 提交回归覆盖整份转换、未知字段保留、原 lock 并发变化、多个任务的状态推进、部分成功及恢复记录。转换取样后其他未操作目录的编辑不阻断当前操作；本次实际写入目标继续受原有防覆盖检查保护。复制来源不因读取而升级，复制目标保存 v2。普通 Git 记录在成功写入时更新已有提交。外部别名和声明特殊摘要范围的记录保持写入保护。

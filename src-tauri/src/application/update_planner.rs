@@ -794,13 +794,6 @@ fn locked_skills(
                 .ok_or_else(|| AppError::InvalidSource {
                     value: format!("Skill '{name}' not found in lock file"),
                 })?;
-            if resolved.lock_key != *name
-                || environment_engine::lock::tracked_git_commit(name, &raw).is_none()
-            {
-                facts
-                    .lock_document
-                    .require_content_writable(&resolved.lock_key)?;
-            }
             locked_skill(name, &resolved.lock_key, facts.lock_schema, &raw)
         })
         .collect()
@@ -1177,19 +1170,24 @@ fn lock_mutation(
             .as_deref()
             .filter(|id| environment_engine::git_ref::is_full_commit(id))
             .ok_or(AppError::StalePayload)?;
-        Some((
-            tracked_git_metadata(&locked.metadata, payload.planning_metadata(), commit)?,
+        Some(tracked_git_metadata(
+            &locked.metadata,
+            payload.planning_metadata(),
             commit,
-        ))
+        )?)
     } else {
         None
     };
-    let metadata = tracked
-        .as_ref()
-        .map_or(payload.planning_metadata(), |(metadata, _)| metadata);
+    let metadata = tracked.as_ref().unwrap_or(payload.planning_metadata());
+    let via = facts
+        .lock_document
+        .skills()
+        .get(&locked.lock_key)
+        .and_then(|entry| entry.get("via"));
     let mut replacement = crate::application::collection_records::encode_installation_record(
         facts,
         metadata,
+        payload.git_commit.as_deref(),
         locked.installed_at.as_deref(),
         &now,
     )?;
@@ -1198,18 +1196,13 @@ fn lock_mutation(
             replacement["subagents"] = json!(subagents);
         }
         // 更新保留原来源的声明关系，独立安装和复制各自重新建立记录。
-        if let Some(via) = facts
-            .lock_document
-            .skills()
-            .get(&locked.lock_key)
-            .and_then(|entry| entry.get("via"))
-        {
+        if let Some(via) = via {
             replacement["via"] = via.clone();
         }
     }
-    if let Some((_, commit)) = tracked {
-        replacement["commit"] = json!(commit);
-    }
+    facts
+        .lock_document
+        .require_content_writable(&locked.lock_key, Some(&replacement))?;
     if let Some(mode) = facts
         .lock_document
         .entry_snapshot(&locked.lock_key)
