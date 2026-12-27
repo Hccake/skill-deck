@@ -35,13 +35,17 @@ export function SkillsStep({ state, updateState }: SkillsStepProps) {
     generalGroup: t('skills.pluginGroup.general'),
   }), [t]);
   const handleSelectionChange = useCallback((selectedSkills: string[]) => {
-    updateState({ selectedSkills });
+    updateState({
+      selectedSkills, selectionEdited: true, selectionNotice: undefined,
+      preparation: { status: 'idle' }, overwrites: {}, redirectAcknowledged: false,
+    });
   }, [updateState]);
 
   return (
     <SourceSkillSelectionPanel
       candidates={candidates}
       selectionResult={state.sourceSelectionResult}
+      notice={state.selectionNotice}
       selectedCandidateIds={state.selectedSkills}
       query={state.skillSearchQuery}
       onQueryChange={(skillSearchQuery) => updateState({ skillSearchQuery })}

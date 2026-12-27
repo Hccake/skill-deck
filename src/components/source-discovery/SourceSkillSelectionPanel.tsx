@@ -36,6 +36,7 @@ interface SourceSkillSelectionPanelProps {
   onSelectionChange: (candidateIds: string[]) => void;
   copy: SourceSkillSelectionCopy;
   selectionResult?: SourceSelectionResult | null;
+  notice?: import('@/lib/source-discovery/source-selection').SelectionNotice;
 }
 
 export function SourceSkillSelectionPanel({
@@ -46,6 +47,7 @@ export function SourceSkillSelectionPanel({
   onSelectionChange,
   copy,
   selectionResult,
+  notice,
 }: SourceSkillSelectionPanelProps) {
   const { t } = useTranslation();
   const unresolvedAmbiguities = selectionResult?.ambiguousInputs.filter(item => !candidates.some(candidate => item.candidateNames.includes(candidate.name) && selectedCandidateIds.includes(candidate.candidateId))) ?? [];
@@ -155,10 +157,11 @@ export function SourceSkillSelectionPanel({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-md border bg-background">
-        {selectionResult && (selectionResult.unmatchedInputs.length > 0 || unresolvedAmbiguities.length > 0) ? (
+        {notice || selectionResult?.unmatchedInputs.length || unresolvedAmbiguities.length ? (
           <div role="status" className="space-y-1 border-b bg-muted/15 px-3 py-2 text-xs leading-5 text-muted-foreground">
+            {notice ? <p>{t(`addSkill.skills.${notice}`)}</p> : null}
             {unresolvedAmbiguities.map(item => <p key={item.input}>{t('addSkill.skills.ambiguous', { name: item.input, count: item.candidateNames.length })}</p>)}
-            {selectionResult.unmatchedInputs.length > 0 ? <p>{t('addSkill.skills.unmatched', { names: selectionResult.unmatchedInputs.join(', ') })}</p> : null}
+            {selectionResult?.unmatchedInputs.length ? <p>{t('addSkill.skills.unmatched', { names: selectionResult.unmatchedInputs.join(', ') })}</p> : null}
           </div>
         ) : null}
         {filteredCandidates.length === 0 ? (

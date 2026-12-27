@@ -68,6 +68,8 @@ export interface WizardState {
   // Skills
   availableSkills: AvailableSkill[];
   selectedSkills: string[];
+  selectionEdited?: boolean;
+  selectionNotice?: import('@/lib/source-discovery/source-selection').SelectionNotice;
   skillFilter: string | null;
   sourceSelectionResult?: import('@/bindings').SourceSelectionResult | null;
   skillSearchQuery: string;
@@ -82,6 +84,33 @@ export interface WizardState {
   // Installing
   installResults: InstallResponse | null;
   installError?: InstallError;
+}
+
+// 更换来源或安装位置后，重新获取候选并确认写入目标。
+export function emptySourceSelection() {
+  return {
+    source: '',
+    fetchStatus: 'idle',
+    fetchError: null,
+    gitRef: null,
+    refKind: null,
+    availableSkills: [],
+    selectedSkills: [],
+    selectionEdited: false,
+    selectionNotice: undefined,
+    skillSearchQuery: '',
+    skillFilter: null,
+    sourceSelectionResult: null,
+    discoverySession: undefined,
+    preparation: { status: 'idle' },
+    redirectedDownloadHost: null,
+    redirectAcknowledged: false,
+    overwrites: {},
+    agentSelectionIntent: {
+      wildcardRequested: false,
+      explicitAgentIds: [],
+    },
+  } satisfies Partial<WizardState>;
 }
 
 export function canProceedForStep(state: WizardState): boolean {

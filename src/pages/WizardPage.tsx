@@ -19,7 +19,7 @@ import { CompleteStep } from '@/components/skills/add-skill/CompleteStep';
 import { ErrorStep } from '@/components/skills/add-skill/ErrorStep';
 import { parseWizardContext } from '@/components/skills/add-skill/wizard-context';
 import { globalContext } from '@/lib/context';
-import { canProceedForStep, getStepFlow } from '@/components/skills/add-skill/types';
+import { canProceedForStep, emptySourceSelection, getStepFlow } from '@/components/skills/add-skill/types';
 import { useMutationMonitor } from '@/hooks/useMutationMonitor';
 import { useMutationStore } from '@/stores/mutation';
 import { projectWorkspace } from '@/stores/projects';
@@ -71,20 +71,7 @@ function createInitialState(params: {
     context,
     environmentName: params.environmentName,
     sourceInput: source,
-    source: '',
-    fetchStatus: 'idle',
-    fetchError: null,
-    gitRef: null,
-    discoverySession: undefined,
-    redirectedDownloadHost: null,
-    redirectAcknowledged: false,
-    availableSkills: [],
-    selectedSkills: [],
-    skillFilter: null,
-    skillSearchQuery: '',
-    overwrites: {},
-    preparation: { status: 'idle' },
-    agentSelectionIntent: { wildcardRequested: false, explicitAgentIds: [] },
+    ...emptySourceSelection(),
     installResults: null,
   };
 }

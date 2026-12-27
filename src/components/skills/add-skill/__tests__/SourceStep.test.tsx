@@ -9,8 +9,6 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 const render = (ui: ReactNode) => testingRender(ui, { wrapper: TooltipProvider });
 import type { WizardState } from '../types';
 import { SourceStep } from '../SourceStep';
-import type { SearchSkill } from '../../skill-search/SkillSearch';
-import { contextKey } from '@/lib/context';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -41,46 +39,14 @@ const discoverySession = {
   expiresAtEpochMs: 1000,
 } as const;
 
-const skillSnapshots: Record<string, { skills: Array<{ name: string; source: string }> }> = {};
-
-vi.mock('@/stores/skills-data', () => ({
-  useSkillsDataStore: (selector: (state: { snapshots: typeof skillSnapshots }) => unknown) =>
-    selector({ snapshots: skillSnapshots }),
-}));
-
-function SearchResultStub({
-  installedSkillKeys,
-  onInstall,
-}: {
-  installedSkillKeys: Set<string>;
-  onInstall: (skill: SearchSkill) => void;
-}) {
-  return (
-    <>
-      <span data-testid="installed-skill-keys">{[...installedSkillKeys].join(',')}</span>
-      <button
-        type="button"
-        onClick={() =>
-          onInstall({
-            name: 'demo',
-            slug: 'demo',
-            source: 'openclaw/community-skills',
-            installs: 10,
-          })
-        }
-      >
-        install search result
-      </button>
-    </>
-  );
-}
-
-vi.mock('../../skill-search', () => ({
-  SkillSearch: SearchResultStub,
-}));
-
-vi.mock('../../skill-search/SkillSearch', () => ({
-  SkillSearch: SearchResultStub,
+vi.mock('@/lib/discover/api', () => ({
+  searchDiscoverSkills: async () => [{
+    name: 'demo',
+    source: 'openclaw/community-skills',
+    slug: 'demo',
+    detailUrl: 'https://skills.sh/openclaw/community-skills/demo',
+    installs: 10,
+  }],
 }));
 
 function deferred<T>() {
@@ -152,7 +118,6 @@ describe('SourceStep', () => {
       eventMocks.listeners.push(callback);
       return Promise.resolve(() => {});
     });
-    for (const key of Object.keys(skillSnapshots)) delete skillSnapshots[key];
   });
 
   it('stores the discovery session returned for Native Global', async () => {
@@ -374,7 +339,7 @@ describe('SourceStep', () => {
     expect(screen.getByTestId('selected-skills').textContent).toBe(expected);
   });
 
-  it('fetches a selected search result without waiting for a timer tick', async () => {
+  it('独立向导可直接从在线搜索结果选择来源', async () => {
     const user = userEvent.setup();
     const onNext = vi.fn();
 
@@ -391,7 +356,8 @@ describe('SourceStep', () => {
     render(<Harness onNext={onNext} />);
 
     await user.click(screen.getByRole('tab', { name: 'addSkill.source.tabs.search' }));
-    await user.click(await screen.findByText('install search result'));
+    await user.type(screen.getByRole('searchbox'), 'demo');
+    await user.click(await screen.findByRole('button', { name: 'skills.discover.install' }));
 
     expect(fetchAvailableMock).toHaveBeenCalledWith(
       nativeGlobal.environment,
@@ -496,6 +462,43 @@ describe('SourceStep', () => {
     ]);
   });
 
+  it('preselects only the remaining candidates without removing excluded options', async () => {
+    const updateState = vi.fn();
+    const skills = ['review', 'draft'].map(name => ({ name, relativePath: name, description: name, installDirName: name }));
+    fetchAvailableMock.mockResolvedValue({ discoverySession, skills, skillFilter: null });
+    render(<SourceStep state={{ ...createState(), sourceInput: 'skills add acme/tools --all --exclude draft' }}
+      updateState={updateState} onNext={vi.fn()} />);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await waitFor(() => expect(updateState).toHaveBeenCalledWith(expect.objectContaining({
+      selectedSkills: ['review'], availableSkills: skills,
+    })));
+  });
+
+  it.each([true, false])('keeps manual selection when refreshing, including clear=%s', async clear => {
+    const original = { name: 'review', relativePath: 'old', installDirName: 'review', description: 'Review' };
+    const other = { ...original, name: 'draft', relativePath: 'draft' };
+    const input = 'skills add repo --all --exclude draft';
+    const updateState = vi.fn();
+    fetchAvailableMock.mockResolvedValue({ discoverySession, skills: [{ ...original, relativePath: 'new' }, other] });
+    render(<SourceStep state={{ ...createState(), sourceInput: input, availableSkills: [original, other],
+      selectedSkills: clear ? [] : ['review', 'draft'], selectionEdited: true }}
+      updateState={updateState} onNext={vi.fn()} />);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await waitFor(() => expect(updateState).toHaveBeenCalledWith(expect.objectContaining({
+      selectedSkills: clear ? [] : ['draft'], selectionNotice: clear ? undefined : 'changed',
+    })));
+  });
+
+  it('keeps credentials out of the loading view', async () => {
+    fetchAvailableMock.mockReturnValue(new Promise(() => {}));
+    render(<Harness onNext={vi.fn()} initialState={{
+      ...createState(), sourceInput: 'skills add https://user:secret@example.org/repo --all',
+    }} />);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await screen.findByText('addSkill.source.status.cloning');
+    expect(screen.queryByText(/secret/)).toBeNull();
+  });
+
   it('stores Agent wildcard selection imported through --all', async () => {
     const updateState = vi.fn();
     fetchAvailableMock.mockResolvedValue({
@@ -542,7 +545,7 @@ describe('SourceStep', () => {
       expect(eventMocks.listeners).toHaveLength(1);
       expect(fetchAvailableMock).toHaveBeenCalled();
     });
-    expect(screen.getByText('owner/repo')).toBeTruthy();
+    expect(screen.getByText('addSkill.source.status.cloning')).toBeTruthy();
     const operationId = fetchAvailableMock.mock.calls[0][2] as string;
     const emitProgress = eventMocks.listeners[0];
 
@@ -617,23 +620,5 @@ describe('SourceStep', () => {
 
     expect(updateState).not.toHaveBeenCalled();
     expect(onNext).not.toHaveBeenCalled();
-  });
-
-  it('marks installed skills from the wizard context snapshot only', async () => {
-    const otherContext = {
-      environment: { kind: 'wsl', distro_name: 'Debian' },
-      scope: { scope: 'global' },
-    } as const;
-    skillSnapshots[contextKey(nativeGlobal)] = {
-      skills: [{ name: 'native-skill', source: 'owner/native' }],
-    };
-    skillSnapshots[contextKey(otherContext)] = {
-      skills: [{ name: 'debian-skill', source: 'owner/debian' }],
-    };
-
-    render(<Harness onNext={() => undefined} />);
-    await userEvent.click(screen.getByRole('tab', { name: 'addSkill.source.tabs.search' }));
-
-    expect(screen.getByTestId('installed-skill-keys').textContent).toBe('owner/native::native-skill');
   });
 });

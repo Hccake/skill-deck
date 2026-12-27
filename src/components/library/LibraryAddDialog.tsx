@@ -54,7 +54,6 @@ const STEP_PHASES: Record<'source' | 'selection' | 'review', LibraryAddPhase[]> 
   selection: ['selection'],
   review: ['preparing', 'review', 'executing', 'result'],
 };
-const EMPTY_SKILL_KEYS = new Set<string>();
 
 export function LibraryAddDialog({
   open,
@@ -204,15 +203,11 @@ function LibrarySourceStep({ flow }: { flow: LibraryAddFlow }) {
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3" role="status" aria-live="polite">
           <LoaderCircle className="size-6 animate-spin text-primary" aria-hidden="true" />
           <p className="text-sm font-medium">{loadingText}</p>
-          <p className="max-w-full truncate font-mono text-xs text-muted-foreground" translate="no">
-            {flow.sourceInput}
-          </p>
         </div>
       ) : (
         <>
           <TabsContent value="search" className="min-h-0 flex-1 overflow-hidden">
             <SkillSearch
-              installedSkillKeys={EMPTY_SKILL_KEYS}
               onInstall={(skill) => void flow.selectSearchResult(skill)}
               actionLabel={t('libraries.addFlow.source.add')}
             />
@@ -292,6 +287,7 @@ function LibrarySkillSelectionStep({ flow }: { flow: LibraryAddFlow }) {
         <SourceSkillSelectionPanel
           candidates={candidates}
           selectionResult={flow.discovery.result?.selectionResult}
+          notice={flow.selectionNotice}
           selectedCandidateIds={flow.selectedCandidateIds}
           query={flow.selectionQuery}
           onQueryChange={flow.setSelectionQuery}

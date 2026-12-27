@@ -129,15 +129,27 @@ describe('parseSkillsCommand', () => {
     });
   });
 
-  it('ignores a selector that has no following value', () => {
-    expect(parseSkillsCommand('skills install owner/repo --agent')).toEqual({
-      source: 'owner/repo',
-      skills: [],
-      agents: [],
-      wildcardRequested: false,
-      agentWildcardRequested: false,
-      isCommand: true,
-    });
+  it.each([
+    'skills add repo --rename', 'skills add repo --metadata=', 'skills add repo --subagent --all',
+    'skills add', 'skills install owner/repo --agent', 'skills add repo --exclude --all',
+    'skills add --exclude draft acme/tools --all', 'skills add --unknown owner/repo',
+    'skills add owner/repo --skill "open', 'skills add repo --exclude ""',
+    'skills add --all --exclude=', 'skills add repo other',
+    'skills add repo --exclude "  "', 'skills add --custom=foo repo other',
+  ])('rejects ambiguous or malformed input %s', (input) => {
+    expect(parseSkillsCommand(input).source).toBe('');
+  });
+
+  it.each(['--rename=foo', '--copy', '--rename foo', '--subagent=internal', '--custom=one'])(
+    'recognizes the source after %s but requires manual selection', flag => {
+      expect(parseSkillsCommand(`skills add ${flag} acme/tools --all`))
+        .toMatchObject({ source: 'acme/tools', manualSelection: true });
+    },
+  );
+
+  it('keeps repeated, quoted and inline exclusions separate from the source', () => {
+    expect(parseSkillsCommand('skills add --exclude=draft acme/tools --exclude "Code Review" test --all'))
+      .toMatchObject({ source: 'acme/tools', exclusions: ['draft', 'Code Review', 'test'], wildcardRequested: true });
   });
 });
 

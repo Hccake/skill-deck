@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { AppError, EnvironmentRef, FetchResult } from '@/bindings';
+import { useTranslation } from 'react-i18next';
+import { parseSkillsCommand } from '@/utils/parse-skills-command';
 import { environmentKey } from '@/lib/context';
 import {
   resolveSourceSelection,
+  sourceIntent,
   type ResolvedSourceSelection,
 } from '@/lib/source-discovery/source-selection';
 import { discoverSkillSource } from '@/hooks/useTauriApi';
@@ -59,6 +62,7 @@ const INITIAL_STATE: DiscoveryState = {
 };
 
 export function useSourceDiscovery(environment: EnvironmentRef): SourceDiscoveryController {
+  const { t } = useTranslation();
   const [state, setState] = useState<DiscoveryState>(INITIAL_STATE);
   const activeOperationIdRef = useRef<string | null>(null);
   const lastSourceInputRef = useRef('');
@@ -104,13 +108,17 @@ export function useSourceDiscovery(environment: EnvironmentRef): SourceDiscovery
   }, [currentEnvironmentKey, reset]);
 
   const discover = useCallback(async (sourceInput: string) => {
-    const requestSelection = resolveSourceSelection(sourceInput, {
-      skills: [],
-      skillFilter: null,
-    });
+    const parsed = parseSkillsCommand(sourceInput);
     const operationId = crypto.randomUUID();
     activeOperationIdRef.current = operationId;
     lastSourceInputRef.current = sourceInput;
+    if (!parsed.source) {
+      setState({
+        ...INITIAL_STATE, status: 'error', operationId, sourceInput,
+        error: { kind: 'custom', data: { message: t('addSkill.source.error.command') } },
+      });
+      return null;
+    }
     setState({
       status: 'loading',
       operationId,
@@ -124,9 +132,9 @@ export function useSourceDiscovery(environment: EnvironmentRef): SourceDiscovery
     try {
       const result = await discoverSkillSource(
         environment,
-        requestSelection.source,
+        parsed.source,
         operationId,
-        requestSelection.sourceSelectionIntent,
+        sourceIntent(parsed),
       );
       if (!mountedRef.current || activeOperationIdRef.current !== operationId) return null;
 
@@ -141,7 +149,7 @@ export function useSourceDiscovery(environment: EnvironmentRef): SourceDiscovery
         return null;
       }
 
-      const selection = resolveSourceSelection(sourceInput, result);
+      const selection = resolveSourceSelection(parsed, result);
       const outcome = { result, selection };
       setState((current) => ({
         ...current,
@@ -162,7 +170,7 @@ export function useSourceDiscovery(environment: EnvironmentRef): SourceDiscovery
       }));
       return null;
     }
-  }, [environment]);
+  }, [environment, t]);
 
   const retry = useCallback(() => {
     const sourceInput = lastSourceInputRef.current;

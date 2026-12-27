@@ -1706,6 +1706,7 @@
         "skillFilter": "skill: {{filter}}"
       },
       "error": {
+        "command": "Unable to identify the source. Paste the repository URL directly.",
         "empty": "Please enter a source",
         "notFound": "Repository not found",
         "noSkills": "No skills found in this source",
@@ -1750,6 +1751,8 @@
       "commitHelp": "To pin a commit, enter owner/repo#full-40-character-SHA. Short SHAs are only interpreted as branch or tag names."
     },
     "skills": {
+      "manual": "Some command options could not be applied. Select skills manually.",
+      "changed": "Available skills have changed. Review your selection.",
       "title": "Select skills",
       "selected": "{{count}} of {{total}} selected",
       "search": "Search skills...",

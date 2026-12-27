@@ -1706,6 +1706,7 @@
         "skillFilter": "Skill: {{filter}}"
       },
       "error": {
+        "command": "无法识别来源，请直接粘贴仓库地址。",
         "empty": "请输入来源",
         "notFound": "未找到仓库",
         "noSkills": "该来源中未找到 Skills",
@@ -1750,6 +1751,8 @@
       "commitHelp": "固定提交示例：owner/repo#完整40位SHA。短 SHA 仅作为分支或标签名解析。"
     },
     "skills": {
+      "manual": "无法应用部分命令参数，请手动选择 Skill。",
+      "changed": "可选的 Skill 已变化，请核对已选项。",
       "title": "选择 Skill",
       "selected": "已选择 {{count}} / {{total}}",
       "search": "搜索 Skill...",

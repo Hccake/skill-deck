@@ -24,6 +24,29 @@ async function configure(options = {}, width = 960, height = 720) {
 }
 
 describe('Download maintenance confirmation in the native desktop', () => {
+  it('keeps command exclusions through keyboard navigation to the prepared installation', async () => {
+    await $('[data-e2e-wizard-footer]').waitForDisplayed();
+    for (const language of ['zh-CN', 'en']) {
+      await configure({ step: 'source', language, count: 2, long: true, redirect: false, dark: language === 'en' }, 720, 520);
+      const input = $('[role="tabpanel"] input');
+      await input.waitForDisplayed();
+      await input.setValue('skills add acme/tools --all --exclude team-skill-2');
+      await browser.keys('Enter');
+      const excluded = $('[role="checkbox"][aria-label="team-skill-2"]');
+      await excluded.waitForDisplayed();
+      assert.equal(await excluded.getAttribute('aria-checked'), 'false');
+      assert.equal(await browser.execute(() => document.documentElement.scrollWidth > innerWidth), false);
+      const next = () => $('[data-e2e-wizard-footer] button:last-child');
+      await next().click();
+      await $('[role="checkbox"][aria-label="team-skill-2"]').waitForExist({ reverse: true });
+      await browser.waitUntil(async () => next().isEnabled());
+      await next().click();
+      await $('.install-confirmation').waitForDisplayed();
+      assert.deepEqual(await browser.execute(() => window.__downloadFixture.lastPrepared),
+        ['code-review-for-team-engineering-conventions-and-architecture-guidelines']);
+    }
+  });
+
   it('keeps the four wizard steps in the same shell and footer', async () => {
     await $('[data-e2e-wizard-footer]').waitForDisplayed();
     for (const [width, height, language] of [[960, 720, 'zh-CN'], [720, 520, 'en']]) {

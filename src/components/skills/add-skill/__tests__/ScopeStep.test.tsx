@@ -112,13 +112,14 @@ describe('ScopeStep', () => {
 
     fireEvent.click(screen.getByRole('radio', { name: /\/home\/me\/app/ }));
 
-    expect(updateState).toHaveBeenCalledWith({
+    expect(updateState).toHaveBeenCalledWith(expect.objectContaining({
+      selectedSkills: [], selectionEdited: false, discoverySession: undefined, redirectAcknowledged: false,
       scope: 'project',
       projectPath: '/home/me/app',
       context: {
         environment: { kind: 'wsl', distro_name: 'Ubuntu' },
         scope: { scope: 'project', project_id: 'project-1' },
       },
-    });
+    }));
   });
 });

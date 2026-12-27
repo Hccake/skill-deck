@@ -1,4 +1,4 @@
-import { sourceWithSkill } from '@/lib/source-discovery/source-selection';
+import { reconcileSelection, sourceWithSkill, type CandidateSelection } from '@/lib/source-discovery/source-selection';
 import { useCallback, useMemo, useState } from 'react';
 import type {
   AppError,
@@ -52,7 +52,7 @@ interface UseLibraryAddFlowOptions {
 
 export function useLibraryAddFlow({
   target,
-  existingSkillNames,
+  existingSkillNames: originalMembers,
   execute,
   onClose,
 }: UseLibraryAddFlowOptions) {
@@ -67,7 +67,18 @@ export function useLibraryAddFlow({
   const [phase, setPhase] = useState<LibraryAddPhase>('source');
   const [sourceInput, setSourceInputState] = useState('');
   const [selectionQuery, setSelectionQuery] = useState('');
-  const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
+  // 弹窗打开时的成员快照不会包含本轮已成功添加的项。
+  const [addedNames, setAddedNames] = useState<string[]>([]);
+  const existingSkillNames = useMemo(() => new Set([...originalMembers, ...addedNames]), [originalMembers, addedNames]);
+  const [selection, setSelection] = useState<CandidateSelection>({ items: [], edited: false });
+  const selectedCandidateIds = useMemo(() => selection.items
+    .filter(skill => !existingSkillNames.has(skill.name))
+    .map(skill => skill.relativePath), [selection.items, existingSkillNames]);
+  const setSelectedCandidateIds = useCallback((ids: string[]) => {
+    const paths = new Set(ids);
+    const items = discoveryResult?.skills.filter(skill => paths.has(skill.relativePath)) ?? [];
+    setSelection({ items, edited: true });
+  }, [discoveryResult]);
   const [prepared, setPrepared] = useState<PreparedAdd | null>(null);
   const [redirectAcknowledged, setRedirectAcknowledged] = useState(false);
   const [results, setResults] = useState<LibraryAddSkillResult[]>([]);
@@ -106,7 +117,7 @@ export function useLibraryAddFlow({
   const setSourceInput = useCallback((value: string) => {
     setSourceInputState(value);
     setSelectionQuery('');
-    setSelectedCandidateIds([]);
+    setSelection({ items: [], edited: false });
     setPrepared(null);
     setRedirectAcknowledged(false);
     setResults([]);
@@ -119,11 +130,10 @@ export function useLibraryAddFlow({
 
   const acceptDiscovery = useCallback((outcome: SourceDiscoveryOutcome | null) => {
     if (!outcome) return false;
-    const selectedNames = new Set(outcome.selection.selectedSkillNames);
-    const selectedPaths = outcome.result.skills
-      .filter((skill) => selectedNames.has(skill.name) && !existingSkillNames.has(skill.name))
-      .map((skill) => skill.relativePath);
-    setSelectedCandidateIds(selectedPaths);
+    const available = outcome.result.skills.filter(skill => !existingSkillNames.has(skill.name));
+    setSelection(previous => reconcileSelection(available, outcome.selection, previous));
+    setPrepared(null);
+    setRedirectAcknowledged(false);
     setSelectionQuery('');
     setFlowError(null);
     setFlowIssue(null);
@@ -142,11 +152,9 @@ export function useLibraryAddFlow({
 
   const selectSearchResult = useCallback(async (skill: SearchSkill) => {
     const nextSource = sourceWithSkill(skill.source, skill.name);
-    setSourceInputState(nextSource);
-    setFlowError(null);
-    setFlowIssue(null);
+    setSourceInput(nextSource);
     return acceptDiscovery(await discoverSource(nextSource));
-  }, [acceptDiscovery, discoverSource]);
+  }, [acceptDiscovery, discoverSource, setSourceInput]);
 
   const prepare = useCallback(async () => {
     const result = discoveryResult;
@@ -218,6 +226,8 @@ export function useLibraryAddFlow({
       setPhase('review');
       return;
     }
+    const added = outcome.snapshot.lastAddResults.filter(item => item.status === 'succeeded');
+    if (added.length) setAddedNames(current => [...current, ...added.map(item => item.skillName)]);
     setResults((current) => {
       const merged = new Map(current.map((result) => [result.skillName, result]));
       for (const result of outcome.snapshot.lastAddResults) {
@@ -267,6 +277,7 @@ export function useLibraryAddFlow({
       hasRetryPreviewError: false,
     };
     setPrepared(nextPrepared);
+    setRedirectAcknowledged(false);
     setPhase('review');
   }, [execute, executePrepared, prepared]);
 
@@ -274,6 +285,7 @@ export function useLibraryAddFlow({
     if (phase === 'review') {
       await execute({ kind: 'discardAddSkills' });
       setPrepared(null);
+      setRedirectAcknowledged(false);
       setFlowError(null);
       setFlowIssue(null);
       setPhase('selection');
@@ -298,6 +310,7 @@ export function useLibraryAddFlow({
     sourceInput,
     selectionQuery,
     selectedCandidateIds,
+    selectionNotice: selection.notice,
     candidates,
     selectableCount,
     prepared,

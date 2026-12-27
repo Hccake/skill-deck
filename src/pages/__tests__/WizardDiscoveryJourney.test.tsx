@@ -85,14 +85,14 @@ function sourceResult(environment: EnvironmentRef): FetchResult {
   };
 }
 
-async function openWizard(context: SkillLocationRef, entryPoint = 'discovery') {
-  const { WizardPage } = await import('../WizardPage');
+let WizardPage: typeof import('../WizardPage').WizardPage;
+
+async function openWizard(context: SkillLocationRef, entryPoint = 'discovery', command?: string) {
   const params = new URLSearchParams({
     entryPoint,
     context: JSON.stringify(context),
     environmentName: 'Test System',
-    prefillSource: 'owner/skills',
-    prefillSkillName: 'demo',
+    ...(command ? { prefillSource: command } : { prefillSource: 'owner/skills', prefillSkillName: 'demo' }),
   });
   if (context.scope.scope === 'project') {
     params.set('projectPath', project(context.environment).binding.nativePath);
@@ -108,7 +108,7 @@ async function openWizard(context: SkillLocationRef, entryPoint = 'discovery') {
   );
 }
 
-async function installSelectedSkill() {
+async function installSelectedSkill(count = 1) {
   await screen.findByRole('checkbox', { name: /demo/ });
   fireEvent.click(screen.getByRole('button', { name: 'addSkill.actions.next' }));
   await waitFor(() => expect(
@@ -118,11 +118,13 @@ async function installSelectedSkill() {
   const install = await screen.findByRole('button', { name: 'addSkill.actions.install' });
   await waitFor(() => expect(install.hasAttribute('disabled')).toBe(false));
   fireEvent.click(install);
-  await screen.findByText('addSkill.complete.status.succeeded');
+  expect(await screen.findAllByText('addSkill.complete.status.succeeded')).toHaveLength(count);
 }
 
 describe('Discovery installation with an independent window state', () => {
-  beforeEach(() => {
+  let discovery: FetchResult | undefined;
+  beforeEach(async () => {
+    discovery = undefined;
     vi.resetModules();
     vi.clearAllMocks();
     mocks.projects.mockReset().mockImplementation(async (environment) => [project(environment)]);
@@ -134,21 +136,22 @@ describe('Discovery installation with an independent window state', () => {
         case 'list_environment_projects':
           return mocks.projects(args.environment as EnvironmentRef);
         case 'discover_skill_source':
-          return sourceResult(args.environment as EnvironmentRef);
+          return discovery ?? sourceResult(args.environment as EnvironmentRef);
         case 'get_install_agent_selection':
           return { selection: makeAgentSelectionSnapshot(), selectionHistoryWarning: null };
         case 'confirm_install_agent_selection':
           return { status: 'ready', warning: null };
         case 'acquire_selected_payloads': {
-          const { discoverySession } = args.request as {
+          const { discoverySession, skillPaths } = args.request as {
+            skillPaths: string[];
             discoverySession: FetchResult['discoverySession'];
           };
-          return [{
+          return skillPaths.map((skillPath, index) => ({
             ...discoverySession,
-            skillPath: 'demo/SKILL.md',
-            payloadId: 'payload-1',
+            skillPath,
+            payloadId: `payload-${index + 1}`,
             manifestHash: 'manifest-1',
-          } satisfies AcquiredPayloadHandle];
+          } satisfies AcquiredPayloadHandle));
         }
         case 'preview_install': {
           const request = args.request as InstallRequest;
@@ -156,23 +159,23 @@ describe('Discovery installation with an independent window state', () => {
             status: 'ready',
             preview: {
               token: previewToken,
-              skills: [{
-                skillName: 'demo',
-                payload: request.payloads[0],
+              skills: request.skills.map((skillName, index) => ({
+                skillName,
+                payload: request.payloads[index],
                 overwriteTargets: [],
                 blockingReasons: [],
                 fallbackForecasts: [],
                 overridesLibrary: false,
-              }],
+              })),
             },
           };
         }
         case 'install_skills': {
           const request = args.request as InstallRequest;
           return {
-            units: [{
-              unitId: 'unit-1',
-              skillName: 'demo',
+            units: request.skills.map((skillName, index) => ({
+              unitId: `unit-${index + 1}`,
+              skillName,
               source: null,
               target: request.context,
               status: 'succeeded',
@@ -184,7 +187,7 @@ describe('Discovery installation with an independent window state', () => {
               warnings: [],
               error: null,
               recovery: null,
-            }],
+            })),
             warnings: [],
           } satisfies InstallResponse;
         }
@@ -192,6 +195,50 @@ describe('Discovery installation with an independent window state', () => {
           throw new Error(`Unexpected command: ${command}`);
       }
     });
+    // 每个用例使用独立的窗口状态，模块加载放在夹具初始化阶段。
+    WizardPage = (await import('../WizardPage')).WizardPage;
+  });
+
+  it('keeps the requested Skill and Agent when an exclusion requires manual selection', async () => {
+    const context = { environment: native, scope: { scope: 'global' } } as const;
+    await openWizard(context, 'skills-panel', 'skills add owner/skills --skill demo --agent codex --exclude draft*');
+    const demo = await screen.findByRole('checkbox', { name: 'demo' });
+    expect(invoke).toHaveBeenCalledWith('discover_skill_source', expect.objectContaining({
+      source: 'owner/skills',
+      selectionIntent: { wildcardRequested: false, explicitSkillNames: ['demo'] },
+    }));
+    expect(demo.getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByText('addSkill.skills.manual')).toBeTruthy();
+    fireEvent.click(demo);
+    expect(screen.queryByText('addSkill.skills.manual')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'addSkill.actions.next' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('get_install_agent_selection', {
+      context, agentSelectionIntent: { wildcardRequested: false, explicitAgentIds: ['codex'] },
+    }));
+  });
+
+  it.each([native, ubuntu])('keeps a restored exclusion through rediscovery and execution in $kind', async environment => {
+    const context = { environment, scope: { scope: 'global' } } as const;
+    const names = ['demo', 'draft'];
+    discovery = {
+      ...sourceResult(environment), skillFilter: null, selectionResult: null,
+      skills: names.map(name => ({ name, description: name, installDirName: name, relativePath: `${name}/SKILL.md` })),
+    };
+    await openWizard(context, 'skills-panel', 'skills add owner/skills --all --exclude draft');
+    const draft = await screen.findByRole('checkbox', { name: 'draft' });
+    expect(draft.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(draft);
+    fireEvent.click(screen.getByRole('button', { name: 'addSkill.actions.back' }));
+    discovery.discoverySession = { ...discovery.discoverySession, sessionId: 'source-2' };
+    fireEvent.keyDown(await screen.findByRole('textbox'), { key: 'Enter' });
+    expect((await screen.findByRole('checkbox', { name: 'draft' })).getAttribute('aria-checked')).toBe('true');
+    await installSelectedSkill(2);
+    expect(invoke).toHaveBeenCalledWith('acquire_selected_payloads', {
+      request: { discoverySession: discovery.discoverySession, skillPaths: ['demo/SKILL.md', 'draft/SKILL.md'] },
+    });
+    const request = expect.objectContaining({ context, skills: names, discoverySession: discovery.discoverySession });
+    expect(invoke).toHaveBeenCalledWith('preview_install', { request });
+    expect(invoke).toHaveBeenCalledWith('install_skills', { request, expectedToken: previewToken });
   });
 
   it.each([native, ubuntu])('loads projects and installs into the chosen project in $kind', async (environment) => {

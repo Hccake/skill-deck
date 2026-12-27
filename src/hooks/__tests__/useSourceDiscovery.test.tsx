@@ -80,6 +80,45 @@ describe('useSourceDiscovery', () => {
     expect(result.current.selection?.agentSelectionIntent.explicitAgentIds).toEqual(['codex']);
   });
 
+  it('rejects ambiguous commands locally and invalidates older responses', async () => {
+    const pending = deferred<ReturnType<typeof fetchResult>>();
+    apiMocks.discoverSkillSource.mockReturnValueOnce(pending.promise);
+    const { result } = renderHook(() => useSourceDiscovery(environment));
+    await act(async () => {
+      void result.current.discover('old/repo');
+      await result.current.discover('skills add --exclude secret owner/repo --all');
+      pending.resolve(fetchResult('old'));
+    });
+    expect(apiMocks.discoverSkillSource).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('error');
+    expect(JSON.stringify(result.current.error)).not.toContain('secret');
+    expect(result.current.result).toBeNull();
+  });
+
+  it('discovers named internal skills even when exclusions require manual selection', async () => {
+    apiMocks.discoverSkillSource.mockResolvedValue(fetchResult('private-review'));
+    const { result } = renderHook(() => useSourceDiscovery(environment));
+    await act(async () => {
+      await result.current.discover('skills add owner/repo --skill private-review --agent codex --exclude draft*');
+    });
+    expect(apiMocks.discoverSkillSource).toHaveBeenCalledWith(environment, 'owner/repo', expect.any(String),
+      { wildcardRequested: false, explicitSkillNames: ['private-review'] });
+    expect(result.current.result?.skills.map(skill => skill.name)).toEqual(['private-review']);
+    expect(result.current.selection).toMatchObject({
+      selectedSkillNames: [], manualSelection: true,
+      agentSelectionIntent: { wildcardRequested: false, explicitAgentIds: ['codex'] },
+    });
+  });
+
+  it('never requests internal names from negative selectors', async () => {
+    apiMocks.discoverSkillSource.mockResolvedValue(fetchResult('alpha'));
+    const { result } = renderHook(() => useSourceDiscovery(environment));
+    await act(async () => { await result.current.discover('skills add owner/repo --all --exclude alpha hidden'); });
+    expect(apiMocks.discoverSkillSource).toHaveBeenCalledWith(environment, 'owner/repo', expect.any(String),
+      { wildcardRequested: true, explicitSkillNames: [] });
+    expect(result.current.selection?.selectedSkillNames).toEqual([]);
+  });
+
   it('keeps progress and completion isolated by operation ID', async () => {
     const first = deferred<ReturnType<typeof fetchResult>>();
     const second = deferred<ReturnType<typeof fetchResult>>();

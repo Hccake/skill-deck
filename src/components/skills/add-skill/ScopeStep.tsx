@@ -4,7 +4,7 @@ import { Globe, Folder } from 'lucide-react';
 import { useProjectWorkspace } from '@/hooks/useProjectWorkspace';
 import { getSharedSkillDirectory } from '@/lib/agentTargets';
 import type { SkillLocationRef, InstalledSkillLocation } from '@/bindings';
-import type { WizardState } from './types';
+import { emptySourceSelection, type WizardState } from './types';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -106,6 +106,7 @@ export function ScopeStep({ state, updateState }: ScopeStepProps) {
     ));
     if (!option) return;
     updateState({
+      ...emptySourceSelection(),
       scope: option.scope,
       projectPath: option.projectPath,
       context: option.context,

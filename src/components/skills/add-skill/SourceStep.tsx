@@ -1,24 +1,19 @@
-import { sourceWithSkill } from '@/lib/source-discovery/source-selection';
+import { reconcileSelection, sourceWithSkill } from '@/lib/source-discovery/source-selection';
 import { GitReference } from '../GitReference';
 import { OverflowTooltip } from '@/components/ui/overflow-tooltip';
 // src/components/skills/add-skill/SourceStep.tsx
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Info } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
-import { parseSkillsCommand } from '@/utils/parse-skills-command';
 import { formatAppError } from '@/utils/format-app-error';
 import { useSourceDiscovery } from '@/hooks/useSourceDiscovery';
 import { SkillSearch } from '../skill-search/SkillSearch';
 import type { SearchSkill } from '../skill-search/SkillSearch';
-import { useSkillsDataStore } from '@/stores/skills-data';
-import { contextKey, globalContext } from '@/lib/context';
-import type { WizardState } from './types';
-
-const EMPTY_SKILLS: never[] = [];
+import { emptySourceSelection, type WizardState } from './types';
 
 interface SourceStepProps {
   state: WizardState;
@@ -46,27 +41,6 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
   useEffect(() => { updateStateRef.current = updateState; });
   useEffect(() => { onNextRef.current = onNext; });
 
-  // 已安装 skill key 集合（用于 SkillSearch 组件）
-  const globalKey = contextKey(globalContext(state.context.environment));
-  const projectKey = state.context.scope.scope === 'project'
-    ? contextKey(state.context)
-    : null;
-  const globalSkills = useSkillsDataStore((s) => s.snapshots[globalKey]?.skills ?? EMPTY_SKILLS);
-  const projectSkills = useSkillsDataStore((s) => (
-    projectKey ? s.snapshots[projectKey]?.skills ?? EMPTY_SKILLS : EMPTY_SKILLS
-  ));
-  const installedSkillKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const s of globalSkills) keys.add(`${s.source ?? ''}::${s.name}`);
-    for (const s of projectSkills) keys.add(`${s.source ?? ''}::${s.name}`);
-    return keys;
-  }, [globalSkills, projectSkills]);
-  const loadingSource = useMemo(() => {
-    const parsed = parseSkillsCommand(state.sourceInput);
-    const source = parsed.isCommand ? parsed.source : state.sourceInput.trim();
-    return source.replace(/@[^@]+$/, '');
-  }, [state.sourceInput]);
-
   // 将共享来源发现结果提交到安装向导状态，每次请求只消费一次。
   useEffect(() => {
     if (!discoveryOperationId || consumedOperationIdRef.current === discoveryOperationId) return;
@@ -87,14 +61,23 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
     if (discoveryStatus !== 'success' || !discoveryResult || !discoverySelection) return;
 
     consumedOperationIdRef.current = discoveryOperationId;
-    const availableNames = new Set(discoveryResult.skills.map((skill) => skill.name));
+    const previous = new Set(state.selectedSkills);
+    const selection = reconcileSelection(
+      discoveryResult.skills,
+      discoverySelection,
+      {
+        edited: state.selectionEdited ?? false,
+        items: state.availableSkills.filter(skill => previous.has(skill.name)),
+      },
+    );
     updateStateRef.current({
       source: discoverySelection.source,
       fetchStatus: 'success',
       availableSkills: discoveryResult.skills,
-      selectedSkills: state.selectedSkills.length > 0
-        ? state.selectedSkills.filter((name) => availableNames.has(name))
-        : discoverySelection.selectedSkillNames,
+      selectedSkills: selection.items.map(skill => skill.name),
+      selectionEdited: selection.edited,
+      selectionNotice: selection.notice,
+      overwrites: {},
       skillFilter: discoveryResult.skillFilter,
       sourceSelectionResult: discoveryResult.selectionResult,
       gitRef: discoveryResult.gitRef ?? null,
@@ -106,7 +89,7 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
       agentSelectionIntent: discoverySelection.agentSelectionIntent,
     });
     onNextRef.current();
-  }, [discoveryError, discoveryOperationId, discoveryResult, discoverySelection, discoveryStatus, state.selectedSkills]);
+  }, [discoveryError, discoveryOperationId, discoveryResult, discoverySelection, discoveryStatus, state.availableSkills, state.selectedSkills, state.selectionEdited]);
 
   // 核心 fetch 逻辑，接受 source 参数
   const handleFetchWithSource = useCallback(async (source: string) => {
@@ -120,15 +103,6 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
     }
 
     updateState({ fetchStatus: 'loading', fetchError: null });
-    const parsed = parseSkillsCommand(source);
-    if (!(parsed.isCommand ? parsed.source : source.trim())) {
-      resetDiscovery();
-      updateState({
-        fetchStatus: 'error',
-        fetchError: { kind: 'custom', data: { message: t('addSkill.source.error.empty') } },
-      });
-      return;
-    }
     autoFetchPendingRef.current = false;
     await discover(source);
   }, [discover, resetDiscovery, t, updateState]);
@@ -142,24 +116,7 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
     consumedOperationIdRef.current = null;
     updateState({
       sourceInput,
-      source: '',
-      fetchStatus: 'idle',
-      fetchError: null,
-      gitRef: null,
-      refKind: null,
-      availableSkills: [],
-      selectedSkills: [],
-      skillFilter: null,
-      sourceSelectionResult: null,
-      discoverySession: undefined,
-      preparation: { status: 'idle' },
-      redirectedDownloadHost: null,
-      redirectAcknowledged: false,
-      overwrites: {},
-      agentSelectionIntent: {
-        wildcardRequested: false,
-        explicitAgentIds: [],
-      },
+      ...emptySourceSelection(),
     });
   }, [resetDiscovery, updateState]);
 
@@ -226,22 +183,14 @@ export function SourceStep({ state, updateState, onNext, autoFetch }: SourceStep
           /* 统一加载视图 — 替换所有 Tab 内容，无论从哪个 tab 触发都可见 */
           <div className="flex flex-col items-center justify-center flex-1 space-y-4 animate-in fade-in zoom-in-95 duration-300">
             <div className="w-10 h-10 border-4 border-primary/20 border-t-primary rounded-full animate-spin" />
-            <div className="text-center space-y-2">
-              <p className="text-sm font-medium text-foreground">{getPhaseText()}</p>
-              <p className="text-xs text-muted-foreground font-mono truncate max-w-[280px] bg-muted/30 px-2 py-1 rounded-md">
-                {loadingSource}
-              </p>
-            </div>
+            <p className="text-sm font-medium text-foreground">{getPhaseText()}</p>
           </div>
         ) : (
           <div className="flex-1 animate-in fade-in duration-300 flex flex-col">
             {/* 搜索 Tab */}
             <TabsContent value="search" className="flex-1 min-h-0 m-0">
               <div className="h-full px-2">
-                <SkillSearch
-                  installedSkillKeys={installedSkillKeys}
-                  onInstall={handleSearchSelect}
-                />
+                <SkillSearch onInstall={handleSearchSelect} />
               </div>
             </TabsContent>
 

@@ -151,6 +151,65 @@ describe('LibraryAddDialog', () => {
     ));
   });
 
+  it.each([true, false])('preserves manual choices on rediscovery (clear=%s)', async clear => {
+    const user = userEvent.setup();
+    const execute = vi.fn().mockResolvedValue({ status: 'notRun' });
+    render(<LibraryAddDialog open target={target} existingSkillNames={new Set()} execute={execute} onClose={vi.fn()} />);
+    const read = () => user.click(screen.getByRole('button', { name: 'libraries.addFlow.source.read' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'skills add repo --all --exclude ui-review' } });
+    await read();
+    const checkbox = (name: string) => screen.getByRole('checkbox', { name });
+    expect(checkbox('ui-review').getAttribute('aria-checked')).toBe('false');
+    await user.click(checkbox(clear ? 'api-design' : 'ui-review'));
+    await user.click(screen.getByRole('button', { name: 'addSkill.actions.back' }));
+    await read();
+    const review = screen.getByRole('button', { name: 'libraries.addFlow.selection.review' });
+    expect(review).toHaveProperty('disabled', clear);
+    for (const skill of discovery.skills) expect(checkbox(skill.name).getAttribute('aria-checked')).toBe(String(!clear));
+    if (!clear) {
+      await user.click(review);
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ skillPaths: discovery.skills.map(s => s.relativePath) }));
+    }
+  });
+
+  it('submits only unchanged manual choices after a candidate moves', async () => {
+    const user = userEvent.setup();
+    const execute = vi.fn().mockResolvedValue({ status: 'notRun' });
+    render(<LibraryAddDialog open target={target} existingSkillNames={new Set()} execute={execute} onClose={vi.fn()} />);
+    const read = () => user.click(screen.getByRole('button', { name: 'libraries.addFlow.source.read' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'skills add repo --all --exclude ui-review' } });
+    await read();
+    await user.click(screen.getByRole('checkbox', { name: 'ui-review' }));
+    await user.click(screen.getByRole('button', { name: 'addSkill.actions.back' }));
+    api.discoverSkillSource.mockResolvedValueOnce({
+      ...discovery,
+      skills: [discovery.skills[0], { ...discovery.skills[1], relativePath: 'moved/ui-review' }],
+    });
+    await read();
+    expect(screen.getByText('addSkill.skills.changed')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'libraries.addFlow.selection.review' }));
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'addSkills', skillPaths: [discovery.skills[0].relativePath],
+    }));
+  });
+
+  it('blocks ambiguous sources and requests manual selection without echoing unsupported arguments', async () => {
+    const user = userEvent.setup();
+    render(<LibraryAddDialog open target={target} existingSkillNames={new Set()} execute={vi.fn()} onClose={vi.fn()} />);
+    const read = async (value: string) => {
+      fireEvent.change(screen.getByRole('textbox'), { target: { value } });
+      await user.click(screen.getByRole('button', { name: 'libraries.addFlow.source.read' }));
+    };
+    await read('skills add --exclude draft owner/repo --all');
+    expect(api.discoverSkillSource).not.toHaveBeenCalled();
+    expect(screen.getByText('addSkill.source.error.command')).toBeTruthy();
+    await read('skills add repo --all --exclude secret*');
+    expect(screen.getByText('addSkill.skills.manual')).toBeTruthy();
+    expect(screen.queryByText(/secret/)).toBeNull();
+    await user.click(screen.getByRole('checkbox', { name: 'api-design' }));
+    expect(screen.queryByText('addSkill.skills.manual')).toBeNull();
+  });
+
   it('keeps existing members disabled and excludes them from select all', async () => {
     const user = userEvent.setup();
     render(
@@ -369,6 +428,41 @@ describe('LibraryAddDialog', () => {
 
     expect(await screen.findByText('libraries.addFlow.result.succeeded:{"count":2}')).toBeTruthy();
     expect(screen.getAllByText('libraries.addResult.succeeded')).toHaveLength(2);
+  });
+
+  it('keeps successful members unavailable after returning from a retry preview', async () => {
+    const user = userEvent.setup();
+    const preview = {
+      skills: discovery.skills.map(skill => ({ skillName: skill.name, targetPath: skill.relativePath })),
+      membership: membershipPreview, redirectedDownloadHost: null,
+    };
+    const reviewed = { status: 'succeeded', snapshot: { pendingAdd: { preview } } };
+    const execute = vi.fn().mockResolvedValueOnce(reviewed).mockResolvedValueOnce({
+      status: 'succeeded', snapshot: {
+        pendingAdd: null, retryAdd: { error: { kind: 'staleTarget' } },
+        lastAddResults: [
+          { skillName: 'api-design', status: 'succeeded' },
+          { skillName: 'ui-review', status: 'failed', error: { kind: 'staleTarget' } },
+        ],
+        membershipOutcomes: {},
+      },
+    }).mockResolvedValueOnce({ status: 'succeeded', snapshot: {
+      pendingAdd: { preview: { ...preview, skills: [preview.skills[1]] } },
+    } }).mockResolvedValue({ status: 'notRun' });
+    render(<LibraryAddDialog open target={target} existingSkillNames={new Set()} execute={execute} onClose={vi.fn()} />);
+    const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'skills add repo --all' } });
+    await click('libraries.addFlow.source.read');
+    await click('libraries.addFlow.selection.review');
+    await click('libraries.addFlow.review.confirm');
+    await click('libraries.addFlow.result.retry');
+    await click('addSkill.actions.back');
+    expect(screen.getByRole('checkbox', { name: 'api-design' })).toHaveProperty('disabled', true);
+    await click('libraries.addFlow.selection.selectAll');
+    await click('addSkill.actions.back');
+    await click('libraries.addFlow.source.read');
+    await click('libraries.addFlow.selection.review');
+    expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ skillPaths: [discovery.skills[1].relativePath] }));
   });
 
   it('requires explicit confirmation before writing a cross-host download', async () => {

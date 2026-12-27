@@ -70,7 +70,7 @@ describe('SkillSearch', () => {
       .mockReturnValueOnce(firstSearch.promise)
       .mockReturnValueOnce(secondSearch.promise);
 
-    render(<SkillSearch installedSkillKeys={new Set()} onInstall={vi.fn()} />);
+    render(<SkillSearch onInstall={vi.fn()} />);
 
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ab' } });
     await act(async () => {
@@ -98,13 +98,52 @@ describe('SkillSearch', () => {
     expect(screen.getByText('new-result')).toBeTruthy();
   });
 
+  it('不同仓库的同名结果在换词后一起移除，点击只选择新来源', async () => {
+    const onInstall = vi.fn();
+    searchMock.mockResolvedValueOnce(['first', 'second'].map(owner => ({
+      ...searchResponse('demo')[0],
+      source: `${owner}/repo`,
+      detailUrl: `https://skills.sh/${owner}/repo/demo`,
+    }))).mockResolvedValueOnce(searchResponse('typescript'));
+    render(<SkillSearch onInstall={onInstall} />);
+
+    const search = async (value: string) => {
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    };
+    await search('demo');
+    expect(screen.getAllByText('demo')).toHaveLength(2);
+    await search('typescript');
+    expect(screen.queryByText('demo')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'skills.discover.install' }));
+    expect(onInstall).toHaveBeenCalledWith(expect.objectContaining({ source: 'owner/typescript' }));
+  });
+
+  it('输入新关键词后立即收起旧操作，失败重试仍使用新关键词', async () => {
+    searchMock.mockResolvedValueOnce(searchResponse('demo'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(searchResponse('typescript'));
+    render(<SkillSearch onInstall={vi.fn()} />);
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: 'demo' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(screen.getByText('demo')).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: 'typescript' } });
+    expect(screen.queryByRole('button', { name: 'skills.discover.install' })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    fireEvent.click(screen.getByRole('button', { name: 'skills.discover.retry' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(searchMock).toHaveBeenLastCalledWith('typescript');
+    expect(screen.getByText('typescript')).toBeTruthy();
+  });
+
   it('uses the caller action label when a search result selects a source', async () => {
     const onInstall = vi.fn();
     searchMock.mockResolvedValue(searchResponse('library-result'));
 
     render(
       <SkillSearch
-        installedSkillKeys={new Set()}
         onInstall={onInstall}
         actionLabel="Use source"
       />,

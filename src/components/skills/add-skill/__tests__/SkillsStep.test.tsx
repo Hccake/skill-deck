@@ -63,6 +63,16 @@ function Harness() {
 }
 
 describe('SkillsStep', () => {
+  it('records a deliberate empty selection and clears the review notice', async () => {
+    const updateState = vi.fn();
+    render(<SkillsStep state={{ ...initialState, selectionNotice: 'changed' }} updateState={updateState} />);
+    expect(screen.getByText('addSkill.skills.changed')).toBeTruthy();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'addSkill.skills.clear' }));
+    expect(updateState).toHaveBeenCalledWith(expect.objectContaining({
+      selectedSkills: [], selectionEdited: true, selectionNotice: undefined,
+    }));
+  });
+
   it('maps installation Skills to shared candidates and selects only visible results', async () => {
     const user = userEvent.setup();
     render(<Harness />);
