@@ -133,6 +133,13 @@ fn write_document_platform(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(DocumentWriteError::InvalidTarget);
     }
+    // WSL 的最近 Agent 选择通过单文档写入，与目录事务共用全局 lock。
+    let writer = (path
+        .file_name()
+        .is_some_and(|name| name == ".skill-lock.json"))
+    .then(|| crate::lock::Writer::acquire(path))
+    .transpose()
+    .map_err(|_| DocumentWriteError::Conflict)?;
     crate::atomic_document::ensure_writable_regular_target(path).map_err(|error| {
         match error.kind() {
             std::io::ErrorKind::InvalidInput => DocumentWriteError::InvalidTarget,
@@ -159,18 +166,20 @@ fn write_document_platform(
         phase: WritePhase::Preparing,
         publication: PublicationState::NotPublished,
     })?;
-    crate::atomic_document::replace_if_unchanged(path, current.as_deref(), bytes).map_err(
-        |error| {
-            if error.is_conflict() {
-                DocumentWriteError::Conflict
-            } else {
-                DocumentWriteError::Io {
-                    phase: error.phase,
-                    publication: error.publication,
-                }
+    match writer {
+        Some(writer) => writer.replace_if_unchanged(path, current.as_deref(), bytes),
+        None => crate::atomic_document::replace_if_unchanged(path, current.as_deref(), bytes),
+    }
+    .map_err(|error| {
+        if error.is_conflict() {
+            DocumentWriteError::Conflict
+        } else {
+            DocumentWriteError::Io {
+                phase: error.phase,
+                publication: error.publication,
             }
-        },
-    )?;
+        }
+    })?;
     Ok(document_revision(bytes))
 }
 

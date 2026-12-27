@@ -578,6 +578,109 @@ fn project_write_requires_version_and_rejects_unknown_legacy_formats() {
 }
 
 #[test]
+fn writer_recovers_expired_mutex_without_removing_a_successor() {
+    use environment_engine::lock::Writer;
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("skills-lock.json");
+    let mutex = temp.path().join("skills-lock.json.lock");
+    let abandoned = fs::File::create_new(&mutex).unwrap();
+    abandoned
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    drop(abandoned);
+
+    let writer = Writer::acquire(&target).unwrap();
+    writer.check_owner().unwrap();
+    fs::write(&mutex, b"another process").unwrap();
+    assert!(writer.check_owner().is_err());
+    drop(writer);
+    assert_eq!(fs::read(&mutex).unwrap(), b"another process");
+    assert!(!temp.path().join("skills-lock.json.lock.recover").exists());
+}
+
+#[test]
+fn writer_preserves_a_non_file_mutex() {
+    use environment_engine::lock::Writer;
+    let temp = tempfile::tempdir().unwrap();
+    let mutex = temp.path().join(".skill-lock.json.lock");
+    std::fs::create_dir(&mutex).unwrap();
+    assert!(Writer::acquire(&temp.path().join(".skill-lock.json")).is_err());
+    assert!(mutex.is_dir());
+}
+
+#[test]
+fn expired_writer_stops_publishing_and_releases_its_own_mutex() {
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join(".skill-lock.json");
+    let mutex = temp.path().join(".skill-lock.json.lock");
+    let writer = environment_engine::lock::Writer::acquire(&target).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&mutex)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let failure = writer
+        .replace_if_unchanged(&target, None, b"stale")
+        .unwrap_err();
+    assert_eq!(
+        failure.publication,
+        environment_engine::atomic_document::PublicationState::NotPublished
+    );
+    assert!(!target.exists());
+    drop(writer);
+    assert!(!mutex.exists());
+}
+
+#[test]
+fn writer_waits_for_the_previous_recovery_marker_to_be_released() {
+    use environment_engine::lock::Writer;
+    use std::{fs, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("skills-lock.json");
+    let mutex = temp.path().join("skills-lock.json.lock");
+    let recovery = temp.path().join("skills-lock.json.lock.recover");
+    fs::write(&mutex, b"cli:previous").unwrap();
+    fs::write(&recovery, b"").unwrap();
+    fs::remove_file(&mutex).unwrap();
+    let writer = Writer::acquire(&target).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(70));
+        fs::remove_file(recovery).unwrap();
+    });
+    let result = writer.replace_if_unchanged(&target, None, b"next");
+    drop(writer);
+    release.join().unwrap();
+    assert!(!mutex.exists());
+    result.unwrap();
+    assert_eq!(fs::read(target).unwrap(), b"next");
+}
+
+#[test]
+fn writer_respects_a_target_that_became_read_only_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("skills-lock.json");
+    std::fs::write(&target, b"original").unwrap();
+    let writer = environment_engine::lock::Writer::acquire(&target).unwrap();
+    let previous = std::fs::metadata(&target).unwrap().permissions();
+    let mut protected = previous.clone();
+    protected.set_readonly(true);
+    std::fs::set_permissions(&target, protected).unwrap();
+    let result = writer.replace_if_unchanged(&target, Some(b"original"), b"changed");
+    std::fs::set_permissions(&target, previous).unwrap();
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"original");
+}
+
+#[test]
 fn migrated_git_record_keeps_tracking_the_original_source() {
     let old = json!({"source":"owner/repo","sourceType":"github","commit":"a".repeat(40),
         "skillName":"ce-review","computedHash":"1".repeat(64),"extension":42});

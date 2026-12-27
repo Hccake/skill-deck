@@ -251,7 +251,16 @@ impl MutationManager {
             staged.verify(|| false)?;
             update_optional_marker_phase(&mut accepted.marker, "inProgress", Some("verified"));
             self.write_marker(&accepted)?;
-            let lock = match accepted.request.lock.as_ref().map(apply_lock).transpose() {
+            let pending = accepted
+                .request
+                .lock
+                .as_ref()
+                .map(|lock| acquire_lock_writer(lock).map(|writer| (lock, writer)))
+                .transpose()?;
+            let lock = match pending
+                .map(|(lock, writer)| apply_lock(lock, &writer))
+                .transpose()
+            {
                 Ok(lock) => {
                     lock_committed = lock.is_some();
                     lock
@@ -653,7 +662,7 @@ fn update_optional_marker_phase(
     }
 }
 
-fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutationError> {
+fn acquire_lock_writer(lock: &MutationLock) -> Result<engine_lock::Writer, WorkerMutationError> {
     let target = Path::new(&lock.target);
     if !target.is_absolute()
         || lock
@@ -664,6 +673,14 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
         return Err(WorkerMutationError::InvalidRequest);
     }
     check_lock_target(target)?;
+    Ok(engine_lock::Writer::acquire(target)?)
+}
+
+fn apply_lock(
+    lock: &MutationLock,
+    writer: &engine_lock::Writer,
+) -> Result<MutationLockReceipt, WorkerMutationError> {
+    let target = Path::new(&lock.target);
     let current = read_optional(target)?;
     let legacy = match (&current, &lock.legacy_target) {
         (None, Some(path)) => read_optional(Path::new(path))?,
@@ -672,7 +689,7 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
     let mutation = engine_lock_mutation(lock)?;
     let applied = engine_lock::apply(current.as_deref(), legacy.as_deref(), &mutation)
         .map_err(WorkerMutationError::Lock)?;
-    publish_lock(target, current.as_deref(), &applied)?;
+    publish_lock(writer, target, current.as_deref(), &applied)?;
     Ok(MutationLockReceipt {
         entries_json: applied
             .receipt
@@ -700,6 +717,7 @@ fn apply_lock(lock: &MutationLock) -> Result<MutationLockReceipt, WorkerMutation
 }
 
 fn publish_lock(
+    writer: &engine_lock::Writer,
     target: &Path,
     current: Option<&[u8]>,
     applied: &engine_lock::AppliedLock,
@@ -708,7 +726,8 @@ fn publish_lock(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    environment_engine::atomic_document::replace_if_unchanged(target, current, &applied.bytes)
+    writer
+        .replace_if_unchanged(target, current, &applied.bytes)
         .map_err(|error| match error.publication {
             environment_engine::atomic_document::PublicationState::NotPublished => {
                 WorkerMutationError::Io(std::io::Error::other(error.to_string()))
@@ -1020,7 +1039,8 @@ mod project_lock_publication_tests {
         };
         let applied = engine_lock::apply(Some(v1), None, &mutation).unwrap();
         fs::write(&path, v2).unwrap();
-        assert!(publish_lock(&path, Some(v1), &applied).is_err());
+        let writer = engine_lock::Writer::acquire(&path).unwrap();
+        assert!(publish_lock(&writer, &path, Some(v1), &applied).is_err());
         assert_eq!(fs::read(&path).unwrap(), v2);
     }
 }

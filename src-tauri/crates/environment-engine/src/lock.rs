@@ -1,3 +1,6 @@
+mod writer;
+pub use writer::Writer;
+
 use std::collections::BTreeMap;
 use std::fmt;
 

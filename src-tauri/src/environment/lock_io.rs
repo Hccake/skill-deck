@@ -6,13 +6,12 @@ use crate::error::AppError;
 use crate::storage::atomic_document::{
     AtomicDocumentIo, DocumentSnapshot, DocumentWriteFailure, IoFuture,
 };
+use std::sync::Arc;
 
 /// 安装记录在读取、合并完成后，再复核实际替换路径。
-pub struct NativeLockDocumentIo;
+pub struct NativeLockDocumentIo(Arc<environment_engine::lock::Writer>);
 
-pub(crate) fn require_native_lock_target(
-    locator: &ResourceLocator,
-) -> Result<(), DocumentWriteFailure> {
+fn require_native_lock_target(locator: &ResourceLocator) -> Result<(), DocumentWriteFailure> {
     if locator.environment != crate::environment::types::EnvironmentRef::Native {
         return Err(DocumentWriteFailure::not_published(
             AppError::StorageUnsupported {
@@ -36,6 +35,20 @@ pub(crate) fn require_native_lock_target(
     })
 }
 
+impl NativeLockDocumentIo {
+    pub(crate) async fn acquire(target: &ResourceLocator) -> Result<Self, DocumentWriteFailure> {
+        require_native_lock_target(target)?;
+        let path = std::path::PathBuf::from(&target.native_path);
+        let writer =
+            tokio::task::spawn_blocking(move || environment_engine::lock::Writer::acquire(&path))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .and_then(|result| result)
+                .map_err(|error| DocumentWriteFailure::not_published(error.into()))?;
+        Ok(Self(Arc::new(writer)))
+    }
+}
+
 impl AtomicDocumentIo for NativeLockDocumentIo {
     fn observe<'a>(
         &'a self,
@@ -53,9 +66,29 @@ impl AtomicDocumentIo for NativeLockDocumentIo {
     ) -> IoFuture<'a, Result<DocumentSnapshot, DocumentWriteFailure>> {
         Box::pin(async move {
             require_native_lock_target(target)?;
-            NativeAtomicDocumentIo
-                .replace(target, expected, bytes)
-                .await
+            if expected.generation.is_some() {
+                return Err(DocumentWriteFailure::not_published(
+                    AppError::StaleEnvironment,
+                ));
+            }
+            // 发布时可能等待 CLI 释放回收标记。写入权随实际 I/O 任务一起保留。
+            let writer = Arc::clone(&self.0);
+            let path = std::path::PathBuf::from(&target.native_path);
+            tokio::task::spawn_blocking(move || {
+                writer
+                    .replace_if_unchanged(&path, expected.bytes.as_deref(), &bytes)
+                    .map_err(DocumentWriteFailure::from_engine)?;
+                Ok(DocumentSnapshot {
+                    bytes: Some(bytes),
+                    generation: None,
+                })
+            })
+            .await
+            .map_err(|error| {
+                DocumentWriteFailure::unknown(AppError::ExecutionFailed {
+                    message: error.to_string(),
+                })
+            })?
         })
     }
 
@@ -103,20 +136,19 @@ impl EnvironmentLockIo {
         }
     }
 
-    pub async fn replace(
+    pub(crate) async fn writer(
         &self,
         locator: &ResourceLocator,
-        expected: DocumentSnapshot,
-        bytes: Vec<u8>,
-    ) -> Result<DocumentSnapshot, DocumentWriteFailure> {
+    ) -> Result<Box<dyn AtomicDocumentIo>, DocumentWriteFailure> {
         match self {
-            Self::Native => NativeLockDocumentIo.replace(locator, expected, bytes).await,
+            Self::Native => Ok(Box::new(NativeLockDocumentIo::acquire(locator).await?)),
             Self::ActiveWsl { session, workspace } => {
                 require_active_wsl_target(session, locator)
                     .map_err(DocumentWriteFailure::not_published)?;
-                WslAtomicDocumentIo::from_active_session((**session).clone(), workspace.clone())
-                    .replace(locator, expected, bytes)
-                    .await
+                Ok(Box::new(WslAtomicDocumentIo::from_active_session(
+                    (**session).clone(),
+                    workspace.clone(),
+                )))
             }
         }
     }
@@ -137,7 +169,10 @@ impl EnvironmentLockIo {
         bytes: Vec<u8>,
     ) -> Result<(), AppError> {
         let snapshot = self.observe(locator).await?;
-        self.replace(locator, snapshot, bytes)
+        self.writer(locator)
+            .await
+            .map_err(DocumentWriteFailure::into_error)?
+            .replace(locator, snapshot, bytes)
             .await
             .map(|_| ())
             .map_err(DocumentWriteFailure::into_error)
@@ -167,6 +202,64 @@ mod tests {
 
     use super::EnvironmentLockIo;
     use crate::environment::types::{EnvironmentRef, ResourceLocator};
+
+    #[tokio::test]
+    async fn native_lock_io_rejects_publication_after_writer_takeover() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("skills-lock.json");
+        let mutex = temp.path().join("skills-lock.json.lock");
+        std::fs::write(&path, b"before").unwrap();
+        let target = ResourceLocator {
+            environment: EnvironmentRef::Native,
+            native_path: path.to_string_lossy().into_owned(),
+        };
+        let writer = EnvironmentLockIo::Native.writer(&target).await.unwrap();
+        let snapshot = EnvironmentLockIo::Native.observe(&target).await.unwrap();
+        // 模拟读取后发生的回收，原文档还未改变。
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&mutex)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        let successor = environment_engine::lock::Writer::acquire(&path).unwrap();
+        let failure = writer
+            .replace(&target, snapshot, b"after".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.publication,
+            environment_engine::atomic_document::PublicationState::NotPublished
+        );
+        drop(writer);
+        assert_eq!(std::fs::read(path).unwrap(), b"before");
+        successor.check_owner().unwrap();
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_cli_recovery_does_not_block_other_tasks() {
+        let temp = tempdir().unwrap();
+        let target = ResourceLocator {
+            environment: EnvironmentRef::Native,
+            native_path: temp
+                .path()
+                .join("skills-lock.json")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let writer = EnvironmentLockIo::Native.writer(&target).await.unwrap();
+        let observed = EnvironmentLockIo::Native.observe(&target).await.unwrap();
+        let recovery = temp.path().join("skills-lock.json.lock.recover");
+        std::fs::write(&recovery, b"previous").unwrap();
+        let publish = writer.replace(&target, observed, b"next".to_vec());
+        let release = async {
+            tokio::task::yield_now().await;
+            std::fs::remove_file(recovery).unwrap();
+        };
+        let (result, ()) = tokio::join!(biased; publish,release);
+        result.unwrap();
+    }
 
     #[tokio::test]
     async fn native_lock_io_preserves_a_read_only_file() {

@@ -124,6 +124,11 @@ impl LockTransaction<'_> {
             root_snapshots,
             pending_roots,
         } = self;
+        let writer = repository
+            .io
+            .writer(&target.primary)
+            .await
+            .map_err(DocumentWriteFailure::into_error)?;
         let latest_snapshot = repository.read_document_snapshot(&target).await?;
         let mut latest = latest_snapshot.document;
         for (field, replacement) in pending_roots {
@@ -135,8 +140,7 @@ impl LockTransaction<'_> {
                 replacement,
             )?;
         }
-        repository
-            .io
+        writer
             .replace(
                 &target.primary,
                 latest_snapshot.primary,

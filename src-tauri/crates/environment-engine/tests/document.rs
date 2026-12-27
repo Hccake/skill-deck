@@ -183,3 +183,30 @@ fn conditional_writes_and_removals_reject_an_oversized_current_document() {
     );
     assert_eq!(std::fs::metadata(path).unwrap().len(), 32);
 }
+
+#[test]
+fn agent_history_global_lock_becomes_read_only_while_waiting() {
+    use environment_engine::document::{write_document_atomic, DocumentWriteError};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let doc = temp.path().join(".skill-lock.json");
+    let mutex = temp.path().join(".skill-lock.json.lock");
+    let old = br#"{"version":3,"skills":{}}"#;
+    let rev = write_document_atomic(&doc, None, old, 4096).unwrap();
+    fs::write(&mutex, b"busy").unwrap();
+    let path = doc.clone();
+    let change = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::remove_file(mutex).unwrap();
+    });
+    let result = write_document_atomic(
+        &doc,
+        Some(&rev),
+        br#"{"version":3,"skills":{},"lastSelectedAgents":["codex"]}"#,
+        4096,
+    );
+    change.join().unwrap();
+    assert!(matches!(result, Err(DocumentWriteError::NotWritable)));
+    assert_eq!(fs::read(&doc).unwrap(), old);
+}

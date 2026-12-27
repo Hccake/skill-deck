@@ -78,7 +78,7 @@ Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` �
 
 版本同步的最小检查见[更新参考版本](./skills-cli-reference.md#更新参考版本)。日常回归采用固定记录和本地 Git 仓库。需要验证互操作时，真实 CLI 在隔离的项目和用户目录中运行，独立设置 Git 配置并关闭遥测。
 
-`native_git_reinstall` 核对同源重装和新安装的提交号。Agent 的最近选择资格、读取目录和安装选项分别验证。
+`native_git_reinstall` 核对同源重装和新安装的提交号。`runtime_lock_committer_merges` 检查等待后能否合并其他记录，`native_lock_io_rejects_publication_after_writer_takeover` 检查原文未变但互斥权已转移时是否停止发布。Agent 的最近选择资格、读取目录和安装选项分别验证。
 
 旧格式回归使用 `src-tauri/src/test_support/fixtures/project-lock-v1-installations.json` 中的固定样例，包含专用目录、多个副本和 Eve 子 Agent 安装。样例记录生成版本、来源与方法，普通 Cargo 测试直接写入这些历史文件，不依赖运行旧版 CLI。
 

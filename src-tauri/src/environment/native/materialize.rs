@@ -1419,7 +1419,7 @@ mod tests {
                 "unconfirmed-lock",
                 recovery.clone(),
             ),
-            crate::runtime::plan_runner::RuntimeLockCommitter::with_io(Arc::new(
+            crate::storage::lock_plan::LockPlanCommitter::new(Arc::new(
                 PublishedUnconfirmedDocumentIo,
             )),
         );

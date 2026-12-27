@@ -79,7 +79,7 @@ impl std::error::Error for AtomicWriteError {
 }
 
 #[derive(Clone, Copy)]
-enum Expectation<'a> {
+pub(crate) enum Expectation<'a> {
     Any,
     Snapshot(Option<&'a [u8]>),
 }
@@ -172,11 +172,11 @@ pub fn remove_if_unchanged(path: &Path, expected: Option<&[u8]>) -> Result<(), A
     })
 }
 
-fn replace_with_hook(
+pub(crate) fn replace_with_hook<G>(
     path: &Path,
     expected: Expectation<'_>,
     bytes: &[u8],
-    mut hook: impl FnMut(WritePhase) -> io::Result<()>,
+    mut hook: impl FnMut(WritePhase) -> io::Result<G>,
 ) -> Result<(), AtomicWriteError> {
     let before = |phase, error| AtomicWriteError::io(phase, PublicationState::NotPublished, error);
     let parent = path
@@ -206,7 +206,9 @@ fn replace_with_hook(
         .map_err(|error| before(WritePhase::Writing, error))?;
     // Closing before rename also works on platforms with restrictive sharing.
     drop(temporary.file.take());
-    hook(WritePhase::BeforePublish).map_err(|error| before(WritePhase::BeforePublish, error))?;
+    // 获取保护可能需要等待，必须在等待结束后再核对原文。
+    let guard = hook(WritePhase::BeforePublish)
+        .map_err(|error| before(WritePhase::BeforePublish, error))?;
     check_expected(path, expected)?;
     let temporary_path = temporary
         .path
@@ -222,8 +224,9 @@ fn replace_with_hook(
         )
     })?;
     temporary.path = None;
+    drop(guard);
     hook(WritePhase::Confirming)
-        .and_then(|()| sync_directory(parent))
+        .and_then(|_| sync_directory(parent))
         .map_err(|error| {
             AtomicWriteError::io(
                 WritePhase::Confirming,

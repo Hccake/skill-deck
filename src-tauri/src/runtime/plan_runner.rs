@@ -8,7 +8,7 @@ use crate::application::mutation::executor::{MutationFuture, MutationPlanExecuto
 use crate::application::mutation::plan::{MutationPlan, RuntimeRevisions};
 use crate::application::mutation::result::{ErrorReport, MutationUnitResult, MutationUnitStatus};
 use crate::core::mutation::CancellationSignal;
-use crate::environment::lock_io::{require_native_lock_target, NativeLockDocumentIo};
+use crate::environment::lock_io::NativeLockDocumentIo;
 use crate::environment::native::materialize::{
     NativePreparedEntryExecutor, NativePreparedUnitExecutor,
 };
@@ -22,38 +22,31 @@ use crate::environment::wsl::operations::materialize::WslPreparedUnitExecutor;
 use crate::environment::wsl::WslRuntime;
 use crate::error::AppError;
 use crate::runtime::recovery::{RuntimeRecoveryGraph, RuntimeRecoveryService};
-use crate::storage::atomic_document::{AtomicDocumentIo, DocumentWriteFailure};
+#[cfg(test)]
+use crate::storage::atomic_document::AtomicDocumentIo;
+use crate::storage::atomic_document::DocumentWriteFailure;
 use crate::storage::lock_plan::{LockCommitReceipt, LockPlanCommitter, PreparedLockMutation};
 
-pub struct RuntimeLockCommitter<I = NativeLockDocumentIo> {
-    io: Arc<I>,
-}
-
-impl Default for RuntimeLockCommitter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Default)]
+pub struct RuntimeLockCommitter;
 
 impl RuntimeLockCommitter {
     pub fn new() -> Self {
-        Self {
-            io: Arc::new(NativeLockDocumentIo),
-        }
+        Self
     }
 }
 
-impl<I> RuntimeLockCommitter<I> {
-    #[cfg(test)]
-    pub(crate) fn with_io(io: Arc<I>) -> Self {
-        Self { io }
+#[cfg(test)]
+impl<I: AtomicDocumentIo> PreparedLockCommitter for LockPlanCommitter<I> {
+    fn commit<'a>(
+        &'a self,
+        mutation: &'a PreparedLockMutation,
+    ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
+        Box::pin(async move { self.commit(mutation.clone()).await })
     }
 }
 
-impl<I> PreparedLockCommitter for RuntimeLockCommitter<I>
-where
-    I: AtomicDocumentIo,
-{
+impl PreparedLockCommitter for RuntimeLockCommitter {
     fn commit<'a>(
         &'a self,
         mutation: &'a PreparedLockMutation,
@@ -64,8 +57,8 @@ where
                     AppError::StaleEnvironment,
                 ));
             }
-            require_native_lock_target(&mutation.target)?;
-            LockPlanCommitter::new(Arc::clone(&self.io))
+            let io = NativeLockDocumentIo::acquire(&mutation.target).await?;
+            LockPlanCommitter::new(Arc::new(io))
                 .commit(mutation.clone())
                 .await
         })
@@ -738,11 +731,15 @@ mod tests {
             ),
         };
         let io = LinkAfterRead {
-            inner: RuntimeLockCommitter::new().io,
+            inner: Arc::new(
+                NativeLockDocumentIo::acquire(&mutation.target)
+                    .await
+                    .unwrap(),
+            ),
             external: external.clone(),
         };
-        assert!(RuntimeLockCommitter::with_io(Arc::new(io))
-            .commit(&mutation)
+        assert!(LockPlanCommitter::new(Arc::new(io))
+            .commit(mutation)
             .await
             .is_err());
         assert_eq!(fs::read_link(path).unwrap(), external);
@@ -787,7 +784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_lock_committer_routes_native_documents_through_atomic_lock_io() {
+    async fn runtime_lock_committer_merges_cli_writes_after_waiting_for_the_writer() {
         let temp = tempdir().unwrap();
         let target = ResourceLocator {
             environment: EnvironmentRef::Native,
@@ -814,10 +811,27 @@ mod tests {
         };
         let committer = RuntimeLockCommitter::new();
 
-        committer.commit(&mutation).await.unwrap();
+        let mutex = temp.path().join("skills-lock.json.lock");
+        fs::write(&mutex, b"cli:writing").unwrap();
+        let mut pending = committer.commit(&mutation);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(75), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(!std::path::Path::new(&target.native_path).exists());
+        fs::write(
+            &target.native_path,
+            br#"{"version":2,"skills":{"other":{"source":"cli"}}}"#,
+        )
+        .unwrap();
+        fs::remove_file(&mutex).unwrap();
+        pending.await.unwrap();
+        assert!(!mutex.exists());
 
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(target.native_path).unwrap()).unwrap();
         assert_eq!(written["skills"]["demo"]["computedHash"], "computed");
+        assert_eq!(written["skills"]["other"]["source"], "cli");
     }
 }
