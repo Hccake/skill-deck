@@ -14,6 +14,18 @@ impl TryFrom<&str> for SkillDirectoryName {
 }
 
 impl SkillDirectoryName {
+    /// 清单里的两个原名只有在新旧规则下都无法区分时才是重复记录。
+    /// 新增成员及写入目标仍按当前目录名判定冲突。
+    pub(crate) fn catalog_key(name: &str) -> Result<(Self, Option<String>), AppError> {
+        let current = Self::try_from(name)?;
+        let old = if name.is_ascii() {
+            None
+        } else {
+            Self::old_spelling(name, current.as_ref())
+        };
+        Ok((current, old))
+    }
+
     fn old_spelling(name: &str, current: &str) -> Option<String> {
         let old = environment_engine::directory::legacy_directory_name(name);
         (old != current).then_some(old)

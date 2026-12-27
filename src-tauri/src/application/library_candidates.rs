@@ -125,17 +125,21 @@ impl LibraryCatalogMemberIndex {
         let mut all_by_identity = BTreeMap::new();
         for library in &catalog.libraries {
             library_ids.insert(library.id.clone());
-            let mut members_in_library = BTreeMap::<SkillDirectoryName, String>::new();
-            for member in &library.skills {
-                let directory_name =
-                    SkillDirectoryName::try_from(member.name.as_str()).map_err(|_| {
-                        LibraryCandidateError::InvalidCatalogMemberName {
-                            library_id: library.id.clone(),
-                            member_name: member.name.clone(),
-                        }
+            let mut members_in_library = BTreeMap::new();
+            let members = library.skills.iter().map(|member| (member, true)).chain(
+                library
+                    .retired_skills
+                    .iter()
+                    .map(|retired| (&retired.member, false)),
+            );
+            for (member, active) in members {
+                let (directory_name, legacy) = SkillDirectoryName::catalog_key(&member.name)
+                    .map_err(|_| LibraryCandidateError::InvalidCatalogMemberName {
+                        library_id: library.id.clone(),
+                        member_name: member.name.clone(),
                     })?;
                 if let Some(first_member_name) =
-                    members_in_library.insert(directory_name.clone(), member.name.clone())
+                    members_in_library.insert((directory_name.clone(), legacy), member.name.clone())
                 {
                     return Err(LibraryCandidateError::DuplicateCatalogMemberDirectory {
                         library_id: library.id.clone(),
@@ -148,36 +152,12 @@ impl LibraryCatalogMemberIndex {
                     member_name: member.name.clone(),
                 };
                 all_by_identity.insert(identity.clone(), directory_name.clone());
-                active_by_directory_name
-                    .entry(directory_name)
-                    .or_default()
-                    .push(identity);
-            }
-            for retired in &library.retired_skills {
-                let member = &retired.member;
-                let directory_name =
-                    SkillDirectoryName::try_from(member.name.as_str()).map_err(|_| {
-                        LibraryCandidateError::InvalidCatalogMemberName {
-                            library_id: library.id.clone(),
-                            member_name: member.name.clone(),
-                        }
-                    })?;
-                if let Some(first_member_name) =
-                    members_in_library.insert(directory_name.clone(), member.name.clone())
-                {
-                    return Err(LibraryCandidateError::DuplicateCatalogMemberDirectory {
-                        library_id: library.id.clone(),
-                        first_member_name,
-                        duplicate_member_name: member.name.clone(),
-                    });
+                if active {
+                    active_by_directory_name
+                        .entry(directory_name)
+                        .or_default()
+                        .push(identity);
                 }
-                all_by_identity.insert(
-                    LibraryMemberIdentity {
-                        library_id: library.id.clone(),
-                        member_name: member.name.clone(),
-                    },
-                    directory_name,
-                );
             }
         }
         Ok(Self {
@@ -215,9 +195,9 @@ impl LibraryCatalogMemberIndex {
                 });
             }
             for (directory_name, members) in &self.active_by_directory_name {
-                if let Some(member) = members
+                for member in members
                     .iter()
-                    .find(|member| &member.library_id == library_id)
+                    .filter(|member| &member.library_id == library_id)
                 {
                     grouped
                         .entry(directory_name.clone())
@@ -537,6 +517,7 @@ impl ResolvedLibraryCandidateIndex {
         let members = index.known_members_for(skills);
         let mut roots = BTreeMap::new();
         let mut destinations = Vec::with_capacity(members.len());
+        let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
         for member in &members {
             let root = match roots.get(&member.library_id) {
                 Some(root) => root,
@@ -549,9 +530,15 @@ impl ResolvedLibraryCandidateIndex {
                 }
             };
             let name = SkillDirectoryName::try_from(member.member_name.as_str())?;
+            legacy.add(
+                destinations.len(),
+                root,
+                &member.member_name,
+                crate::application::skill_paths::LegacyOwner::Document,
+            );
             destinations.push(root.join_child(name.as_ref()));
         }
-        let resolved = if destinations.is_empty() {
+        let mut resolved = if destinations.is_empty() {
             Vec::new()
         } else {
             targets
@@ -561,6 +548,7 @@ impl ResolvedLibraryCandidateIndex {
         if resolved.len() != members.len() {
             return Err(AppError::StaleTarget);
         }
+        legacy.select(targets, &mut resolved, None).await?;
         let members_by_skill = index
             .recognized_members(&members)
             .map_err(candidate_configuration_error)?;
@@ -619,14 +607,27 @@ impl ResolvedLibraryCandidateIndex {
     ) -> Result<Self, AppError> {
         let members = members.iter().cloned().collect::<BTreeSet<_>>();
         let mut unresolved = Vec::with_capacity(members.len());
+        let mut owners = BTreeMap::new();
         for member in &members {
+            // 同一个库的历史成员可以分别读取，但不能任选一个应用到共用的新目录。
+            let directory = SkillDirectoryName::try_from(member.member_name.as_str())?;
+            if let Some(other) =
+                owners.insert((&member.library_id, directory.clone()), &member.member_name)
+            {
+                return Err(AppError::SkillDirectoryConflict {
+                    skill_name: member.member_name.clone(),
+                    other_name: other.clone(),
+                    directory: directory.as_ref().to_owned(),
+                    existing: true,
+                });
+            }
             unresolved.push(
                 repository
                     .library_skill_locator(context, &member.library_id, &member.member_name)
                     .await?,
             );
         }
-        let resolved = if unresolved.is_empty() {
+        let mut resolved = if unresolved.is_empty() {
             Vec::new()
         } else {
             targets.resolve(context, &unresolved, None).await?
@@ -634,6 +635,11 @@ impl ResolvedLibraryCandidateIndex {
         if resolved.len() != members.len() {
             return Err(AppError::StaleTarget);
         }
+        let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
+        for (index, (member, destination)) in members.iter().zip(&unresolved).enumerate() {
+            legacy.add_member(index, destination, &member.member_name)?;
+        }
+        legacy.select(targets, &mut resolved, None).await?;
         let members_by_skill = members.iter().try_fold(
             BTreeMap::<SkillDirectoryName, Vec<LibraryCatalogMember>>::new(),
             |mut grouped, member| {

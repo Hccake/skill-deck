@@ -99,14 +99,41 @@ impl RuntimeSkillLibraryRepository {
             .join("skills")
     }
 
-    fn native_skill_path(
+    /// 库目录按成员原名寻址。历史目录需要核对正文，避免更新或清理时误操作其他成员。
+    async fn member_directory(
         &self,
+        environment: &EnvironmentRef,
         library_id: &LibraryId,
         skill_name: &str,
-    ) -> Result<PathBuf, AppError> {
-        Ok(self
-            .native_skill_root(library_id)
-            .join(InstalledSkillResolver::install_dir_name(skill_name)?))
+    ) -> Result<String, AppError> {
+        validate_storage_component(library_id.as_str())?;
+        let suggested = InstalledSkillResolver::install_dir_name(skill_name)?;
+        if InstalledSkillResolver::legacy_directory(skill_name).is_none() {
+            return Ok(suggested);
+        }
+        let root = self.resolve_collection(environment, library_id).await?.root;
+        let targets =
+            crate::environment::planning::RuntimeTargetFactResolver::new(self.wsl.clone());
+        let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
+        legacy.add(
+            0,
+            &root,
+            skill_name,
+            crate::application::skill_paths::LegacyOwner::Document,
+        );
+        let mut facts = crate::environment::planning::TargetFactResolver::resolve_environment(
+            &targets,
+            environment,
+            &[root.join_child(&suggested)],
+            None,
+        )
+        .await?;
+        legacy.select(&targets, &mut facts, None).await?;
+        Ok(facts
+            .first()
+            .ok_or(AppError::StaleTarget)?
+            .directory_component()?
+            .to_owned())
     }
 
     fn native_application(&self, context: &SkillLocationRef) -> Result<ResourceLocator, AppError> {
@@ -294,13 +321,22 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
     ) -> LibraryFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
             let _io = self.io.acquire(&request.environment).await;
+            let directory = self
+                .member_directory(
+                    &request.environment,
+                    &request.library_id,
+                    &request.skill_name,
+                )
+                .await?;
             if matches!(request.environment, EnvironmentRef::Native) {
                 let root = self.native_root.clone();
-                return tokio::task::spawn_blocking(move || commit_native_member(&root, request))
-                    .await
-                    .map_err(|error| AppError::ExecutionFailed {
-                        message: format!("Skill Library commit task failed: {error}"),
-                    })?;
+                return tokio::task::spawn_blocking(move || {
+                    commit_native_member(&root, request, &directory)
+                })
+                .await
+                .map_err(|error| AppError::ExecutionFailed {
+                    message: format!("Skill Library commit task failed: {error}"),
+                })?;
             }
             let EnvironmentRef::Wsl { distro_name } = &request.environment else {
                 return Err(AppError::StaleEnvironment);
@@ -311,7 +347,8 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                 .with_session(&distro_name, move |session| {
                     let request = request.clone();
                     let workspace = workspace.clone();
-                    async move { commit_wsl_member(&session, &workspace, request).await }
+                    let directory = directory.clone();
+                    async move { commit_wsl_member(&session, &workspace, request, directory).await }
                 })
                 .await
         })
@@ -323,14 +360,23 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
     ) -> LibraryFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
             let _io = self.io.acquire(&request.environment).await;
+            let directory = self
+                .member_directory(
+                    &request.environment,
+                    &request.library_id,
+                    &request.skill_name,
+                )
+                .await?;
             match &request.environment {
                 EnvironmentRef::Native => {
                     let root = self.native_root.clone();
-                    tokio::task::spawn_blocking(move || purge_native_retired(&root, request))
-                        .await
-                        .map_err(|error| AppError::ExecutionFailed {
-                            message: format!("retired Library member purge task failed: {error}"),
-                        })?
+                    tokio::task::spawn_blocking(move || {
+                        purge_native_retired(&root, request, &directory)
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: format!("retired Library member purge task failed: {error}"),
+                    })?
                 }
                 EnvironmentRef::Wsl { distro_name } => {
                     let distro_name = distro_name.clone();
@@ -339,7 +385,10 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                         .with_session(&distro_name, move |session| {
                             let workspace = workspace.clone();
                             let request = request.clone();
-                            async move { purge_wsl_retired(&session, &workspace, request).await }
+                            let directory = directory.clone();
+                            async move {
+                                purge_wsl_retired(&session, &workspace, request, directory).await
+                            }
                         })
                         .await
                 }
@@ -391,11 +440,12 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
     ) -> LibraryFuture<'a, Result<String, AppError>> {
         Box::pin(async move {
             let _io = self.io.acquire(environment).await;
-            validate_storage_component(library_id.as_str())?;
-            let install_dir_name = InstalledSkillResolver::install_dir_name(skill_name)?;
+            let directory = self
+                .member_directory(environment, library_id, skill_name)
+                .await?;
             match environment {
                 EnvironmentRef::Native => {
-                    let path = self.native_skill_path(library_id, skill_name)?;
+                    let path = self.native_skill_root(library_id).join(directory);
                     tokio::task::spawn_blocking(move || {
                         crate::core::skill::read_skill_content(&path.to_string_lossy())
                     })
@@ -405,28 +455,16 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                     })?
                 }
                 EnvironmentRef::Wsl { distro_name } => {
-                    let distro_name = distro_name.clone();
-                    let library_id = library_id.as_str().to_string();
-                    let skill_name = install_dir_name;
                     let path = self
-                        .wsl
-                        .with_session_read_retry(&distro_name, move |session| {
-                            let library_id = library_id.clone();
-                            let skill_name = skill_name.clone();
-                            async move {
-                                Ok(format!(
-                                    "{}/.skill-deck/skill-libraries/libraries/{}/skills/{}",
-                                    session.home.trim_end_matches('/'),
-                                    library_id,
-                                    skill_name
-                                ))
-                            }
-                        })
-                        .await?;
-                    let workspace = self.wsl.workspace(&distro_name)?;
+                        .resolve_collection(environment, library_id)
+                        .await?
+                        .root
+                        .join_child(&directory);
+                    let workspace = self.wsl.workspace(distro_name)?;
                     let markdown =
                         crate::environment::wsl::operations::skill_content::read_skill_markdown(
-                            &workspace, &path,
+                            &workspace,
+                            &path.native_path,
                         )
                         .await?;
                     Ok(crate::core::skill::skill_content_from_markdown(&markdown))
@@ -726,40 +764,11 @@ impl LibraryApplicationResources for RuntimeSkillLibraryRepository {
     ) -> LibraryApplicationFuture<'a, Result<ResourceLocator, AppError>> {
         Box::pin(async move {
             validate_storage_component(library_id.as_str())?;
-            let install_dir_name = InstalledSkillResolver::install_dir_name(skill_name)?;
-            match &context.environment {
-                EnvironmentRef::Native => Ok(ResourceLocator {
-                    environment: EnvironmentRef::Native,
-                    native_path: self
-                        .native_skill_path(library_id, skill_name)?
-                        .to_string_lossy()
-                        .into_owned(),
-                }),
-                EnvironmentRef::Wsl { distro_name } => {
-                    let distro_name = distro_name.clone();
-                    let library_id = library_id.as_str().to_string();
-                    let skill_name = install_dir_name;
-                    self.wsl
-                        .with_session_read_retry(&distro_name, move |session| {
-                            let library_id = library_id.clone();
-                            let skill_name = skill_name.clone();
-                            async move {
-                                Ok(ResourceLocator {
-                                    environment: EnvironmentRef::Wsl {
-                                        distro_name: session.distro_name,
-                                    },
-                                    native_path: format!(
-                                        "{}/.skill-deck/skill-libraries/libraries/{}/skills/{}",
-                                        session.home.trim_end_matches('/'),
-                                        library_id,
-                                        skill_name
-                                    ),
-                                })
-                            }
-                        })
-                        .await
-                }
-            }
+            let directory = InstalledSkillResolver::install_dir_name(skill_name)?;
+            let collection = self
+                .resolve_collection(&context.environment, library_id)
+                .await?;
+            Ok(collection.root.join_child(&directory))
         })
     }
 
@@ -1030,6 +1039,7 @@ fn retired_member<'a>(
 fn purge_native_retired(
     root: &Path,
     request: PurgeRetiredLibraryMemberRequest,
+    directory: &str,
 ) -> Result<(), AppError> {
     let original_bytes = fs::read(root.join("catalog.json"))?;
     let original_hash = bytes_sha256(&original_bytes);
@@ -1043,9 +1053,7 @@ fn purge_native_retired(
         .join("libraries")
         .join(request.library_id.as_str())
         .join("skills")
-        .join(InstalledSkillResolver::install_dir_name(
-            &request.skill_name,
-        )?);
+        .join(directory);
     let locator = ResourceLocator {
         environment: EnvironmentRef::Native,
         native_path: destination.to_string_lossy().into_owned(),
@@ -1100,6 +1108,7 @@ async fn purge_wsl_retired(
     session: &crate::environment::wsl::WslSession,
     workspace: &crate::environment::wsl::WslWorkspace,
     request: PurgeRetiredLibraryMemberRequest,
+    install_dir_name: String,
 ) -> Result<(), AppError> {
     let snapshot = workspace.read_library_catalog_once().await?;
     if snapshot.generation != session.runtime_generation {
@@ -1121,7 +1130,7 @@ async fn purge_wsl_retired(
         "{}/.skill-deck/skill-libraries/libraries/{}/skills/{}",
         session.home.trim_end_matches('/'),
         request.library_id.as_str(),
-        InstalledSkillResolver::install_dir_name(&request.skill_name)?,
+        install_dir_name,
     );
     let target = crate::environment::planning::resolve_wsl_targets(
         session,
@@ -1179,7 +1188,7 @@ async fn purge_wsl_retired(
         };
         environment_protocol::LibraryOperationAction::CommitMember {
             library_id: request.library_id.as_str().to_string(),
-            skill_name: InstalledSkillResolver::install_dir_name(&request.skill_name)?,
+            skill_name: install_dir_name,
             expected_anchor_device,
             expected_anchor_inode,
             expected_fingerprint: target.fingerprint.0,
@@ -1206,9 +1215,9 @@ async fn commit_wsl_member(
     session: &crate::environment::wsl::WslSession,
     workspace: &crate::environment::wsl::WslWorkspace,
     request: CommitLibraryMemberRequest,
+    install_dir_name: String,
 ) -> Result<(), AppError> {
     validate_storage_component(request.library_id.as_str())?;
-    let install_dir_name = InstalledSkillResolver::install_dir_name(&request.skill_name)?;
     let destination = format!(
         "{}/.skill-deck/skill-libraries/libraries/{}/skills/{}",
         session.home.trim_end_matches('/'),
@@ -1390,7 +1399,11 @@ async fn commit_wsl_member(
     result
 }
 
-fn commit_native_member(root: &Path, request: CommitLibraryMemberRequest) -> Result<(), AppError> {
+fn commit_native_member(
+    root: &Path,
+    request: CommitLibraryMemberRequest,
+    directory: &str,
+) -> Result<(), AppError> {
     let current_catalog_bytes = match fs::read(root.join("catalog.json")) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1416,9 +1429,7 @@ fn commit_native_member(root: &Path, request: CommitLibraryMemberRequest) -> Res
         .join("libraries")
         .join(request.library_id.as_str())
         .join("skills")
-        .join(InstalledSkillResolver::install_dir_name(
-            &request.skill_name,
-        )?);
+        .join(directory);
     let locator = ResourceLocator {
         environment: EnvironmentRef::Native,
         native_path: destination.to_string_lossy().into_owned(),
@@ -2526,6 +2537,15 @@ mod tests {
 
     #[tokio::test]
     async fn native_conditional_commit_upserts_and_retires_one_complete_member() {
+        assert_native_member_lifecycle("demo", false).await;
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_library_reuses_and_retires_a_legacy_member() {
+        assert_native_member_lifecycle("代码审查", true).await;
+    }
+
+    async fn assert_native_member_lifecycle(name: &str, legacy: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("libraries");
         let repository = Arc::new(RuntimeSkillLibraryRepository::new(
@@ -2542,7 +2562,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(
             source.join("SKILL.md"),
-            b"---\nname: demo\ndescription: Demo\n---\nbody\n",
+            format!("---\nname: {name}\ndescription: Demo\n---\nbody\n"),
         )
         .unwrap();
         let manifest_hash = crate::environment::native::content_manifest::read_directory(&source)
@@ -2556,12 +2576,12 @@ mod tests {
             .commit_member(CommitLibraryMemberRequest {
                 environment: EnvironmentRef::Native,
                 library_id: library_id.clone(),
-                skill_name: "demo".to_string(),
-                expected: native_member_expectation(repository.as_ref(), &library_id, "demo").await,
+                skill_name: name.to_string(),
+                expected: native_member_expectation(repository.as_ref(), &library_id, name).await,
                 mutation: LibraryMemberMutation::Upsert {
                     content: Box::new(payload),
                     record: Box::new(crate::application::skill_libraries::LibrarySkillRecord {
-                        name: "demo".to_string(),
+                        name: name.to_string(),
                         description: "Demo".to_string(),
                         source_record: serde_json::json!({
                             "sourceType": "local",
@@ -2586,7 +2606,20 @@ mod tests {
         let destination = root
             .join("libraries")
             .join(library_id.as_str())
-            .join("skills/demo");
+            .join("skills")
+            .join(name);
+        let destination = if legacy {
+            let original = destination.with_file_name("unnamed-skill");
+            fs::rename(&destination, &original).unwrap();
+            let content = repository
+                .read_skill_content(&EnvironmentRef::Native, &library_id, name)
+                .await
+                .unwrap();
+            assert!(content.contains("body"));
+            original
+        } else {
+            destination
+        };
         assert!(destination.join("SKILL.md").is_file());
         assert_eq!(
             repository
@@ -2603,8 +2636,8 @@ mod tests {
             .commit_member(CommitLibraryMemberRequest {
                 environment: EnvironmentRef::Native,
                 library_id: library_id.clone(),
-                skill_name: "demo".to_string(),
-                expected: native_member_expectation(repository.as_ref(), &library_id, "demo").await,
+                skill_name: name.to_string(),
+                expected: native_member_expectation(repository.as_ref(), &library_id, name).await,
                 mutation: LibraryMemberMutation::Retire {
                     retirement_id: crate::application::skill_libraries::RetirementId::parse(
                         "retirement-1",
@@ -2623,7 +2656,7 @@ mod tests {
             .purge_retired(PurgeRetiredLibraryMemberRequest {
                 environment: EnvironmentRef::Native,
                 library_id: library_id.clone(),
-                skill_name: "demo".to_string(),
+                skill_name: name.to_string(),
                 retirement_id: crate::application::skill_libraries::RetirementId::parse(
                     "retirement-1",
                 ),

@@ -8,7 +8,9 @@ use specta::Type;
 use crate::application::collection_records::{
     CollectionRecordReader, DocumentRevision, LibraryCatalogRecordReader, SourceRecordRevision,
 };
+#[cfg(test)]
 use crate::application::installed_skill_resolver::InstalledSkillResolver;
+use crate::application::installed_skill_resolver::SkillDirectoryName;
 use crate::application::library_membership::LibraryMembershipOutcome;
 use crate::application::library_membership::LibraryMembershipPreview;
 use crate::application::mutation::plan::stable_digest;
@@ -963,14 +965,7 @@ impl SkillLibraryModule {
                     .is_some_and(|record| record.projection.metadata().is_some());
                 let reactivating = retired
                     .get(change.skill_name.as_str())
-                    .is_some_and(|member| {
-                        change.canonical_target.target.entry_kind == TargetEntryKind::Directory
-                            && change
-                                .canonical_target
-                                .content_revision
-                                .manifest_hash()
-                                .is_some_and(|hash| hash.as_str() == member.content_manifest_hash)
-                    });
+                    .is_some_and(|member| matches_retired_member(&change.canonical_target, member));
                 if existing_record
                     || (change.canonical_target.target.entry_kind != TargetEntryKind::Missing
                         && !reactivating)
@@ -1337,22 +1332,14 @@ impl SkillLibraryModule {
         ))?;
         let catalog = self.repository.load(environment).await?;
         validate_catalog(&catalog)?;
-        if !catalog
-            .libraries
-            .iter()
-            .any(|library| library.id == *library_id)
-        {
-            return Err(AppError::PathNotFound {
-                path: library_id.as_str().to_string(),
-            });
-        }
-        let mut record_names = catalog
+        let library = catalog
             .libraries
             .iter()
             .find(|library| library.id == *library_id)
             .ok_or_else(|| AppError::PathNotFound {
                 path: library_id.as_str().to_string(),
-            })?
+            })?;
+        let mut record_names = library
             .skills
             .iter()
             .map(|record| record.name.clone())
@@ -1367,27 +1354,21 @@ impl SkillLibraryModule {
             .ok_or(AppError::StaleTarget)?
             .source_record_revision
             .clone();
-        let current_skill = skill_name.to_string();
-        let mut requests = vec![SkillTargetRequest {
-            skill_name: current_skill.clone(),
-        }];
-        requests.extend(
-            records
-                .records
-                .iter()
-                .filter(|record| record.skill_name != skill_name)
-                .map(|record| SkillTargetRequest {
-                    skill_name: record.skill_name.clone(),
-                }),
-        );
-        let resolved =
-            SkillPathObserver::resolve_skill_targets(targets, &collection, requests, None)
-                .await?
-                .into_iter()
-                .find(|resolved| resolved.skill_name == current_skill)
-                .ok_or(AppError::StaleTarget)?;
+        let resolved = SkillPathObserver::resolve_install_targets(
+            targets,
+            &collection,
+            vec![skill_name.to_string()],
+            records.records.into_iter().map(|record| record.skill_name),
+            None,
+        )
+        .await?
+        .pop()
+        .ok_or(AppError::StaleTarget)?;
+        let reactivating = library.retired_skills.iter().any(|retired| {
+            retired.member.name == skill_name && matches_retired_member(&resolved, &retired.member)
+        });
         if resolved.install_dir_name != install_dir_name
-            || resolved.target.entry_kind != TargetEntryKind::Missing
+            || (resolved.target.entry_kind != TargetEntryKind::Missing && !reactivating)
         {
             return Err(AppError::StaleTarget);
         }
@@ -1403,6 +1384,14 @@ impl SkillLibraryModule {
             },
         })
     }
+}
+
+fn matches_retired_member(target: &ResolvedSkillTarget, member: &LibrarySkillRecord) -> bool {
+    target.target.entry_kind == TargetEntryKind::Directory
+        && target
+            .content_revision
+            .manifest_hash()
+            .is_some_and(|hash| hash.as_str() == member.content_manifest_hash)
 }
 
 fn payload_frontmatter(
@@ -1920,14 +1909,14 @@ pub(crate) fn validate_catalog(catalog: &LibraryCatalog) -> Result<(), AppError>
         }
         let mut member_directories = std::collections::BTreeSet::new();
         for member in &library.skills {
-            let directory = InstalledSkillResolver::install_dir_name(&member.name)
+            let directory = SkillDirectoryName::catalog_key(&member.name)
                 .map_err(|_| invalid("invalid active Skill Library member name"))?;
             if !member_directories.insert(directory) || member.content_manifest_hash.is_empty() {
                 return Err(invalid("duplicate active Skill Library member directory"));
             }
         }
         for retired in &library.retired_skills {
-            let directory = InstalledSkillResolver::install_dir_name(&retired.member.name)
+            let directory = SkillDirectoryName::catalog_key(&retired.member.name)
                 .map_err(|_| invalid("invalid retired Skill Library member name"))?;
             if retired.retirement_id.as_str().is_empty()
                 || retired.retired_at.is_empty()
@@ -2411,6 +2400,48 @@ mod tests {
     }
 
     #[test]
+    fn legacy_catalog_keeps_both_spellings_but_blocks_new_conflicting_writes() {
+        use crate::application::library_candidates::LibraryCatalogMemberIndex;
+        use crate::application::library_membership::{apply_membership_change, MembershipChange};
+        let id = LibraryId::parse("library-1");
+        let mut catalog = LibraryCatalog {
+            schema_version: LIBRARY_SCHEMA_VERSION,
+            libraries: vec![SkillLibraryRecord {
+                id: id.clone(),
+                name: "Library".into(),
+                skills: vec![
+                    test_library_record("é", "first"),
+                    test_library_record("e\u{301}", "second"),
+                ],
+                retired_skills: vec![],
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        };
+        validate_catalog(&catalog).unwrap();
+        let index = LibraryCatalogMemberIndex::build(&catalog).unwrap();
+        let selected = index.members_for(std::slice::from_ref(&id)).unwrap();
+        assert_eq!(selected.values().flatten().count(), 2);
+        let old = serde_json::to_value(&catalog).unwrap();
+        assert!(apply_membership_change(
+            &mut catalog,
+            &id,
+            "É",
+            MembershipChange::Upsert(test_library_record("É", "third"))
+        )
+        .is_err());
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), old);
+        apply_membership_change(
+            &mut catalog,
+            &id,
+            "other",
+            MembershipChange::Upsert(test_library_record("other", "new")),
+        )
+        .unwrap();
+        assert_eq!(catalog.libraries[0].skills.len(), 3);
+    }
+
+    #[test]
     fn catalog_rejects_active_and_retired_directory_collision() {
         let active = test_library_record("CE:Review", "active");
         let retired = test_library_record("ce-review", "retired");
@@ -2822,6 +2853,108 @@ mod tests {
         assert_eq!(response.results[0].error, Some(AppError::StaleTarget));
         assert_eq!(response.results[1].status, LibraryAddSkillStatus::Succeeded);
         assert_eq!(response.library.as_ref().unwrap().skills[0].name, "ready");
+    }
+
+    #[tokio::test]
+    async fn multilingual_library_reactivates_only_the_verified_retired_directory() {
+        let repository = Arc::new(MemoryRepository::default());
+        let module = SkillLibraryModule::new(repository.clone());
+        let environment = EnvironmentRef::Native;
+        let id = module
+            .create(environment.clone(), "Writing".into())
+            .await
+            .unwrap()
+            .libraries[0]
+            .id
+            .clone();
+        let temp = tempfile::tempdir().unwrap();
+        let library_root = temp.path().join("libraries");
+        let root = library_root.join(id.as_str()).join("skills/unnamed-skill");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            "---\nname: 代码审查\ndescription: existing\n---\n",
+        )
+        .unwrap();
+        let key = EnvironmentKey::from_ref(&environment);
+        repository.roots.lock().unwrap().insert(
+            key.clone(),
+            crate::environment::types::ResourceLocator {
+                environment: environment.clone(),
+                native_path: library_root.to_string_lossy().into_owned(),
+            },
+        );
+        let mut member = test_library_record("代码审查", "old");
+        member.content_manifest_hash =
+            crate::environment::native::content_manifest::read_directory(&root)
+                .unwrap()
+                .hash()
+                .as_str()
+                .to_owned();
+        repository
+            .catalogs
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .libraries[0]
+            .retired_skills
+            .push(RetiredLibrarySkillRecord {
+                extra: Default::default(),
+                retirement_id: RetirementId::parse("retired"),
+                member,
+                retired_at: "2026-09-06T00:00:00Z".into(),
+            });
+        let manager = payload_manager();
+        let discovery = manager
+            .discover(environment.clone(), "https://example.com/repo.git")
+            .await
+            .unwrap();
+        let request = PreviewAddLibrarySkillsRequest {
+            environment: environment.clone(),
+            library_id: id.clone(),
+            discovery_session: discovery.clone(),
+            skills: vec![
+                acquired_item(&manager, &discovery, temp.path(), "代码审查").await,
+                acquired_item(&manager, &discovery, temp.path(), "文档生成").await,
+            ],
+        };
+        let targets = crate::environment::planning::RuntimeTargetFactResolver::new(Arc::new(
+            crate::environment::wsl::WslRuntime::default(),
+        ));
+        let preview = module
+            .preview_add_skills(
+                &manager,
+                &targets,
+                request.clone(),
+                membership_preview(&environment, &id),
+            )
+            .await
+            .unwrap();
+        let response = module
+            .execute_add_skills(
+                &manager,
+                &targets,
+                ExecuteAddLibrarySkillsRequest {
+                    request,
+                    expected_token: preview.token,
+                    membership: preview.membership,
+                    acknowledge_redirect: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            response
+                .results
+                .iter()
+                .all(|item| item.status == LibraryAddSkillStatus::Succeeded),
+            "{:?}",
+            response.results
+        );
+        let saved = repository.load(&environment).await.unwrap();
+        assert!(saved.libraries[0].retired_skills.is_empty());
+        assert_eq!(saved.libraries[0].skills.len(), 2);
     }
 
     #[tokio::test]

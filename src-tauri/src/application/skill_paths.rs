@@ -99,6 +99,21 @@ pub(crate) struct LegacySelection {
 }
 
 impl LegacyDirectories {
+    pub(crate) fn add_member(
+        &mut self,
+        index: usize,
+        destination: &ResourceLocator,
+        name: &str,
+    ) -> Result<(), AppError> {
+        if name.is_ascii() {
+            return Ok(());
+        }
+        let root =
+            crate::environment::types::parent_locator(destination).ok_or(AppError::StaleTarget)?;
+        self.add(index, &root, name, LegacyOwner::Document);
+        Ok(())
+    }
+
     pub(crate) fn add(
         &mut self,
         index: usize,

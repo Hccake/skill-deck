@@ -1148,6 +1148,7 @@ where
             .collect::<BTreeSet<_>>();
         let mut prepared_groups = Vec::with_capacity(groups.len());
         let mut destinations = Vec::new();
+        let mut old_directories = crate::application::skill_paths::LegacyDirectories::default();
         for group in groups {
             let current_candidates = candidate_index.candidates_for(&group.current_members)?;
             let target_candidates = candidate_index.candidates_for(&group.target_members)?;
@@ -1210,11 +1211,18 @@ where
                         library_link_target: true,
                     }),
             );
-            destinations.extend(
-                logical_targets
-                    .iter()
-                    .map(|logical| logical.destination.clone()),
-            );
+            let names = group
+                .current_members
+                .iter()
+                .chain(&group.target_members)
+                .map(|member| member.member_name.as_str())
+                .collect::<BTreeSet<_>>();
+            for target in &logical_targets {
+                for name in &names {
+                    old_directories.add_member(destinations.len(), &target.destination, name)?;
+                }
+                destinations.push(target.destination.clone());
+            }
             prepared_groups.push((
                 group,
                 current_candidate_set,
@@ -1223,7 +1231,7 @@ where
                 logical_targets,
             ));
         }
-        let target_facts = if destinations.is_empty() {
+        let mut target_facts = if destinations.is_empty() {
             Vec::new()
         } else {
             self.targets
@@ -1233,6 +1241,9 @@ where
         if target_facts.len() != destinations.len() {
             return Err(AppError::StaleTarget);
         }
+        old_directories
+            .select(&self.targets, &mut target_facts, None)
+            .await?;
         let mut target_facts = target_facts.into_iter();
         let mut units = Vec::new();
         let mut direct_skill_names = BTreeSet::new();

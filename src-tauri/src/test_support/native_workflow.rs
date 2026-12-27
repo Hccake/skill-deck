@@ -4520,6 +4520,44 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_multilingual_legacy_library_preserves_distinct_members_and_project_listing() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let library_id = LibraryId::parse("writing");
+        let mut library = test_library_record(library_id.clone(), "Writing", "old");
+        let records = fixture._root.path().join("library-records");
+        let skills = records.join("libraries/writing/skills");
+        let mut member = library.skills[0].clone();
+        library.skills.clear();
+        for (name, directory) in [("é", "unnamed-skill"), ("e\u{301}", "e")] {
+            write_named_skill(&skills.join(directory), name);
+            member.name = name.into();
+            library.skills.push(member.clone());
+        }
+        let catalog = LibraryCatalog {
+            schema_version: LIBRARY_SCHEMA_VERSION,
+            libraries: vec![library],
+            extra: Default::default(),
+        };
+        let path = records.join("catalog.json");
+        let bytes = serde_json::to_vec(&catalog).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let repository = update_library_repository(fixture._root.path());
+        let module = crate::application::skill_libraries::SkillLibraryModule::new(repository);
+        for name in ["é", "e\u{301}"] {
+            let body = module
+                .read_skill_content(EnvironmentRef::Native, library_id.clone(), name.into())
+                .await
+                .unwrap();
+            assert!(body.contains(&format!("{name} original")));
+        }
+        write_named_skill(&fixture.project_path.join(".agents/skills/other"), "other");
+        let listed = fixture.read_installed(None).await.unwrap();
+        assert_eq!(listed.skills.len(), 1);
+        assert_eq!(listed.skills[0].name, "other");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn native_multilingual_read_counts_only_confirmed_direct_legacy_folders() {
         let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
         let root = &fixture.project_path;
@@ -4533,6 +4571,50 @@ mod update_lifecycle {
         let listed = fixture.read_installed(None).await.unwrap();
         assert!(!listed.direct_names.contains("代码审查"));
         assert!(!listed.direct_names.contains("文档生成"));
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_library_owned_legacy_folder_cannot_claim_a_direct_record() {
+        use crate::application::scope_skill_placements::{
+            observe_recorded_skill_placements, NameCheck,
+        };
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let root = &fixture.project_path;
+        write_named_skill(&root.join(".agents/skills/unnamed-skill"), "代码审查");
+        write_json(
+            &root.join("skills-lock.json"),
+            &json!({"version":2,"skills":{"unnamed-skill":{
+                "source":"owner/other","sourceType":"github","computedHash":""
+            }}}),
+        )
+        .unwrap();
+        let ctx = fixture.context();
+        let facts = ScopePlanningSnapshotSource::snapshot(&fixture.facts, &ctx)
+            .await
+            .unwrap();
+        let catalog = build_agent_selection_catalog(
+            &ctx,
+            &facts.agent_runtime,
+            &facts.eve_targets,
+            &facts.resolved_context.skill_root,
+            &fixture.targets,
+        )
+        .await
+        .unwrap();
+        let observed = observe_recorded_skill_placements(
+            &fixture.targets,
+            &ctx,
+            "代码审查",
+            &facts.lock_document,
+            &catalog,
+            |fact| fact.directory_component().unwrap() == "unnamed-skill",
+            NameCheck::Exact,
+        )
+        .await;
+        assert!(matches!(
+            observed,
+            Err(AppError::SkillDirectoryConflict { .. })
+        ));
     }
 
     #[tokio::test]
