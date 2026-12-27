@@ -10,7 +10,9 @@ use crate::application::install::{
     InstallFuture, InstallPlanner, InstallPreview, InstallPreviewOutcome, InstallRequest,
     InstallSkillPreview,
 };
-use crate::application::installed_skill_resolver::SkillDirectoryName;
+use crate::application::installed_skill_resolver::{
+    InstalledSkillResolver, ResolvedInstalledSkill, SkillDirectoryName,
+};
 #[cfg(test)]
 use crate::application::library_candidates::EmptyLibraryCandidateSource;
 use crate::application::library_candidates::{LibraryCandidateSnapshot, LibraryCandidateSource};
@@ -122,6 +124,7 @@ struct SkillSeed {
     original_payload_index: usize,
     eve_payload_index: Option<usize>,
     placements: Vec<InstallSkillPlacement>,
+    other_legacy_owner: Option<String>,
 }
 
 struct InstallSkillPlacement {
@@ -221,6 +224,7 @@ where
                 original_payload_index,
                 eve_payload_index,
                 placements: Vec::new(),
+                other_legacy_owner: None,
             });
         }
         let prepared_targets = SkillPathObserver::resolve_install_targets(
@@ -244,6 +248,7 @@ where
             .zip(validated_payloads)
             .zip(prepared_targets)
         {
+            seed.other_legacy_owner = target.other_legacy_owner;
             seed.placements.push(InstallSkillPlacement {
                 id: DirectoryPlacementId::Standard,
                 fact: target.target,
@@ -268,22 +273,51 @@ where
 
         let mut option_batches = Vec::with_capacity(seeds.len());
         let mut option_destinations = Vec::new();
-        for install_dir_name in &directory_names {
+        let mut single_files = Vec::new();
+        let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
+        for (name, install_dir_name) in canonical_skills.iter().zip(&directory_names) {
             let options = catalog
                 .options()
                 .map(|option| {
+                    if option.placement.content.uses_eve_payload()
+                        && (selected.contains(&option.public.id)
+                            || option.adapter_target_ids.iter().any(|id| id == "eve:root")
+                            || facts.lock_document.skills().contains_key(name))
+                    {
+                        single_files.extend(
+                            crate::application::scope_skill_placements::eve_single_files(
+                                &option.placement.root,
+                                name,
+                                install_dir_name.as_ref(),
+                            ),
+                        );
+                    }
+                    let owner = crate::application::scope_skill_placements::legacy_owner(
+                        name,
+                        &option.placement.id,
+                        &catalog,
+                        &facts.lock_document,
+                    )?;
+                    legacy.add(
+                        option_destinations.len(),
+                        &option.placement.root,
+                        name,
+                        owner,
+                    );
                     option_destinations
                         .push(option.placement.root.join_child(install_dir_name.as_ref()));
-                    PendingInstallOption {
+                    Ok(PendingInstallOption {
                         id: DirectoryPlacementId::Option(option.public.id.clone()),
                         content: option.placement.content.clone(),
                         direct: selected.contains(&option.public.id),
-                    }
+                    })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>, AppError>>()?;
             option_batches.push(options);
         }
-        let option_facts = if option_destinations.is_empty() {
+        let directory_count = option_destinations.len();
+        option_destinations.extend(single_files);
+        let mut option_facts = if option_destinations.is_empty() {
             Vec::new()
         } else {
             self.targets
@@ -293,6 +327,12 @@ where
         if option_facts.len() != option_destinations.len() {
             return Err(AppError::StaleTarget);
         }
+        for file in option_facts.drain(directory_count..) {
+            crate::application::scope_skill_placements::reject_eve_single_file(&file)?;
+        }
+        let legacy = legacy
+            .select(&self.targets, &mut option_facts, None)
+            .await?;
         let mut option_facts = option_facts.into_iter();
         for (seed, options) in seeds.iter_mut().zip(option_batches) {
             seed.placements.extend(options.into_iter().map(|option| {
@@ -332,20 +372,45 @@ where
         .await?;
         validate_payload_targets(&payloads, &derived_payloads, &seeds).await?;
 
-        let target_facts = seeds
+        let installed = seeds
             .iter()
-            .flat_map(|seed| {
-                seed.placements
-                    .iter()
-                    .map(|placement| placement.fact.clone())
+            .zip(&library_candidate_sets)
+            .map(|(seed, libraries)| {
+                let name = payloads[seed.original_payload_index].name();
+                InstalledSkillResolver::resolve(name, &facts.lock_document)?.at_observed_targets(
+                    &facts.lock_document,
+                    seed.placements.iter().map(|entry| &entry.fact),
+                    seed.other_legacy_owner
+                        .as_ref()
+                        .or_else(|| legacy.other_owners.get(name)),
+                    |fact| {
+                        libraries
+                            .candidates()
+                            .recognized()
+                            .iter()
+                            .any(|candidate| candidate.matches_target(fact))
+                    },
+                )
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, AppError>>()?;
         let candidate_digests = library_candidate_sets
             .iter()
             .map(library_snapshot_digest)
             .collect::<Result<Vec<_>, AppError>>()?;
         let observed_state_digest = stable_digest(&(
-            observed_digest(&target_facts, &facts, &payloads[..original_payload_count])?,
+            facts.lock_document.version()?,
+            installed
+                .iter()
+                .map(|skill| skill.records(&facts.lock_document))
+                .collect::<Vec<_>>(),
+            seeds
+                .iter()
+                .flat_map(|seed| {
+                    seed.placements
+                        .iter()
+                        .map(|entry| (&entry.fact.key, &entry.fact.fingerprint))
+                })
+                .collect::<Vec<_>>(),
             candidate_digests,
         ))?;
         let token = issue_preview_token(PreviewTokenDraft {
@@ -357,7 +422,9 @@ where
         })?;
         let mut preview_skills = Vec::with_capacity(seeds.len());
         let mut units = Vec::with_capacity(seeds.len());
-        for (seed, library_candidates) in seeds.iter().zip(&library_candidate_sets) {
+        for ((seed, library_candidates), installed) in
+            seeds.iter().zip(&library_candidate_sets).zip(installed)
+        {
             let payload = &payloads[seed.original_payload_index];
             let metadata = payload.planning_metadata();
             let direct_facts = seed
@@ -367,11 +434,6 @@ where
                 .map(|placement| placement.fact.clone())
                 .collect::<Vec<_>>();
             let direct_download_conflict = direct_download_conflict(payload, &direct_facts);
-            let installed =
-                crate::application::installed_skill_resolver::InstalledSkillResolver::resolve(
-                    &metadata.skill_name,
-                    &facts.lock_document,
-                )?;
             facts
                 .lock_document
                 .require_content_writable(&installed.lock_key)?;
@@ -436,7 +498,7 @@ where
             let unit = build_unit(
                 request,
                 &facts,
-                payload,
+                (payload, installed),
                 &eve_subagents,
                 entries,
                 install_mode.unwrap_or_else(|| request.agent_selection.requested_mode.clone()),
@@ -647,7 +709,7 @@ async fn validate_payload_targets(
 fn build_unit(
     request: &InstallRequest,
     facts: &ScopePlanningSnapshot,
-    payload: &ValidatedSkillPayload,
+    (payload, installed): (&ValidatedSkillPayload, ResolvedInstalledSkill),
     eve_subagents: &BTreeSet<String>,
     entries: PreparedMutationEntries,
     install_mode: InstallMode,
@@ -656,7 +718,16 @@ fn build_unit(
     let metadata = payload.planning_metadata();
     let lock_mutation = (metadata.source_type != "download"
         || crate::core::download_source::maintenance_url(metadata.source_url.as_deref()).is_some())
-    .then(|| lock_mutation(facts, metadata, eve_subagents, &install_mode, now))
+    .then(|| {
+        lock_mutation(
+            facts,
+            metadata,
+            installed,
+            eve_subagents,
+            &install_mode,
+            now,
+        )
+    })
     .transpose()?;
     if !eve_subagents.is_empty() {
         crate::application::scope_skill_placements::require_eve_installation_record(
@@ -679,14 +750,11 @@ fn build_unit(
 fn lock_mutation(
     facts: &ScopePlanningSnapshot,
     metadata: &crate::application::payload_session::PayloadPlanningMetadata,
+    resolved: ResolvedInstalledSkill,
     eve_subagents: &BTreeSet<String>,
     install_mode: &InstallMode,
     now: String,
 ) -> Result<PreparedLockMutation, AppError> {
-    let resolved = crate::application::installed_skill_resolver::InstalledSkillResolver::resolve(
-        &metadata.skill_name,
-        &facts.lock_document,
-    )?;
     if resolved.install_dir_name != metadata.install_dir_name {
         return Err(AppError::ConfigurationCorrupted {
             message: format!(
@@ -747,32 +815,6 @@ fn lock_mutation(
         root_replacements: BTreeMap::new(),
         expected,
     })
-}
-
-fn observed_digest(
-    target_facts: &[ResolvedTargetFact],
-    facts: &ScopePlanningSnapshot,
-    payloads: &[ValidatedSkillPayload],
-) -> Result<String, AppError> {
-    let lock_entries = payloads
-        .iter()
-        .map(|payload| {
-            let skill_name = &payload.planning_metadata().skill_name;
-            let resolved =
-                crate::application::installed_skill_resolver::InstalledSkillResolver::resolve(
-                    skill_name,
-                    &facts.lock_document,
-                )?;
-            Ok(facts
-                .lock_document
-                .directory_records(&resolved.install_dir_name))
-        })
-        .collect::<Result<Vec<_>, AppError>>()?;
-    let targets = target_facts
-        .iter()
-        .map(|target| (&target.key, &target.fingerprint))
-        .collect::<Vec<_>>();
-    stable_digest(&(facts.lock_document.version()?, targets, lock_entries))
 }
 
 #[cfg(test)]
@@ -1791,6 +1833,7 @@ mod tests {
         let no_targets_mutation = lock_mutation(
             &facts,
             &metadata,
+            InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &no_targets,
             &InstallMode::Symlink,
             "now".to_string(),
@@ -1803,6 +1846,7 @@ mod tests {
         let root_only_mutation = lock_mutation(
             &facts,
             &metadata,
+            InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &root_only,
             &InstallMode::Symlink,
             "now".to_string(),
@@ -1815,6 +1859,7 @@ mod tests {
         let named_and_root_mutation = lock_mutation(
             &facts,
             &metadata,
+            InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &named_and_root,
             &InstallMode::Symlink,
             "now".to_string(),
@@ -2014,6 +2059,7 @@ mod tests {
         let global = lock_mutation(
             &facts,
             &metadata,
+            InstalledSkillResolver::resolve(&metadata.skill_name, &facts.lock_document).unwrap(),
             &eve_subagents,
             &InstallMode::Symlink,
             "now".to_string(),
@@ -2034,6 +2080,8 @@ mod tests {
         let project = lock_mutation(
             &project_facts,
             &metadata,
+            InstalledSkillResolver::resolve(&metadata.skill_name, &project_facts.lock_document)
+                .unwrap(),
             &eve_subagents,
             &InstallMode::Symlink,
             "now".to_string(),

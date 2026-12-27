@@ -2752,6 +2752,17 @@ mod update_lifecycle {
         }
 
         async fn install_names(&self, reference: &str, names: &[&str], together: bool) {
+            self.try_install_names(reference, names, together)
+                .await
+                .expect("install lifecycle skills");
+        }
+
+        async fn try_install_names(
+            &self,
+            reference: &str,
+            names: &[&str],
+            together: bool,
+        ) -> Result<(), AppError> {
             let clones_before = self.clone_count();
             let discovery = SourceDiscoveryService::with_git_transport(
                 self.payloads.clone(),
@@ -2830,10 +2841,7 @@ mod update_lifecycle {
                     agent_selection,
                     acknowledge_redirect: true,
                 };
-                let preview_outcome = install
-                    .preview(&request)
-                    .await
-                    .expect("preview lifecycle install");
+                let preview_outcome = install.preview(&request).await?;
                 let InstallPreviewOutcome::Ready { preview } = preview_outcome else {
                     panic!("expected ready lifecycle install preview");
                 };
@@ -2844,6 +2852,7 @@ mod update_lifecycle {
                 assert_succeeded(&installed.units);
             }
             assert_eq!(self.clone_count(), clones_before + 1);
+            Ok(())
         }
 
         async fn check_automatic(&self) {
@@ -3983,6 +3992,608 @@ mod update_lifecycle {
         }
     }
 
+    // 加上标点，使来源仓库在会规范化 Unicode 的文件系统上也能保留两份文件。
+    const DECOMPOSED_NAME: &str = "e\u{301}!";
+
+    async fn project_with_old_accented_skill() -> UpdateLifecycleFixture {
+        let fixture = UpdateLifecycleFixture::new(["é", DECOMPOSED_NAME]).await;
+        write_named_skill(
+            &fixture.project_path.join(".agents/skills/unnamed-skill"),
+            "é",
+        );
+        write_json(
+            &fixture.project_path.join("skills-lock.json"),
+            &json!({"version": 2, "skills": {"é": {
+                "source": "owner/repo", "sourceType": "github",
+                "skillPath": "skills/é/SKILL.md", "computedHash": ""
+            }}}),
+        )
+        .unwrap();
+        fixture
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_updates_the_actual_directory_and_legacy_record_only() {
+        for legacy_key in [false, true] {
+            let name = "代码审查";
+            let fixture = UpdateLifecycleFixture::new([name, "文档生成"]).await;
+            fixture
+                .install_names("main", &[name, "文档生成"], true)
+                .await;
+            let root = fixture.project_path.join(".agents/skills");
+            let old = root.join("unnamed-skill");
+            fs::rename(root.join(name), &old).unwrap();
+            let lock = fixture.project_path.join("skills-lock.json");
+            let mut records = read_json(&lock).unwrap();
+            if legacy_key {
+                records["skills"]["unnamed-skill"] = records["skills"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(name)
+                    .unwrap();
+                write_json(&lock, &records).unwrap();
+            }
+            let preserved = fs::read(root.join("文档生成/SKILL.md")).unwrap();
+            fixture.publish_change(name).await;
+            let service = fixture.update_service();
+            let request = UpdateRequest {
+                context: fixture.context(),
+                skill_names: vec![name.into()],
+            };
+            let prepared = service
+                .prepare(&request, CancellationSignal::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                prepared.preview.skills.len(),
+                1,
+                "{:?}",
+                prepared.preview.blocked
+            );
+            assert!(
+                prepared.preview.skills[0]
+                    .targets
+                    .iter()
+                    .any(|target| target.is_standard == Some(true)
+                        && Path::new(&target.display_path.native_path).ends_with("unnamed-skill")),
+                "{:?}",
+                prepared.preview.skills[0].targets
+            );
+            assert_eq!(read_json(&lock).unwrap(), records);
+            let result = service
+                .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, UpdateOutcome::Succeeded, "{result:?}");
+            assert!(!root.join(name).exists());
+            assert!(fs::read_to_string(old.join("SKILL.md"))
+                .unwrap()
+                .contains("v2"));
+            assert_eq!(fs::read(root.join("文档生成/SKILL.md")).unwrap(), preserved);
+            let saved = read_json(&lock).unwrap();
+            assert_eq!(saved["skills"]["文档生成"], records["skills"]["文档生成"]);
+            assert_eq!(
+                saved["skills"][name]["computedHash"],
+                fixture.remote.portable_hash(name)
+            );
+            assert!(saved["skills"].get("unnamed-skill").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_legacy_keys_require_matching_installed_content() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let old = root.join("unnamed-skill");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(
+            old.join("SKILL.md"),
+            "---\nname: 代码审查\ndescription: old\n---\n",
+        )
+        .unwrap();
+        let lock = fixture.project_path.join("skills-lock.json");
+        let entry = json!({"source":"owner/repo","sourceType":"github","computedHash":""});
+        write_json(
+            &lock,
+            &json!({"version":2,"skills":{"unnamed-skill":entry}}),
+        )
+        .unwrap();
+        fixture.install_names("main", &["文档生成"], true).await;
+        assert_eq!(read_json(&lock).unwrap()["skills"]["unnamed-skill"], entry);
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let context = fixture.context();
+        let token = remove.preview(&context, "代码审查").await.unwrap().token;
+        let result = remove
+            .execute(
+                &RemoveRequest {
+                    token,
+                    context,
+                    skill_name: "代码审查".into(),
+                    intent: RemoveIntent::FullSkill,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        assert!(!old.exists());
+        assert!(root.join("文档生成/SKILL.md").is_file());
+        let records = read_json(&lock).unwrap();
+        assert!(records["skills"].get("unnamed-skill").is_none());
+        assert!(records["skills"]["文档生成"].is_object());
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_update_rechecks_a_new_claim_on_the_old_folder() {
+        let name = "代码审查";
+        let fixture = UpdateLifecycleFixture::new([name, "文档生成"]).await;
+        fixture.install_names("main", &[name], true).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let old = root.join("unnamed-skill");
+        fs::rename(root.join(name), &old).unwrap();
+        let before = fs::read(old.join("SKILL.md")).unwrap();
+        fixture.publish_change(name).await;
+        let service = fixture.update_service();
+        let prepared = service
+            .prepare(
+                &UpdateRequest {
+                    context: fixture.context(),
+                    skill_names: vec![name.into()],
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 1);
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["skills"]["unnamed-skill"] =
+            json!({"source":"different/skill","sourceType":"github","computedHash":""});
+        write_json(&lock, &doc).unwrap();
+        let result = service
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, UpdateOutcome::Failed);
+        assert_eq!(fs::read(old.join("SKILL.md")).unwrap(), before);
+        assert_eq!(read_json(&lock).unwrap(), doc);
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_ambiguous_old_and_new_installations_are_preserved() {
+        let name = "代码审查";
+        let fixture = UpdateLifecycleFixture::new([name, "文档生成"]).await;
+        fixture.install_names("main", &[name], true).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let path = root.join(name).join("SKILL.md");
+        let previous = fs::read(&path).unwrap();
+        let lock = fixture.project_path.join("skills-lock.json");
+        let before = fs::read(&lock).unwrap();
+        fixture.publish_change(name).await;
+        let service = fixture.update_service();
+        let request = UpdateRequest {
+            context: fixture.context(),
+            skill_names: vec![name.into()],
+        };
+        let prepared = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview.skills.len(), 1);
+        let old = root.join("unnamed-skill");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("SKILL.md"), &previous).unwrap();
+        let result = service
+            .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, UpdateOutcome::Failed, "{result:?}");
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        assert!(remove.preview(&fixture.context(), name).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(fs::read(old.join("SKILL.md")).unwrap(), previous);
+        assert_eq!(fs::read(lock).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_reinstall_reuses_legacy_key_without_a_duplicate() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let old = root.join("unnamed-skill");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(
+            old.join("SKILL.md"),
+            "---\nname: 代码审查\ndescription: old\n---\n",
+        )
+        .unwrap();
+        let lock = fixture.project_path.join("skills-lock.json");
+        write_json(
+            &lock,
+            &json!({"version":2,"skills":{"unnamed-skill":{
+                "source":"owner/repo","sourceType":"github","computedHash":"","custom":true
+            }}}),
+        )
+        .unwrap();
+        fixture.install_names("main", &["代码审查"], true).await;
+        assert!(!root.join("代码审查").exists());
+        assert!(old.join("references/guide.md").is_file());
+        let doc = read_json(&lock).unwrap();
+        assert!(doc["skills"].get("unnamed-skill").is_none());
+        assert_eq!(doc["skills"]["代码审查"]["custom"], true);
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_eve_uses_the_recorded_name_in_a_legacy_directory() {
+        let fixture = eve_project().await;
+        let lock = fixture.project_path.join("skills-lock.json");
+        let mut records = read_json(&lock).unwrap();
+        records["skills"]["代码审查"] = records["skills"]
+            .as_object_mut()
+            .unwrap()
+            .remove("alpha")
+            .unwrap();
+        for agent in ["research", "writer"] {
+            let root = fixture
+                .project_path
+                .join("agent/subagents")
+                .join(agent)
+                .join("skills");
+            fs::rename(root.join("alpha"), root.join("unnamed-skill")).unwrap();
+        }
+        write_json(&lock, &records).unwrap();
+        let facts = ScopePlanningSnapshotSource::snapshot(&fixture.facts, &fixture.context())
+            .await
+            .unwrap();
+        let result = fixture
+            .read_installed(Some(&facts.lock_document))
+            .await
+            .unwrap();
+        assert!(result.skills.iter().any(|skill| skill.name == "代码审查"));
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        assert!(remove.preview(&fixture.context(), "代码审查").await.is_ok());
+    }
+
+    fn write_named_skill(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: local\n---\n{name} original"),
+        )
+        .unwrap();
+    }
+
+    fn install_legacy_eve_root(fixture: &UpdateLifecycleFixture, name: &str) -> PathBuf {
+        let project = &fixture.project_path;
+        write_json(
+            &project.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        let path = project.join("agent/skills/unnamed-skill");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("SKILL.md"),
+            "---\ndescription: eve\n---\noriginal Eve",
+        )
+        .unwrap();
+        write_json(&project.join("skills-lock.json"), &json!({"version":2,"skills":{(name):{
+            "source":"owner/eve","sourceType":"github","computedHash":"", "skillPath":format!("skills/{name}/SKILL.md")
+        }}})).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_old_key_cannot_claim_another_installation() {
+        for eve in [true, false] {
+            let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+            let root = &fixture.project_path;
+            let lock = root.join("skills-lock.json");
+            let other = if eve {
+                install_legacy_eve_root(&fixture, "unnamed-skill")
+            } else {
+                let path = root.join(".codebuddy/skills/unnamed-skill");
+                write_named_skill(&path, "文档生成");
+                write_json(&lock,&json!({"version":2,"skills":{"unnamed-skill":{
+                    "source":"owner/docs","sourceType":"github","skillPath":"skills/文档生成/SKILL.md","computedHash":""
+                }}})).unwrap();
+                path
+            };
+            let actual = root.join(".agents/skills/unnamed-skill");
+            write_named_skill(&actual, "代码审查");
+            let saved = fs::read(&lock).unwrap();
+            let original = fs::read(other.join("SKILL.md")).unwrap();
+            let remove = RemoveService::new(
+                fixture.facts.clone(),
+                fixture.targets.clone(),
+                fixture.executor(),
+                Arc::new(EmptyLibraryCandidateSource),
+            );
+            assert!(matches!(
+                remove.preview(&fixture.context(), "代码审查").await,
+                Err(AppError::SkillDirectoryConflict { .. })
+            ));
+            assert!(matches!(
+                fixture.try_install_names("main", &["代码审查"], true).await,
+                Err(AppError::SkillDirectoryConflict { .. })
+            ));
+            assert_eq!(fs::read(&lock).unwrap(), saved);
+            assert_eq!(fs::read(other.join("SKILL.md")).unwrap(), original);
+            assert!(actual.join("SKILL.md").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_eve_root_preserves_the_only_identifying_record() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let old = install_legacy_eve_root(&fixture, "代码审查");
+        let lock = fixture.project_path.join("skills-lock.json");
+        let saved = fs::read(&lock).unwrap();
+        assert!(matches!(
+            fixture.try_install_names("main", &["文档生成"], true).await,
+            Err(AppError::SkillDirectoryConflict { .. })
+        ));
+        assert_eq!(fs::read(&lock).unwrap(), saved);
+        assert!(old.join("SKILL.md").exists());
+        let facts = ScopePlanningSnapshotSource::snapshot(&fixture.facts, &fixture.context())
+            .await
+            .unwrap();
+        let list = fixture
+            .read_installed(Some(&facts.lock_document))
+            .await
+            .unwrap();
+        assert_eq!(list.skills[0].name, "代码审查");
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_ambiguous_eve_fallback_preserves_unrelated_cards() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        install_legacy_eve_root(&fixture, "代码审查");
+        let root = &fixture.project_path;
+        write_named_skill(&root.join(".agents/skills/文档生成"), "文档生成");
+        write_named_skill(&root.join(".agents/skills/other"), "other");
+        let lock = root.join("skills-lock.json");
+        let mut doc = read_json(&lock).unwrap();
+        doc["skills"]["文档生成"] =
+            json!({"source":"owner/docs","sourceType":"github","computedHash":""});
+        write_json(&lock, &doc).unwrap();
+        let facts = ScopePlanningSnapshotSource::snapshot(&fixture.facts, &fixture.context())
+            .await
+            .unwrap();
+        let list = fixture
+            .read_installed(Some(&facts.lock_document))
+            .await
+            .unwrap();
+        assert!(list.skills.iter().any(|s| s.name == "other"));
+        let docs = list.skills.iter().find(|s| s.name == "文档生成").unwrap();
+        assert!(docs.maintenance_error.is_some());
+        assert!(!docs.associated_agents.iter().any(|a| a.as_str() == "eve"));
+        assert_eq!(read_json(&lock).unwrap(), doc);
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_foreign_directory_must_stay_independent_until_confirmation() {
+        for (owner, expected) in [
+            ("代码审查", UpdateOutcome::Failed),
+            ("文档生成", UpdateOutcome::Succeeded),
+        ] {
+            let name = "代码审查";
+            let fixture = UpdateLifecycleFixture::new([name, "文档生成"]).await;
+            fixture.install_names("main", &[name], true).await;
+            let root = fixture.project_path.join(".agents/skills");
+            let current = root.join("代码审查/SKILL.md");
+            let original = fs::read(&current).unwrap();
+            let old = root.join("unnamed-skill");
+            write_named_skill(&old, "文档生成");
+            fixture.publish_change(name).await;
+            let service = fixture.update_service();
+            let request = UpdateRequest {
+                context: fixture.context(),
+                skill_names: vec![name.into()],
+            };
+            let prepared = service
+                .prepare(&request, CancellationSignal::default())
+                .await
+                .unwrap();
+            assert_eq!(prepared.preview.skills.len(), 1);
+            fs::write(
+                old.join("SKILL.md"),
+                format!("---\nname: {owner}\ndescription: changed\n---\nnew text"),
+            )
+            .unwrap();
+            let result = service
+                .execute_prepared(prepared, &[], CancellationSignal::default(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, expected);
+            assert_eq!(
+                fs::read(&current).unwrap() == original,
+                expected == UpdateOutcome::Failed
+            );
+            assert!(fs::read_to_string(old.join("SKILL.md"))
+                .unwrap()
+                .ends_with("new text"));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_old_eve_single_file_blocks_maintenance_and_pending_updates() {
+        let name = "代码审查";
+        let fixture = UpdateLifecycleFixture::new([name, "文档生成"]).await;
+        write_json(
+            &fixture.project_path.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        let root = fixture.project_path.join("agent/skills");
+        fs::create_dir_all(&root).unwrap();
+        fixture.install_names("main", &[name], true).await;
+        fixture.publish_change(name).await;
+        let service = fixture.update_service();
+        let request = UpdateRequest {
+            context: fixture.context(),
+            skill_names: vec![name.into()],
+        };
+        let pending = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert_eq!(pending.preview.skills.len(), 1);
+        let file = root.join("unnamed-skill.md");
+        fs::write(&file, "---\ndescription: external\n---\nold Eve").unwrap();
+        let lock = fixture.project_path.join("skills-lock.json");
+        let before = fs::read(&lock).unwrap();
+        let result = service
+            .execute_prepared(pending, &[], CancellationSignal::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, UpdateOutcome::Failed);
+        let again = service
+            .prepare(&request, CancellationSignal::default())
+            .await
+            .unwrap();
+        assert!(again.preview.skills.is_empty());
+        assert!(
+            matches!(&again.preview.blocked[0].error,AppError::CapabilityUnavailable{capability,..} if capability=="eveSingleFile")
+        );
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        assert!(
+            matches!(remove.preview(&fixture.context(),name).await,Err(AppError::CapabilityUnavailable{capability,..}) if capability=="eveSingleFile")
+        );
+        assert!(fixture
+            .try_install_names("main", &[name], true)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&lock).unwrap(), before);
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_eve_checks_only_representable_single_file_names() {
+        let name = "汉".repeat(85);
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        write_json(
+            &fixture.project_path.join("package.json"),
+            &json!({"dependencies":{"eve":"*"}}),
+        )
+        .unwrap();
+        let eve = fixture.project_path.join("agent/skills");
+        fs::create_dir_all(&eve).unwrap();
+        write_named_skill(
+            &fixture.project_path.join(".agents/skills").join(&name),
+            &name,
+        );
+        write_json(&fixture.project_path.join("skills-lock.json"), &json!({"version":2,"skills":{(&name):{"source":"owner/skill","sourceType":"github","computedHash":""}}})).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        remove.preview(&fixture.context(), &name).await.unwrap();
+        #[cfg(windows)]
+        {
+            fs::write(eve.join(format!("{name}.md")), "long name").unwrap();
+            assert!(
+                matches!(remove.preview(&fixture.context(),&name).await,Err(AppError::CapabilityUnavailable{capability,..}) if capability=="eveSingleFile")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_read_counts_only_confirmed_direct_legacy_folders() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let root = &fixture.project_path;
+        let old = root.join(".agents/skills/unnamed-skill");
+        write_named_skill(&old, "代码审查");
+        write_named_skill(&root.join(".agents/skills/unrelated"), "文档生成");
+        let listed = fixture.read_installed(None).await.unwrap();
+        assert!(listed.direct_names.contains("代码审查"));
+        assert!(!listed.direct_names.contains("文档生成"));
+        write_named_skill(&root.join(".codebuddy/skills/unnamed-skill"), "文档生成");
+        let listed = fixture.read_installed(None).await.unwrap();
+        assert!(!listed.direct_names.contains("代码审查"));
+        assert!(!listed.direct_names.contains("文档生成"));
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_project_installs_and_removes_independently() {
+        let names = ["代码审查", "文档生成"];
+        let fixture = UpdateLifecycleFixture::new(names).await;
+        fixture.install_names("main", &names, true).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let lock = fixture.project_path.join("skills-lock.json");
+        let before = read_json(&lock).unwrap();
+        let listed = fixture.read_installed(None).await.unwrap();
+        for name in names {
+            assert!(listed.skills.iter().any(|skill| skill.name == name));
+            assert!(root.join(name).join("SKILL.md").is_file());
+            assert!(before["skills"][name].is_object());
+        }
+        let preserved = fs::read(root.join("代码审查/SKILL.md")).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        let context = fixture.context();
+        let token = remove.preview(&context, "文档生成").await.unwrap().token;
+        let result = remove
+            .execute(
+                &RemoveRequest {
+                    context,
+                    token,
+                    skill_name: "文档生成".into(),
+                    intent: RemoveIntent::FullSkill,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+            .unwrap();
+        assert_succeeded(&result.units);
+        assert!(!root.join("文档生成").exists());
+        assert_eq!(fs::read(root.join("代码审查/SKILL.md")).unwrap(), preserved);
+        let after = read_json(&lock).unwrap();
+        assert_eq!(before["skills"]["代码审查"], after["skills"]["代码审查"]);
+        assert!(after["skills"].get("文档生成").is_none());
+    }
+
+    #[tokio::test]
+    async fn native_multilingual_install_reuses_only_the_matching_old_directory() {
+        let fixture = UpdateLifecycleFixture::new(["代码审查", "文档生成"]).await;
+        let root = fixture.project_path.join(".agents/skills");
+        let old = root.join("unnamed-skill");
+        fs::create_dir_all(&old).unwrap();
+        let original = "---\nname: 代码审查\ndescription: old\n---\n";
+        fs::write(old.join("SKILL.md"), original).unwrap();
+        fixture.install_names("main", &["文档生成"], true).await;
+        assert_eq!(fs::read_to_string(old.join("SKILL.md")).unwrap(), original);
+        fixture.install_names("main", &["代码审查"], true).await;
+        assert!(!root.join("代码审查").exists());
+        assert!(old.join("references/guide.md").exists());
+        assert!(root.join("文档生成/SKILL.md").exists());
+    }
+
     async fn eve_project() -> UpdateLifecycleFixture {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
         write_json(
@@ -4437,25 +5048,8 @@ mod update_lifecycle {
         assert_both_names_protected(&fixture).await;
     }
 
-    async fn assert_conflicting_installation_is_protected(fixture: &UpdateLifecycleFixture) {
+    async fn assert_copy_and_manage_blocked(fixture: &UpdateLifecycleFixture, name: &str) {
         let context = fixture.context();
-        let lock_path = fixture.project_path.join("skills-lock.json");
-        let original = fs::read(&lock_path).unwrap();
-        let remove = RemoveService::new(
-            fixture.facts.clone(),
-            fixture.targets.clone(),
-            fixture.executor(),
-            Arc::new(EmptyLibraryCandidateSource),
-        );
-        for name in ["alpha", "ALPHA"] {
-            assert!(
-                matches!(
-                    remove.preview(&context, name).await,
-                    Err(AppError::SkillDirectoryConflict {skill_name, other_name, directory, existing:true}) if skill_name == name && other_name != name && directory == "alpha"
-                ),
-                "removal allowed for {name}"
-            );
-        }
         let acquirer = || {
             InstalledSkillPayloadAcquirer::new(
                 fixture.payloads.clone(),
@@ -4480,8 +5074,36 @@ mod update_lifecycle {
             fixture.executor(),
             Arc::new(EmptyLibraryCandidateSource),
         );
-        let copy_result = copy.selection(&context, "alpha").await;
-        let manage_result = manage.selection(&context, "alpha").await;
+        let copy_result = copy.selection(&context, name).await;
+        let manage_result = manage.selection(&context, name).await;
+        assert!(
+            copy_result.is_err() && manage_result.is_err(),
+            "copy accepted: {}, manage accepted: {}",
+            copy_result.is_ok(),
+            manage_result.is_ok()
+        );
+    }
+
+    async fn assert_conflicting_installation_is_protected(fixture: &UpdateLifecycleFixture) {
+        let context = fixture.context();
+        let lock_path = fixture.project_path.join("skills-lock.json");
+        let original = fs::read(&lock_path).unwrap();
+        let remove = RemoveService::new(
+            fixture.facts.clone(),
+            fixture.targets.clone(),
+            fixture.executor(),
+            Arc::new(EmptyLibraryCandidateSource),
+        );
+        for name in ["alpha", "ALPHA"] {
+            assert!(
+                matches!(
+                    remove.preview(&context, name).await,
+                    Err(AppError::SkillDirectoryConflict {skill_name, other_name, directory, existing:true}) if skill_name == name && other_name != name && directory == "alpha"
+                ),
+                "removal allowed for {name}"
+            );
+        }
+        assert_copy_and_manage_blocked(fixture, "alpha").await;
         let batch = fixture
             .update_service()
             .prepare(
@@ -4493,12 +5115,6 @@ mod update_lifecycle {
             )
             .await
             .unwrap();
-        assert!(
-            copy_result.is_err() && manage_result.is_err(),
-            "copy accepted: {}, manage accepted: {}",
-            copy_result.is_ok(),
-            manage_result.is_ok()
-        );
         assert_eq!(batch.preview.blocked.len(), 1);
         assert_eq!(batch.preview.blocked[0].skill_name, "alpha");
         assert_eq!(batch.preview.skills[0].skill_name, "beta");

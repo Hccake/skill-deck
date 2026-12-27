@@ -111,16 +111,22 @@ impl PreparedLockMutation {
         &self,
         document: &LosslessLockDocument,
     ) -> Result<(), AppError> {
-        let directory = crate::core::skill::sanitize_name(self.skill_name());
+        let directories = environment_engine::lock::guarded_directories(
+            &self.entry,
+            self.expected
+                .entry_snapshots
+                .iter()
+                .filter_map(|(key, value)| value.value().is_none().then_some(key.as_str())),
+        );
         // 当前目录索引不含已被外部删除的键，因此还要核对预览实际使用的原键。
         let original_key = match &self.entry {
             LockEntryMutation::Replace { key, .. } | LockEntryMutation::Remove { key } => key,
             LockEntryMutation::MoveAndReplace { from, .. } => from,
         };
-        let current = document.keys_for_directory(&directory);
-        for key in
-            std::iter::once(original_key).chain(current.iter().filter(|key| *key != original_key))
-        {
+        let current = directories
+            .iter()
+            .flat_map(|directory| document.keys_for_directory(directory));
+        for key in std::iter::once(original_key).chain(current.filter(|key| *key != original_key)) {
             let expected = match &self.expected.project_conversion {
                 Some(conversion) => conversion.original["skills"].get(key),
                 None => self
@@ -140,6 +146,7 @@ impl PreparedLockMutation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn skill_name(&self) -> &str {
         match &self.entry {
             LockEntryMutation::Replace { key, .. } | LockEntryMutation::Remove { key } => key,

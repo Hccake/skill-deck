@@ -633,7 +633,8 @@ fn sorted_directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>, PayloadErr
     Ok(entries)
 }
 
-fn normalized_relative_path(path: &Path) -> Result<String, PayloadError> {
+/// 将本机相对路径编码为快照路径，任何分量都必须能无损表示。
+pub fn normalized_relative_path(path: &Path) -> Result<String, PayloadError> {
     path.components()
         .map(|component| {
             component

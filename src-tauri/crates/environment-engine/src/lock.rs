@@ -188,10 +188,13 @@ pub fn apply(
     }
     // 旧键迁移只允许涉及本次变更的键。其他同目录记录即使在预览中出现过，也不能共用写入权限。
     let affected = affected_keys(&mutation.entry);
-    let directories = affected
-        .iter()
-        .map(|key| crate::directory::skill_directory_name(key))
-        .collect::<Vec<_>>();
+    let directories = guarded_directories(
+        &mutation.entry,
+        mutation
+            .expected_entries
+            .iter()
+            .filter_map(|(key, value)| value.is_none().then_some(key.as_str())),
+    );
     for key in document.skills().keys() {
         if !affected.contains(&key.as_str())
             && directories.contains(&crate::directory::skill_directory_name(key))
@@ -278,6 +281,29 @@ pub fn apply(
     bytes.push(b'\n');
     ensure_supported_schema(&document.root, mutation.schema)?;
     Ok(AppliedLock { bytes, receipt })
+}
+
+/// 只把本项涉及的原名和旧目录键纳入复核，避免无关记录影响当前操作。
+pub fn guarded_directories<'a>(
+    entry: &EntryMutation,
+    absent: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let keys = affected_keys(entry);
+    let mut directories = keys
+        .iter()
+        .map(|key| crate::directory::skill_directory_name(key))
+        .collect::<Vec<_>>();
+    for key in absent {
+        if !keys.contains(&key)
+            && keys.iter().any(|name| {
+                (!name.is_ascii() && crate::directory::legacy_directory_name(name) == key)
+                    || (!key.is_ascii() && crate::directory::legacy_directory_name(key) == *name)
+            })
+        {
+            directories.push(crate::directory::skill_directory_name(key));
+        }
+    }
+    directories
 }
 
 fn affected_keys(entry: &EntryMutation) -> Vec<&str> {

@@ -171,6 +171,9 @@ impl<F: ScopePlanningSnapshotSource, T: TargetFactResolver> InstalledUpdateRecor
                         |fact| libraries.owner(&directory, fact).is_some(),
                     )
                     .await?;
+                    if !observed.resolved.lock_entry_exists {
+                        return Ok::<_, AppError>((false, String::new()));
+                    }
                     let placements = observed.describe(catalog, libraries)?;
                     let eligible = placements
                         .iter()

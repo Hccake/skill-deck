@@ -48,6 +48,8 @@ Skill Deck 的运行状态、预览信息、内容快照、恢复记录和用户
 
 这些位置统称为通用 Skill 目录。具体 Agent 是否读取通用目录、是否还需要写入 Agent 专用 Skill 目录，由[Agent 模型](./agent-model.md)说明。用户目录、项目目录以及 Windows/WSL 位置切换后的路径解析规则见[Environment、Skill 位置与项目管理](./environments-and-projects.md)。
 
+新建 Skill 目录时，命名规则遵循[参考版本的目录命名算法](https://github.com/vercel-labs/skills/blob/v1.13.1/src/skills/sanitize.ts#L128-L173)。名称转为小写并按 Unicode NFC 规范化后，含 ASCII 字母或数字的名称沿用原有的 ASCII 拼写规则。其他名称优先保留多语言文字，按完整字素截取到最多 255 个 UTF-8 字节。没有可用文字时保留可用的 ASCII 拼写，仍为空时使用 `unnamed-skill`。Skill Deck 仍会校验原始名称和目标平台的路径限制。Eve 子 Agent 的目录和标识沿用原有规则。
+
 ## 全局 lock
 
 `skills` CLI 的全局 lock 使用以下路径，Skill Deck 读写相同位置：

@@ -27,6 +27,7 @@ use crate::application::skill_entry_projection::{ObservedEntryKind, ObservedPhys
 #[cfg(test)]
 use crate::core::agent_definition::AgentId;
 use crate::core::mutation::{CancellationSignal, MutationKind};
+use crate::environment::content_manifest::ContentManifestReader;
 use crate::environment::planning::TargetFactResolver;
 use crate::environment::runtime::ObservedEntryId;
 use crate::environment::types::{display_locator, ResourceLocator, SkillLocationRef};
@@ -85,7 +86,7 @@ pub struct RemoveService<F, T, E> {
 impl<F, T, E> RemoveService<F, T, E>
 where
     F: ScopePlanningSnapshotSource,
-    T: TargetFactResolver + Clone,
+    T: TargetFactResolver + ContentManifestReader + Clone,
     E: MutationPlanExecutor,
 {
     pub fn new(
@@ -121,14 +122,15 @@ where
             .project_observed_entries()
             .map_err(|error| error.into_app_error())?;
         let mut preview = remove_preview(
-            context,
+            &self.targets,
             skill_name,
             &facts,
             &plan,
             &entries,
             &observed,
             &library_candidates,
-        )?;
+        )
+        .await?;
         preview.path_base = Some(facts.resolved_context.path_base(&self.targets).await);
         Ok(preview)
     }
@@ -150,14 +152,15 @@ where
             .project_observed_entries()
             .map_err(|error| error.into_app_error())?;
         let preview = remove_preview(
-            &request.context,
+            &self.targets,
             &request.skill_name,
             &facts,
             &current_plan,
             &observed_entries,
             &observed,
             &library_candidates,
-        )?;
+        )
+        .await?;
         validate_exact_preview(&request.token, &preview.token)?;
         let selected = selected_entry_ids(&preview, &request.intent)?;
         let remove_canonical = request.intent == RemoveIntent::FullSkill;
@@ -355,8 +358,8 @@ fn selected_entry_ids(
     Ok(ids)
 }
 
-fn remove_preview(
-    context: &SkillLocationRef,
+async fn remove_preview(
+    targets: &impl ContentManifestReader,
     skill_name: &str,
     facts: &ScopePlanningSnapshot,
     plan: &crate::application::scope_skill_planning::ScopeSkillPlan,
@@ -378,6 +381,13 @@ fn remove_preview(
         })
         .map(|directory| directory.fact().key.clone())
         .collect::<BTreeSet<_>>();
+    let context = &facts.resolved_context.context;
+    // 文件头读取有长度上限。只对无法从正文确认名称的目录读取完整内容摘要。
+    let mut unnamed_contents = Vec::new();
+    for directory in &snapshot.unnamed_directories {
+        let manifest = targets.read(directory).await?;
+        unnamed_contents.push((&directory.key, manifest.hash().clone()));
+    }
     let observed_state_digest = stable_digest(&(
         facts.lock_document.version()?,
         &standard.key,
@@ -386,9 +396,8 @@ fn remove_preview(
             .iter()
             .map(|entry| (&entry.public.entry_id, &entry.fact.fingerprint))
             .collect::<Vec<_>>(),
-        facts
-            .lock_document
-            .directory_records(&snapshot.resolved.install_dir_name),
+        unnamed_contents,
+        snapshot.resolved.records(&facts.lock_document),
         library_candidates.evidence_digest(),
         library_candidates.selected_agent_ids(),
         library_candidates

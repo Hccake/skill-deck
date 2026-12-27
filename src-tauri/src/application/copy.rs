@@ -654,9 +654,9 @@ where
                             .value()
                             .cloned(),
                         target
-                            .facts
-                            .lock_document
-                            .directory_records(&target.observed.resolved.install_dir_name),
+                            .observed
+                            .resolved
+                            .records(&target.facts.lock_document),
                         target
                             .target_facts
                             .iter()
@@ -1228,10 +1228,7 @@ fn build_copy_unit(
         .filter(|option| option.placement.content.uses_eve_payload())
         .flat_map(|option| option.adapter_target_ids.iter().cloned())
         .collect::<Vec<_>>();
-    let resolved = crate::application::installed_skill_resolver::InstalledSkillResolver::resolve(
-        &request.skill_name,
-        &target.facts.lock_document,
-    )?;
+    let resolved = &target.observed.resolved;
     target
         .facts
         .lock_document

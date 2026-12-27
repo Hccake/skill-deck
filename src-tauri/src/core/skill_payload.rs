@@ -431,10 +431,14 @@ fn collect_payload_entries(
 ) -> Result<(), AppError> {
     for entry in sorted_directory_entries(current)? {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
         let path = entry.path();
-        let relative = relative_root.join(name.as_ref());
-        let relative_path = normalized_relative_path(&relative);
+        let relative = relative_root.join(&name);
+        let relative_path = environment_engine::payload::normalized_relative_path(&relative)
+            .map_err(|_| AppError::UnsafePath {
+                path: path.to_string_lossy().into_owned(),
+                reason: "payload path is not valid UTF-8".into(),
+            })?;
+        let name = name.to_string_lossy();
         let metadata = fs::symlink_metadata(&path)?;
 
         if !metadata.file_type().is_symlink() && portable_excludes(name.as_ref(), metadata.is_dir())
@@ -558,13 +562,6 @@ fn sorted_directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>, AppError> 
     Ok(entries)
 }
 
-fn normalized_relative_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 fn sha256_hex(content: &[u8]) -> String {
     format!("{:x}", Sha256::digest(content))
 }
@@ -613,6 +610,23 @@ mod tests {
             payload_root_hash: "payload".to_string(),
             payload_id: PayloadId("payload".to_string()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_rejects_an_unrepresentable_filename_without_renaming_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
+        fs::write(root.path().join(name), b"original").unwrap();
+        assert!(matches!(
+            build_skill_payload(root.path()),
+            Err(AppError::UnsafePath { .. })
+        ));
+        fs::remove_file(root.path().join(name)).unwrap();
+        fs::write(root.path().join("notes-�.txt"), b"valid").unwrap();
+        let payload = build_skill_payload(root.path()).unwrap();
+        assert_eq!(payload.entries[0].relative_path, "notes-�.txt");
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub struct LockedUpdateSkill {
 
 #[derive(Debug, Clone)]
 pub struct LocalUpdateInspection {
+    pub(crate) other_legacy_documents: Vec<ResourceLocator>,
     pub path_base: Option<crate::environment::context_resolver::ScopePathBase>,
     pub token: PreviewToken,
     pub source_candidates: Vec<LockedUpdateSkill>,
@@ -136,6 +137,24 @@ where
     T: TargetFactResolver + ContentManifestReader,
 {
     type Batch = tokio::sync::OnceCell<Result<ScopePlanningSnapshot, AppError>>;
+
+    fn check_legacy_documents<'a>(
+        &'a self,
+        name: &'a str,
+        files: &'a [ResourceLocator],
+    ) -> UpdateFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            use crate::application::scope_skill_placements::{declared_name, read_documents};
+            for header in read_documents(&self.targets, files).await? {
+                if header.error_code.is_some()
+                    || declared_name(&header)?.is_none_or(|owner| owner == name)
+                {
+                    return Err(AppError::StaleTarget);
+                }
+            }
+            Ok(())
+        })
+    }
 
     fn current_lock<'a>(
         &'a self,
@@ -221,16 +240,45 @@ where
     }
 }
 
-struct SkillSeed {
-    locked_index: usize,
+mod verified_record {
+    use super::{AppError, LockedUpdateSkill};
+    use crate::application::scope_skill_placements::ResolvedScopeSkillPlacements;
+
+    /// 旧记录键可能属于同名目录中的另一项。只有实际位置与候选记录一致时才能规划写入。
+    pub(super) struct VerifiedUpdateRecord<'a>(&'a LockedUpdateSkill);
+
+    impl<'a> VerifiedUpdateRecord<'a> {
+        pub(super) fn verify(
+            candidate: &'a LockedUpdateSkill,
+            observed: &ResolvedScopeSkillPlacements,
+        ) -> Result<Self, AppError> {
+            if observed.resolved.skill_name != candidate.name
+                || observed.resolved.lock_key != candidate.lock_key
+            {
+                return Err(AppError::StaleTarget);
+            }
+            Ok(Self(candidate))
+        }
+
+        pub(super) fn skill(&self) -> &LockedUpdateSkill {
+            self.0
+        }
+    }
+}
+
+use verified_record::VerifiedUpdateRecord;
+
+struct SkillSeed<'a> {
+    record: VerifiedUpdateRecord<'a>,
     placements: Vec<ObservedSkillPlacement>,
     locations: Vec<UpdateLocationDisplay>,
     update_placements: BTreeSet<DirectoryPlacementId>,
     out_of_scope_placements: BTreeSet<DirectoryPlacementId>,
     additional_observations: Vec<ResolvedTargetFact>,
+    other_legacy_documents: Vec<ResourceLocator>,
 }
 
-impl SkillSeed {
+impl SkillSeed<'_> {
     fn targets(&self) -> impl Iterator<Item = &ObservedSkillPlacement> {
         self.placements
             .iter()
@@ -288,17 +336,17 @@ where
         Ok((catalog, libraries, project_root))
     }
 
-    async fn planning_seeds(
+    async fn planning_seeds<'a>(
         &self,
         request: &UpdateRequest,
         facts: &ScopePlanningSnapshot,
-        locked: &[LockedUpdateSkill],
+        locked: &'a [LockedUpdateSkill],
         catalog: &AgentSelectionCatalog,
         libraries: &ResolvedLibraryCandidateIndex,
         project_root: Option<&ResourceLocator>,
-    ) -> Result<Vec<SkillSeed>, AppError> {
+    ) -> Result<Vec<SkillSeed<'a>>, AppError> {
         let mut seeds = Vec::with_capacity(locked.len());
-        for (locked_index, skill) in locked.iter().enumerate() {
+        for skill in locked {
             let directory = SkillDirectoryName::try_from(skill.name.as_str())?;
             let observed = observe_scope_skill_placements(
                 &self.targets,
@@ -310,6 +358,7 @@ where
                 |fact| libraries.owner(&directory, fact).is_some(),
             )
             .await?;
+            let record = VerifiedUpdateRecord::verify(skill, &observed)?;
             let placements = observed
                 .describe(catalog, libraries)?
                 .into_iter()
@@ -423,7 +472,7 @@ where
                         Ok(UpdateLocationDisplay {
                             entry_id: placement.entry.public.entry_id.clone(),
                             path: crate::environment::types::display_locator(
-                                &root.join_child(&observed.resolved.install_dir_name),
+                                &root.join_child(placement.entry.fact.directory_component()?),
                             ),
                             is_standard: placement.id == DirectoryPlacementId::Standard,
                             kind: placement.entry.public.kind,
@@ -468,12 +517,13 @@ where
                     .extend(observe_root_links(&self.targets, &request.context, &roots).await?);
             }
             seeds.push(SkillSeed {
-                locked_index,
+                record,
                 placements,
                 locations,
                 update_placements,
                 out_of_scope_placements,
                 additional_observations,
+                other_legacy_documents: observed.other_legacy_documents,
             });
         }
         Ok(seeds)
@@ -500,11 +550,15 @@ where
                 .map(|placement| placement.entry.fact.clone())
                 .collect::<Vec<_>>();
             read_manifest_states(&self.targets, &targets, &mut manifests).await?;
-            skills.push(self.inspect_skill_copies(&locked[seed.locked_index], seed, &manifests)?);
+            skills.push(self.inspect_skill_copies(seed, &manifests)?);
         }
         let target_facts = flattened_target_facts(&seeds);
         let token = inspection_token(request, facts, &locked, &target_facts, &manifests)?;
         Ok(LocalUpdateInspection {
+            other_legacy_documents: seeds
+                .into_iter()
+                .flat_map(|seed| seed.other_legacy_documents)
+                .collect(),
             path_base: Some(path_base.clone()),
             token,
             source_candidates: locked,
@@ -514,8 +568,7 @@ where
 
     fn inspect_skill_copies(
         &self,
-        locked: &LockedUpdateSkill,
-        seed: &SkillSeed,
+        seed: &SkillSeed<'_>,
         manifests: &BTreeMap<PhysicalTargetKey, Option<ContentManifestHash>>,
     ) -> Result<LocalUpdateSkillInspection, AppError> {
         let canonical = seed
@@ -590,7 +643,7 @@ where
             }
         }
         Ok(LocalUpdateSkillInspection {
-            skill_name: locked.name.clone(),
+            skill_name: seed.record.skill().name.clone(),
             locations: seed.locations.clone(),
             adapter_targets: adapter_targets.into_values().collect(),
             automatic_entries: automatic.into_values().collect(),
@@ -666,7 +719,7 @@ where
                 .targets()
                 .any(|placement| placement.content.uses_eve_payload())
             {
-                let original = &payloads[seed.locked_index];
+                let original = &payloads[index];
                 let derived =
                     crate::core::eve::derive_eve_skill_payload(&original.load_payload().await?)?;
                 let lease = self
@@ -692,8 +745,7 @@ where
             units.push(build_unit(
                 request,
                 facts,
-                &locked[seed.locked_index],
-                &payloads[seed.locked_index],
+                &payloads[index],
                 eve_payload_indexes
                     .get(&index)
                     .map(|index| &payloads[*index]),
@@ -732,7 +784,8 @@ fn locked_skills(
                 crate::application::installed_skill_resolver::InstalledSkillResolver::resolve(
                     name,
                     &facts.lock_document,
-                )?;
+                )?
+                .with_legacy_record(&facts.lock_document);
             let raw = facts
                 .lock_document
                 .entry_snapshot(&resolved.lock_key)
@@ -905,7 +958,7 @@ fn private_update_roots(
     Ok(private_roots)
 }
 
-fn flattened_target_facts(seeds: &[SkillSeed]) -> Vec<ResolvedTargetFact> {
+fn flattened_target_facts(seeds: &[SkillSeed<'_>]) -> Vec<ResolvedTargetFact> {
     seeds
         .iter()
         .flat_map(|seed| {
@@ -983,14 +1036,14 @@ fn merge_update_entry(
 fn build_unit(
     request: &UpdateRequest,
     facts: &ScopePlanningSnapshot,
-    locked: &LockedUpdateSkill,
     payload: &PinnedPayloadLease,
     eve_payload: Option<&PinnedPayloadLease>,
-    seed: &SkillSeed,
+    seed: &SkillSeed<'_>,
     selected: &BTreeSet<ObservedEntryId>,
     manifests: &BTreeMap<PhysicalTargetKey, Option<ContentManifestHash>>,
     now: String,
 ) -> Result<MutationUnitDraft, AppError> {
+    let locked = seed.record.skill();
     let standard = seed
         .placements
         .iter()
@@ -1078,7 +1131,7 @@ fn build_unit(
                 )
                 .collect(),
         },
-        lock_mutation: Some(lock_mutation(facts, locked, payload, now)?),
+        lock_mutation: Some(lock_mutation(facts, &seed.record, payload, now)?),
     })
 }
 
@@ -1113,10 +1166,11 @@ fn tracked_git_metadata(
 
 fn lock_mutation(
     facts: &ScopePlanningSnapshot,
-    locked: &LockedUpdateSkill,
+    record: &VerifiedUpdateRecord<'_>,
     payload: &PinnedPayloadLease,
     now: String,
 ) -> Result<PreparedLockMutation, AppError> {
+    let locked = record.skill();
     let tracked = if locked.metadata.record_context.tracked_commit.is_some() {
         let commit = payload
             .git_commit

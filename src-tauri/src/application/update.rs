@@ -32,7 +32,7 @@ use crate::core::lossless_lock::LosslessLockDocument;
 use crate::core::mutation::CancellationSignal;
 use crate::core::source_identity::SourceIdentity;
 use crate::environment::runtime::ObservedEntryId;
-use crate::environment::types::SkillLocationRef;
+use crate::environment::types::{ResourceLocator, SkillLocationRef};
 use crate::error::AppError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -278,6 +278,7 @@ pub struct PreparedUpdate {
 }
 
 struct PreparedUpdateItem {
+    other_legacy_documents: Vec<ResourceLocator>,
     name: String,
     source_result_id: String,
     handle: crate::application::payload_session::AcquiredPayloadHandle,
@@ -470,6 +471,12 @@ pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait UpdatePlanner: Send + Sync {
     /// 同一次预览在获取来源后共享规划数据，离开预览准备流程即释放。
     type Batch: Default + Sync;
+
+    fn check_legacy_documents<'a>(
+        &'a self,
+        name: &'a str,
+        files: &'a [ResourceLocator],
+    ) -> UpdateFuture<'a, Result<(), AppError>>;
 
     fn current_lock<'a>(
         &'a self,
@@ -792,6 +799,7 @@ where
                 Ok::<_, AppError>((
                     preview,
                     Some(PreparedUpdateItem {
+                        other_legacy_documents: inspection.other_legacy_documents.clone(),
                         name: name.clone(),
                         source_result_id: source.source_result_id.clone(),
                         handle: handle.clone(),
@@ -1012,6 +1020,12 @@ where
                     result.skipped_copy_paths =
                         (!skipped_paths.is_empty()).then_some(skipped_paths);
                     return Ok(result);
+                }
+                // 其他 Skill 可以修改自己的正文。只有旧目录的归属变得不明确时，才停止本项更新。
+                if !item.other_legacy_documents.is_empty() {
+                    self.planner
+                        .check_legacy_documents(&item.name, &item.other_legacy_documents)
+                        .await?;
                 }
                 // 预览与确认之间可能新增争用同一目录的记录。整批只读取一次，提交时再核对。
                 let mut converts_project = false;
@@ -1725,6 +1739,14 @@ mod tests {
     impl UpdatePlanner for Planner {
         type Batch = ();
 
+        fn check_legacy_documents<'a>(
+            &'a self,
+            _name: &'a str,
+            _files: &'a [ResourceLocator],
+        ) -> UpdateFuture<'a, Result<(), AppError>> {
+            unreachable!("this fixture does not observe any historical folders")
+        }
+
         fn current_lock<'a>(
             &'a self,
             _context: &'a SkillLocationRef,
@@ -1748,6 +1770,7 @@ mod tests {
                         (
                             name.clone(),
                             Ok(LocalUpdateInspection {
+                                other_legacy_documents: Vec::new(),
                                 path_base: None,
                                 token: self.token.clone(),
                                 source_candidates: vec![self.saved.clone().unwrap_or_else(|| {
@@ -1910,6 +1933,7 @@ mod tests {
             };
             let (_, plan) = planner.build(&(), &execution, vec![payload]).await.unwrap();
             items.push(PreparedUpdateItem {
+                other_legacy_documents: Vec::new(),
                 name: name.into(),
                 source_result_id: "source-1".into(),
                 handle,
@@ -2119,6 +2143,14 @@ mod tests {
     impl UpdatePlanner for PreparedPlanner {
         type Batch = ();
 
+        fn check_legacy_documents<'a>(
+            &'a self,
+            _name: &'a str,
+            _files: &'a [ResourceLocator],
+        ) -> UpdateFuture<'a, Result<(), AppError>> {
+            unreachable!("this fixture does not observe any historical folders")
+        }
+
         fn current_lock<'a>(
             &'a self,
             _context: &'a SkillLocationRef,
@@ -2244,6 +2276,7 @@ mod tests {
 
     fn inspection(token: PreviewToken, alpha_hash: &str) -> LocalUpdateInspection {
         LocalUpdateInspection {
+            other_legacy_documents: Vec::new(),
             path_base: None,
             token,
             source_candidates: vec![

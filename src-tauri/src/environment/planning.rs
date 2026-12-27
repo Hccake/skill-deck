@@ -41,6 +41,20 @@ pub struct ResolvedTargetFact {
     pub link_target_identity: Option<ResolvedLinkTargetIdentity>,
 }
 
+impl ResolvedTargetFact {
+    /// 目标可能经过父目录链接。界面沿用逻辑根目录，只取实际选中的末级目录名。
+    pub(crate) fn directory_component(&self) -> Result<&str, AppError> {
+        let path = &self.destination.native_path;
+        match &self.destination.environment {
+            EnvironmentRef::Native => std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            EnvironmentRef::Wsl { .. } => path.rsplit('/').next().filter(|name| !name.is_empty()),
+        }
+        .ok_or(AppError::StaleTarget)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetEntryKind {
     Missing,

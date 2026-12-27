@@ -15,6 +15,7 @@ use crate::application::scope_skill_planning::ScopeSkillPlacementSet;
 use crate::application::skill_entry_projection::{
     observed_entry_kind, ObservedEntryReader, ObservedPhysicalEntry, ObservedPlannedEntry,
 };
+use crate::environment::content_manifest::ContentManifestTarget;
 use crate::environment::planning::{
     locator_comparison_key, ResolvedTargetFact, TargetEntryKind, TargetFactResolver,
 };
@@ -28,6 +29,8 @@ pub struct ResolvedScopeSkillPlacements {
     pub(crate) placements: ScopeSkillPlacementSet,
     pub(crate) additional_observations: Vec<crate::environment::planning::ResolvedTargetFact>,
     recorded_eve_targets: Option<Vec<String>>,
+    pub(crate) unnamed_directories: Vec<ContentManifestTarget>,
+    pub(crate) other_legacy_documents: Vec<ResourceLocator>,
 }
 
 pub(crate) fn ambiguous_installed_source(path: &str) -> AppError {
@@ -46,6 +49,46 @@ fn directory_conflict(name: &str, other_name: &str, directory: &str) -> AppError
     }
 }
 
+/// 单文件多出 .md 后缀。Windows 和 macOS 按 UTF-16 计长，Linux 与 WSL 按字节计长。
+pub(crate) fn eve_single_file_name(
+    environment: &crate::environment::types::EnvironmentRef,
+    directory: &str,
+) -> Option<String> {
+    let utf16 = matches!(
+        environment,
+        crate::environment::types::EnvironmentRef::Native
+    ) && cfg!(any(windows, target_os = "macos"));
+    let length = if utf16 {
+        directory.encode_utf16().count()
+    } else {
+        directory.len()
+    };
+    (length + ".md".len() <= 255).then(|| format!("{directory}.md"))
+}
+
+pub(crate) fn eve_single_files(
+    root: &ResourceLocator,
+    name: &str,
+    directory: &str,
+) -> Vec<ResourceLocator> {
+    let legacy = InstalledSkillResolver::legacy_directory(name);
+    std::iter::once(directory)
+        .chain(legacy.as_deref())
+        .filter_map(|entry| eve_single_file_name(&root.environment, entry))
+        .map(|file| root.join_child(&file))
+        .collect()
+}
+
+pub(crate) fn reject_eve_single_file(fact: &ResolvedTargetFact) -> Result<(), AppError> {
+    if fact.entry_kind != TargetEntryKind::Missing {
+        return Err(AppError::CapabilityUnavailable {
+            capability: "eveSingleFile".into(),
+            path: Some(fact.destination.native_path.clone()),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn eve_target_ids(subagents: Option<&[String]>) -> Result<Vec<String>, AppError> {
     let Some(subagents) = subagents else {
         return Ok(["eve:root".to_string()].into());
@@ -56,7 +99,8 @@ pub(crate) fn eve_target_ids(subagents: Option<&[String]>) -> Result<Vec<String>
         let name = if subagent.is_empty() {
             "root".into()
         } else {
-            let name = InstalledSkillResolver::install_dir_name(subagent)?;
+            crate::application::installed_skill_resolver::validate_skill_entry_name(subagent)?;
+            let name = crate::core::eve::subagent_directory_name(subagent);
             if name == "root" {
                 return Err(ambiguous_installed_source(subagent));
             }
@@ -75,6 +119,45 @@ fn eve_record(value: &serde_json::Value) -> Option<crate::core::local_lock::Loca
     use serde::Deserialize;
     let entry = crate::core::local_lock::LocalSkillLockEntry::deserialize(value).ok()?;
     (!entry.source.trim().is_empty() && !entry.source_type.trim().is_empty()).then_some(entry)
+}
+
+pub(crate) fn legacy_owner(
+    name: &str,
+    id: &DirectoryPlacementId,
+    catalog: &AgentSelectionCatalog,
+    document: &crate::core::lossless_lock::LosslessLockDocument,
+) -> Result<crate::application::skill_paths::LegacyOwner, AppError> {
+    use crate::application::skill_paths::LegacyOwner;
+    let DirectoryPlacementId::Option(id) = id else {
+        return Ok(LegacyOwner::Document);
+    };
+    let option = catalog.option(id).ok_or(AppError::StaleTarget)?;
+    if !option.placement.content.uses_eve_payload() {
+        return Ok(LegacyOwner::Document);
+    }
+    let Some(legacy) = InstalledSkillResolver::legacy_directory(name) else {
+        return Ok(LegacyOwner::Document);
+    };
+    let root = option.adapter_target_ids.iter().any(|id| id == "eve:root");
+    let mut owner = None;
+    for key in document.skills().keys() {
+        if environment_engine::directory::legacy_directory_name(key) == legacy
+            && recorded_eve_target_ids(key, document)?
+                .is_some_and(|ids| option.adapter_target_ids.iter().any(|id| ids.contains(id)))
+        {
+            if owner.is_some() {
+                return Ok(LegacyOwner::Eve {
+                    recorded: None,
+                    root,
+                });
+            }
+            owner = Some(key.clone());
+        }
+    }
+    Ok(LegacyOwner::Eve {
+        recorded: owner,
+        root,
+    })
 }
 
 fn recorded_eve_target_ids(
@@ -352,7 +435,7 @@ fn content_location(
     .ok_or_else(|| ambiguous_installed_source(&fact.destination.native_path))
 }
 
-async fn read_documents(
+pub(crate) async fn read_documents(
     targets: &(impl TargetFactResolver + ?Sized),
     files: &[ResourceLocator],
 ) -> Result<Vec<crate::environment::inspection::RawSkillMetadata>, AppError> {
@@ -366,7 +449,7 @@ async fn read_documents(
     Ok(metadata)
 }
 
-fn declared_name(
+pub(crate) fn declared_name(
     data: &crate::environment::inspection::RawSkillMetadata,
 ) -> Result<Option<String>, AppError> {
     let invalid = || ambiguous_installed_source(&data.locator.native_path);
@@ -397,7 +480,7 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
     document: &crate::core::lossless_lock::LosslessLockDocument,
     check: NameCheck,
     entries: impl IntoIterator<Item = (&'a str, &'a DirectoryPlacementId, &'a ResolvedTargetFact)>,
-) -> Result<(), AppError> {
+) -> Result<Vec<ContentManifestTarget>, AppError> {
     let mut directories = BTreeMap::new();
     let mut declared = BTreeMap::new();
     for (name, id, fact) in entries {
@@ -449,6 +532,7 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
         .collect::<Vec<_>>();
     let metadata = read_documents(targets, &files).await?;
     let mut missing = Vec::new();
+    let mut unnamed_directories = Vec::new();
     for (((name, _), fact), data) in directories.into_iter().zip(metadata) {
         let path = &data.locator;
         let kind = fact.entry_kind;
@@ -464,15 +548,19 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
             return Err(ambiguous_installed_source(&path.native_path));
         }
         let Some(original_name) = declared_name(&data)? else {
-            // 普通副本可能被用户改写为纯正文，仍由本地修改检查处理。
+            // 纯正文没有名称可供复核。移除时按内容确认，更新沿用本地修改检查。
             if kind == TargetEntryKind::Directory {
+                unnamed_directories.push(ContentManifestTarget {
+                    key: fact.key.clone(),
+                    location: fact.destination.clone(),
+                });
                 continue;
             }
             return Err(ambiguous_installed_source(&path.native_path));
         };
         // 只有转换旧摘要时，记录键才可能是目录名。所有实际副本仍须声明同一个原名。
         let matches_legacy_key = check == NameCheck::LegacyProjectKey
-            && InstalledSkillResolver::install_dir_name(&original_name)? == name;
+            && InstalledSkillResolver::legacy_lock_key(&original_name)? == name;
         if original_name != name && !matches_legacy_key {
             return Err(directory_conflict(
                 name,
@@ -492,7 +580,7 @@ pub(crate) async fn verify_skill_directories<'a, T: TargetFactResolver + ?Sized>
     if let Some((_, path)) = missing.iter().find(|(name, _)| declared.contains_key(name)) {
         return Err(ambiguous_installed_source(&path.native_path));
     }
-    Ok(())
+    Ok(unnamed_directories)
 }
 
 pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?Sized>(
@@ -514,9 +602,16 @@ pub(crate) async fn observe_recorded_skill_placements<T: TargetFactResolver + ?S
     {
         return Err(directory_conflict(skill_name, other, install_dir_name));
     }
-    let observed =
-        locate_skill_placements(targets, context, resolved_identity, document, catalog).await?;
-    verify_skill_directories(
+    let mut observed = locate_skill_placements(
+        targets,
+        context,
+        resolved_identity,
+        document,
+        catalog,
+        &library_owns,
+    )
+    .await?;
+    observed.unnamed_directories = verify_skill_directories(
         targets,
         catalog,
         document,
@@ -543,7 +638,12 @@ pub(crate) async fn readable_skill_locations(
     libraries: &ResolvedLibraryCandidateIndex,
 ) -> Result<Vec<ResourceLocator>, AppError> {
     let identity = InstalledSkillResolver::resolve(skill_name, document)?;
-    let observed = locate_skill_placements(targets, context, identity, document, catalog).await?;
+    let directory =
+        crate::application::installed_skill_resolver::SkillDirectoryName::try_from(skill_name)?;
+    let observed = locate_skill_placements(targets, context, identity, document, catalog, |fact| {
+        libraries.owner(&directory, fact).is_some()
+    })
+    .await?;
     let placements = observed.describe(catalog, libraries)?;
     let candidates = readable_placements(&placements);
     let mut other_eve = BTreeSet::new();
@@ -608,6 +708,7 @@ async fn locate_skill_placements<T: TargetFactResolver + ?Sized>(
     resolved_identity: ResolvedInstalledSkill,
     document: &crate::core::lossless_lock::LosslessLockDocument,
     catalog: &AgentSelectionCatalog,
+    library_owns: impl Fn(&ResolvedTargetFact) -> bool,
 ) -> Result<ResolvedScopeSkillPlacements, AppError> {
     let standard = catalog.standard();
     if catalog.context() != context {
@@ -645,13 +746,11 @@ async fn locate_skill_placements<T: TargetFactResolver + ?Sized>(
                 .as_ref()
                 .is_some_and(|ids| option.adapter_target_ids.iter().any(|id| ids.contains(id)))
             {
-                single_files.push((
-                    destinations.len(),
-                    option
-                        .placement
-                        .root
-                        .join_child(&format!("{install_dir_name}.md")),
-                ));
+                single_files.extend(
+                    eve_single_files(&option.placement.root, skill_name, install_dir_name)
+                        .into_iter()
+                        .map(|file| (destinations.len(), file)),
+                );
             } else {
                 unrecorded_eve.push(destinations.len());
             }
@@ -660,21 +759,38 @@ async fn locate_skill_placements<T: TargetFactResolver + ?Sized>(
         placement_ids.push(option.placement.id.clone());
     }
     destinations.extend(single_files.iter().map(|(_, path)| path.clone()));
-    let resolved = targets.resolve(context, &destinations, None).await?;
+    let mut resolved = targets.resolve(context, &destinations, None).await?;
     if resolved.len() != destinations.len() || resolved.is_empty() {
         return Err(AppError::StaleTarget);
     }
+    let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
+    for (index, id) in placement_ids.iter().enumerate() {
+        let root = match id {
+            DirectoryPlacementId::Standard => &standard.root,
+            DirectoryPlacementId::Option(id) => {
+                &catalog
+                    .option(id)
+                    .ok_or(AppError::StaleTarget)?
+                    .placement
+                    .root
+            }
+        };
+        legacy.add(
+            index,
+            root,
+            skill_name,
+            legacy_owner(skill_name, id, catalog, document)?,
+        );
+    }
+    let alternatives = legacy.select(targets, &mut resolved, None).await?;
     let mut additional_observations = resolved[placement_ids.len()..].to_vec();
     for ((directory_index, _), file) in single_files.iter().zip(&additional_observations) {
-        if file.entry_kind != TargetEntryKind::Missing {
-            if resolved[*directory_index].entry_kind != TargetEntryKind::Missing {
-                return Err(ambiguous_installed_source(&file.destination.native_path));
-            }
-            return Err(AppError::CapabilityUnavailable {
-                capability: "eveSingleFile".into(),
-                path: Some(file.destination.native_path.clone()),
-            });
+        if file.entry_kind != TargetEntryKind::Missing
+            && resolved[*directory_index].entry_kind != TargetEntryKind::Missing
+        {
+            return Err(ambiguous_installed_source(&file.destination.native_path));
         }
+        reject_eve_single_file(file)?;
     }
     // 未记录的空位置不参与更新选择。确认前被占用时，原预览也应失效。
     additional_observations.extend(
@@ -684,15 +800,25 @@ async fn locate_skill_placements<T: TargetFactResolver + ?Sized>(
             .filter(|fact| fact.entry_kind == TargetEntryKind::Missing)
             .cloned(),
     );
+    additional_observations.extend(alternatives.observations);
     let placement_facts = placement_ids
         .into_iter()
         .zip(resolved.iter().cloned())
         .collect::<BTreeMap<_, _>>();
+    let other = alternatives.other_owners.get(skill_name);
+    let resolved = resolved_identity.at_observed_targets(
+        document,
+        placement_facts.values(),
+        other,
+        library_owns,
+    )?;
     Ok(ResolvedScopeSkillPlacements {
-        resolved: resolved_identity,
+        resolved,
         placements: ScopeSkillPlacementSet::new(context.clone(), placement_facts),
         additional_observations,
         recorded_eve_targets: recorded_eve,
+        unnamed_directories: Vec::new(),
+        other_legacy_documents: alternatives.other_documents,
     })
 }
 

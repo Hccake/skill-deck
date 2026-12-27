@@ -1,42 +1,72 @@
 use std::fmt;
 use std::path::PathBuf;
 
-/// 安装规划和提交记录时使用同一套目录名规则。
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+use icu_properties::CodePointMapData;
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// 新安装与记录分组使用同一命名规则。混合名称优先保留已有的 ASCII 拼写。
 pub fn skill_directory_name(name: &str) -> String {
-    let sanitized: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' {
-                c
+    let lower = name.to_lowercase();
+    if lower.is_ascii() {
+        return ascii_directory_name(&lower);
+    }
+    let normalized = lower.nfc().collect::<String>();
+    let ascii = ascii_directory_name(&normalized);
+    if normalized.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        return ascii;
+    }
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let mut cleaned = String::new();
+    for ch in normalized.chars() {
+        let category = categories.get(ch);
+        if GeneralCategoryGroup::Letter.contains(category)
+            || GeneralCategoryGroup::Number.contains(category)
+        {
+            cleaned.push(ch);
+        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
+            cleaned.push(if GeneralCategoryGroup::Mark.contains(category) {
+                ch
             } else {
                 '-'
-            }
-        })
-        .collect();
-
-    // 合并连续的 -
-    let mut result = String::new();
-    let mut prev_hyphen = false;
-    for c in sanitized.chars() {
-        if c == '-' {
-            if !prev_hyphen {
-                result.push(c);
-            }
-            prev_hyphen = true;
-        } else {
-            result.push(c);
-            prev_hyphen = false;
+            });
         }
     }
-
-    // 去除首尾的 . 和 -
-    let trimmed = result.trim_matches(|c| c == '.' || c == '-');
-
-    if trimmed.is_empty() {
-        "unnamed-skill".to_string()
+    if cleaned.len() > 255 {
+        let end = cleaned
+            .grapheme_indices(true)
+            .take_while(|(pos, _)| *pos <= 255)
+            .last()
+            .map_or(0, |(pos, _)| pos);
+        cleaned.truncate(end);
+    }
+    if cleaned.is_empty() {
+        ascii
     } else {
-        trimmed.chars().take(255).collect()
+        cleaned.trim_end_matches('-').to_owned()
+    }
+}
+
+/// 旧版 Skill 目录和 Eve 子 Agent 标识使用相同的 ASCII 规则，不做 Unicode 规范化。
+pub fn legacy_directory_name(name: &str) -> String {
+    ascii_directory_name(&name.to_lowercase())
+}
+
+fn ascii_directory_name(lower: &str) -> String {
+    let mut result = String::new();
+    for c in lower.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
+            result.push(c);
+        } else if !result.ends_with('-') {
+            result.push('-');
+        }
+    }
+    let trimmed = result.trim_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "unnamed-skill".to_owned()
+    } else {
+        trimmed[..trimmed.len().min(255)].to_owned()
     }
 }
 
@@ -256,4 +286,34 @@ fn count_platform(
         });
     }
     Ok(DirectoryCountResponse { facts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skill_directory_name;
+
+    #[test]
+    fn multilingual_names_match_cli_folders() {
+        for (original, expected) in [
+            ("代码审查", "代码审查"),
+            ("文档生成", "文档生成"),
+            ("代码审查-v2", "v2"),
+            ("__中文__", "中文"),
+            ("__🤗__", "__-__"),
+            ("🤗", "unnamed-skill"),
+            ("\u{301}日—\u{301}本語", "日-本語"),
+            ("É", "é"),
+            ("e\u{301}", "é"),
+            ("СЛОВО", "слово"),
+            ("CE:Review", "ce-review"),
+        ] {
+            assert_eq!(skill_directory_name(original), expected, "{original}");
+        }
+        let prefix = "名".repeat(84);
+        assert_eq!(
+            skill_directory_name(&format!("{prefix}汉文")),
+            format!("{prefix}汉")
+        );
+        assert_eq!(skill_directory_name(&format!("{prefix}कि")), prefix);
+    }
 }

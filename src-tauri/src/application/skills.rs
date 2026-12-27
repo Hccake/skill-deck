@@ -70,7 +70,13 @@ fn enrich_environment_skills_from_document(
     let entries = document.skills();
 
     for skill in &mut skills {
-        let resolved = InstalledSkillResolver::resolve(&skill.name, document)?;
+        let mut resolved = InstalledSkillResolver::resolve(&skill.name, document)?;
+        if skill.maintenance_error.is_none()
+            && InstalledSkillResolver::legacy_directory(&skill.name)
+                .is_some_and(|old| std::path::Path::new(&skill.canonical_path).ends_with(old))
+        {
+            resolved = resolved.with_legacy_record(document);
+        }
         let Some(value) = entries.get(&resolved.lock_key).cloned() else {
             continue;
         };

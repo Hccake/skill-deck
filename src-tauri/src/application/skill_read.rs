@@ -677,7 +677,7 @@ pub(crate) async fn project_direct_skill_snapshot(
 
     let (mut documents, resolved_by_fact, mut metadata_issues, missing_name_groups) =
         read_skill_documents(plan, &mut snapshot, targets, metadata).await?;
-    let single_files =
+    let (single_files, ambiguous_eve) =
         project_recorded_eve_entries(plan, &mut snapshot, &mut documents, runtime, targets).await?;
     reject_unidentified_skill_documents(
         plan,
@@ -776,6 +776,7 @@ pub(crate) async fn project_direct_skill_snapshot(
     }
     let mut excluded = BTreeSet::new();
     let mut direct_names = BTreeSet::new();
+    let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
     for (id, name, location, fact) in &entries {
         if let Some(owner) = known.owner(name, fact) {
             excluded.insert(id.clone());
@@ -783,11 +784,17 @@ pub(crate) async fn project_direct_skill_snapshot(
         } else if fact.entry_kind == TargetEntryKind::Directory {
             // 只允许维护实际扫描到且与安装名对应的目录，避免按同名记录操作其他位置。
             let root = &plan.read_plan.roots[id.0 as usize].locator;
-            let expected = root.join_child(name.as_ref());
-            if locator_comparison_key(location)
-                .is_some_and(|key| Some(key) == locator_comparison_key(&expected))
-            {
-                direct_names.insert(documents[id].name.clone());
+            let matches = |directory: &str| {
+                locator_comparison_key(location).is_some_and(|key| {
+                    Some(key) == locator_comparison_key(&root.join_child(directory))
+                })
+            };
+            let original = &documents[id].name;
+            if matches(name.as_ref()) {
+                direct_names.insert(original.clone());
+            } else if let Some(old) = crate::application::installed_skill_resolver::InstalledSkillResolver::legacy_directory(original)
+                .filter(|old| matches(old)) {
+                historical.entry(old).or_default().insert(original.clone());
             }
         } else if matches!(
             fact.entry_kind,
@@ -825,8 +832,23 @@ pub(crate) async fn project_direct_skill_snapshot(
         &documents,
         metadata_issues,
     )?;
+    // 只有归属唯一的旧目录才提供直接安装的更新能力。
+    let mut conflicts = ambiguous_eve;
+    for (directory, owners) in historical {
+        if owners.len() == 1 && !direct_names.contains(&directory) {
+            direct_names.extend(owners);
+        } else {
+            for owner in owners {
+                conflicts.insert(owner, directory.clone());
+            }
+        }
+    }
     result.direct_names = direct_names;
     for skill in &mut result.skills {
+        if let Some(path) = conflicts.get(&skill.name) {
+            skill.maintenance_error =
+                Some(crate::application::scope_skill_placements::ambiguous_installed_source(path));
+        }
         skill.library_versions =
             references.remove(&SkillDirectoryName::try_from(skill.name.as_str())?);
     }
@@ -851,13 +873,13 @@ async fn project_recorded_eve_entries(
     documents: &mut SkillDocuments,
     runtime: &AgentRuntimeSnapshot,
     targets: &dyn crate::environment::planning::TargetFactResolver,
-) -> Result<Vec<InstalledSkill>, AppError> {
+) -> Result<(Vec<InstalledSkill>, BTreeMap<String, String>), AppError> {
     use crate::application::installed_skill_resolver::InstalledSkillResolver;
     use crate::application::scope_skill_placements::{ambiguous_installed_source, eve_target_ids};
     use crate::core::local_lock::LocalSkillLockEntry;
 
     if !plan.eve_project {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let mut actual = Vec::new();
     for (index, fact) in snapshot.facts.iter().enumerate() {
@@ -896,7 +918,7 @@ async fn project_recorded_eve_entries(
         ));
     }
     if actual.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let records = plan.project_lock.as_ref().and_then(|document| {
         (document
@@ -932,19 +954,26 @@ async fn project_recorded_eve_entries(
                     if !ids.contains(&target.target_id) {
                         continue;
                     }
-                    for single_file in [false, true] {
-                        let leaf = if single_file {
-                            format!("{directory}.md")
-                        } else {
-                            directory.clone()
-                        };
-                        expected.push((
-                            root_index as u32,
-                            name.clone(),
-                            target.clone(),
-                            root.locator.join_child(&leaf),
-                            single_file,
-                        ));
+                    for directory in std::iter::once(directory.clone())
+                        .chain(InstalledSkillResolver::legacy_directory(name))
+                    {
+                        for single_file in [false, true] {
+                            let leaf = if single_file {
+                                let Some(file) = crate::application::scope_skill_placements::eve_single_file_name(
+                                    &root.locator.environment, &directory,
+                                ) else { continue };
+                                file
+                            } else {
+                                directory.clone()
+                            };
+                            expected.push((
+                                root_index as u32,
+                                name.clone(),
+                                target.clone(),
+                                root.locator.join_child(&leaf),
+                                single_file,
+                            ));
+                        }
                     }
                 }
             }
@@ -962,6 +991,7 @@ async fn project_recorded_eve_entries(
         return Err(AppError::StaleTarget);
     }
     let mut single_files = Vec::new();
+    let mut ambiguous_eve = BTreeMap::new();
     for (position, (fact_index, root_index, path, single_file)) in actual.iter().enumerate() {
         let mut matches = expected
             .iter()
@@ -977,6 +1007,18 @@ async fn project_recorded_eve_entries(
             .len()
             > 1
         {
+            // 旧拼写重叠时保留可识别的普通安装，不把这份 Eve 内容分配给任一候选。
+            if matches.iter().any(|((_, name, _, _, _), _)| {
+                InstalledSkillResolver::legacy_directory(name).is_some()
+            }) {
+                for ((_, name, _, _, _), _) in &matches {
+                    ambiguous_eve.insert(name.clone(), path.native_path.clone());
+                }
+                documents.remove(&skill_fact_id(&snapshot.facts[*fact_index]));
+                snapshot.facts[*fact_index].error_code =
+                    Some("installedSkillSourceAmbiguous".into());
+                continue;
+            }
             return Err(ambiguous_installed_source(&path.native_path));
         }
         matches.sort_by_key(|((root, _, _, _, _), _)| root != root_index);
@@ -992,6 +1034,7 @@ async fn project_recorded_eve_entries(
                     && other_target.target_id == target.target_id
                     && file == single_file
             })
+            .filter(|(_, fact)| fact.entry_kind != TargetEntryKind::Missing)
             .map(|(_, fact)| &fact.key)
             .collect::<BTreeSet<_>>();
         if positions.len() > 1 {
@@ -1039,7 +1082,7 @@ async fn project_recorded_eve_entries(
             continue;
         }
     }
-    Ok(single_files)
+    Ok((single_files, ambiguous_eve))
 }
 
 #[cfg(test)]

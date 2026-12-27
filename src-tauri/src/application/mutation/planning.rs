@@ -37,6 +37,40 @@ pub struct PreparedMutationEntries {
     pub expected_targets: Vec<ExpectedTargetEntry>,
 }
 
+impl MutationUnitDraft {
+    /// 只有实际改动旧目录时才保护它的记录键。其他中文名可能有相同的历史拼写。
+    fn protect_legacy_directory(&mut self) {
+        let Some(lock) = &mut self.lock_mutation else {
+            return;
+        };
+        let Some(legacy) =
+            crate::application::installed_skill_resolver::InstalledSkillResolver::legacy_directory(
+                &self.skill_name,
+            )
+        else {
+            return;
+        };
+        if self
+            .entries
+            .primary
+            .iter()
+            .chain(&self.entries.additional)
+            .any(|entry| {
+                !matches!(
+                    entry.action,
+                    crate::application::mutation::plan::PreparedEntryAction::Keep
+                ) && entry.key.normalized_final_child_name.rsplit('/').next() == Some(&legacy)
+            })
+        {
+            for key in [legacy, self.skill_name.clone()] {
+                lock.expected.entry_snapshots.entry(key).or_insert_with(|| {
+                    crate::core::lossless_lock::LockEntrySnapshot::from_value(None)
+                });
+            }
+        }
+    }
+}
+
 pub fn assemble_plan(draft: MutationPlanDraft) -> MutationPlan {
     MutationPlan {
         kind: draft.kind,
@@ -45,16 +79,19 @@ pub fn assemble_plan(draft: MutationPlanDraft) -> MutationPlan {
         units: draft
             .units
             .into_iter()
-            .map(|unit| ExecutionUnit {
-                id: unit.id,
-                skill_name: unit.skill_name,
-                source: unit.source,
-                target: unit.target,
-                expected_revisions: unit.expected_revisions,
-                primary_entry: unit.entries.primary,
-                additional_entries: unit.entries.additional,
-                lock_mutation: unit.lock_mutation,
-                expected_targets: unit.entries.expected_targets,
+            .map(|mut unit| {
+                unit.protect_legacy_directory();
+                ExecutionUnit {
+                    id: unit.id,
+                    skill_name: unit.skill_name,
+                    source: unit.source,
+                    target: unit.target,
+                    expected_revisions: unit.expected_revisions,
+                    primary_entry: unit.entries.primary,
+                    additional_entries: unit.entries.additional,
+                    lock_mutation: unit.lock_mutation,
+                    expected_targets: unit.entries.expected_targets,
+                }
             })
             .collect(),
     }

@@ -13,13 +13,20 @@ impl TryFrom<&str> for SkillDirectoryName {
     }
 }
 
+impl SkillDirectoryName {
+    fn old_spelling(name: &str, current: &str) -> Option<String> {
+        let old = environment_engine::directory::legacy_directory_name(name);
+        (old != current).then_some(old)
+    }
+}
+
 impl AsRef<str> for SkillDirectoryName {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
 
-fn validate_skill_entry_name(skill_name: &str) -> Result<(), AppError> {
+pub(crate) fn validate_skill_entry_name(skill_name: &str) -> Result<(), AppError> {
     if skill_name.trim().is_empty()
         || skill_name.len() > 255
         || skill_name == "."
@@ -43,6 +50,81 @@ pub struct ResolvedInstalledSkill {
 }
 
 impl ResolvedInstalledSkill {
+    pub(crate) fn records<'a>(
+        &self,
+        document: &'a LosslessLockDocument,
+    ) -> Vec<(&'a str, &'a serde_json::Value)> {
+        let mut records = document.directory_records(&self.install_dir_name);
+        if self.requires_lock_key_migration() && self.lock_key != self.install_dir_name {
+            records.extend(document.directory_records(&self.lock_key));
+        }
+        records
+    }
+
+    /// 旧版可能以目录名保存记录。只有核对过该位置的内容后才能把记录交给写入方。
+    pub(crate) fn with_legacy_record(mut self, document: &LosslessLockDocument) -> Self {
+        if !self.lock_entry_exists {
+            if let Some(key) = InstalledSkillResolver::legacy_directory(&self.skill_name)
+                .filter(|key| document.skills().contains_key(key))
+            {
+                self.lock_key = key;
+                self.lock_entry_exists = true;
+            }
+        }
+        self
+    }
+
+    pub(crate) fn at_observed_targets<'a>(
+        self,
+        document: &LosslessLockDocument,
+        targets: impl IntoIterator<Item = &'a crate::environment::planning::ResolvedTargetFact>,
+        other_owner: Option<&String>,
+        library_owns: impl Fn(&crate::environment::planning::ResolvedTargetFact) -> bool,
+    ) -> Result<Self, AppError> {
+        let Some(legacy) = InstalledSkillResolver::legacy_directory(&self.skill_name) else {
+            return Ok(self);
+        };
+        let mut has_direct_install = false;
+        for target in targets.into_iter().filter(|target| {
+            target.entry_kind != crate::environment::planning::TargetEntryKind::Missing
+                && target
+                    .directory_component()
+                    .is_ok_and(|name| name == legacy)
+        }) {
+            if library_owns(target) {
+                if document.skills().contains_key(&legacy) && !self.lock_entry_exists {
+                    return Err(AppError::SkillDirectoryConflict {
+                        skill_name: self.skill_name,
+                        other_name: legacy.clone(),
+                        directory: legacy,
+                        existing: true,
+                    });
+                }
+            } else {
+                has_direct_install = true;
+            }
+        }
+        if !has_direct_install {
+            return Ok(self);
+        }
+        // 不同 Agent 下的同名旧目录可能属于不同 Skill，不能只根据其中一个目录认领记录。
+        let resolved = self.with_legacy_record(document);
+        if let Some(other) = other_owner.or_else(|| {
+            document
+                .keys_for_directory(&legacy)
+                .iter()
+                .find(|key| *key != &resolved.lock_key)
+        }) {
+            return Err(AppError::SkillDirectoryConflict {
+                skill_name: resolved.skill_name,
+                other_name: other.clone(),
+                directory: legacy,
+                existing: true,
+            });
+        }
+        Ok(resolved)
+    }
+
     pub fn requires_lock_key_migration(&self) -> bool {
         self.lock_entry_exists && self.lock_key != self.skill_name
     }
@@ -51,6 +133,19 @@ impl ResolvedInstalledSkill {
 pub struct InstalledSkillResolver;
 
 impl InstalledSkillResolver {
+    /// 旧版按目录名写记录时使用规范化前的 ASCII 拼写。
+    pub(crate) fn legacy_lock_key(name: &str) -> Result<String, AppError> {
+        validate_skill_entry_name(name)?;
+        Ok(environment_engine::directory::legacy_directory_name(name))
+    }
+
+    pub(crate) fn legacy_directory(name: &str) -> Option<String> {
+        if name.is_ascii() {
+            return None;
+        }
+        SkillDirectoryName::old_spelling(name, &crate::core::skill::sanitize_name(name))
+    }
+
     pub fn install_dir_name(skill_name: &str) -> Result<String, AppError> {
         Ok(SkillDirectoryName::try_from(skill_name)?
             .as_ref()
@@ -70,8 +165,10 @@ impl InstalledSkillResolver {
                 lock_entry_exists: true,
             });
         }
+        // 新拼写可能恰好是另一项的原名。旧拼写不同的记录须先核对旧目录的实际归属。
         let legacy_entry_exists = install_dir_name != skill_name
-            && document.entry_snapshot(&install_dir_name).value().is_some();
+            && document.skills().contains_key(&install_dir_name)
+            && Self::legacy_directory(skill_name).is_none();
         let lock_key = if legacy_entry_exists {
             install_dir_name.clone()
         } else {

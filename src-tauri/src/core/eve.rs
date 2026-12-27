@@ -1,11 +1,11 @@
 use crate::core::builtin_agent_catalog::eve_agent_id;
-use crate::core::skill::sanitize_name;
 use crate::core::skill_payload::{
     verify_skill_payload_integrity, PayloadEntry, PayloadEntryKind, SkillPayload,
     SkillPayloadManifest,
 };
 use crate::error::AppError;
 use crate::models::InstallTargetInfo;
+pub(crate) use environment_engine::directory::legacy_directory_name as subagent_directory_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -66,7 +66,7 @@ pub fn eve_subagent_skills_dir(cwd: &str, subagent: &str) -> PathBuf {
     Path::new(cwd)
         .join("agent")
         .join("subagents")
-        .join(sanitize_name(subagent))
+        .join(subagent_directory_name(subagent))
         .join("skills")
 }
 
@@ -138,7 +138,7 @@ pub fn eve_install_targets(
     targets.extend(subagents.into_iter().map(|subagent| {
         let subagent = lock_subagent_value(Some(&subagent));
         InstallTargetInfo {
-            target_id: eve_target_id(Some(&sanitize_name(&subagent))),
+            target_id: eve_target_id(Some(&subagent_directory_name(&subagent))),
             agent: eve_agent_id(),
             display_name: eve_target_label(Some(&subagent)),
             path: Path::new(project_path)
@@ -342,6 +342,7 @@ mod tests {
 
     #[test]
     fn eve_target_helpers_map_root_and_named_subagent() {
+        assert_eq!(subagent_directory_name("审查"), "unnamed-skill");
         assert_eq!(eve_target_id(None), "eve:root");
         assert_eq!(eve_target_id(Some("research")), "eve:research");
         assert_eq!(eve_target_label(None), "Eve (root)");

@@ -97,7 +97,9 @@ impl EveProjectTargets {
         std::iter::once(None)
             .chain(self.subagents.into_iter().map(Some))
             .map(|subagent| {
-                let normalized = subagent.as_deref().map(crate::core::skill::sanitize_name);
+                let normalized = subagent
+                    .as_deref()
+                    .map(crate::core::eve::subagent_directory_name);
                 let path = match &subagent {
                     Some(name) => format!("{project_path}/agent/subagents/{name}/skills"),
                     None => format!("{project_path}/agent/skills"),

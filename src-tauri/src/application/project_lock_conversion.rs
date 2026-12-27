@@ -25,6 +25,7 @@ pub(crate) fn select_legacy_records(
         let mut keys = names.clone();
         for name in names {
             let directory = SkillDirectoryName::try_from(name.as_str())?;
+            keys.extend(crate::application::installed_skill_resolver::InstalledSkillResolver::legacy_directory(name));
             keys.extend(
                 document
                     .keys_for_directory(directory.as_ref())

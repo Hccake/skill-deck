@@ -471,7 +471,7 @@ async fn real_wsl2_install_targets_isolate_directory_conflicts() -> Result<(), A
         .connect_in_test_home(&distro, &format!("{root}/home"))
         .await?;
     let environment = EnvironmentRef::Wsl {
-        distro_name: distro,
+        distro_name: distro.clone(),
     };
     let collection = SkillPathObserver::resolve_collection(
         environment.clone(),
@@ -482,6 +482,62 @@ async fn real_wsl2_install_targets_isolate_directory_conflicts() -> Result<(), A
         "test",
     )?;
     let targets = RuntimeTargetFactResolver::new(runtime);
+    run_fixture(
+        &distro,
+        r#"mkdir -p "$1/skills/unnamed-skill" && printf '%s\n' '---' 'name: 代码审查' 'description: Existing' '---' > "$1/skills/unnamed-skill/SKILL.md""#,
+        std::slice::from_ref(&root),
+    )
+    .await?;
+    let multilingual = SkillPathObserver::resolve_install_targets(
+        &targets,
+        &collection,
+        vec!["代码审查".into(), "文档生成".into()],
+        [],
+        None,
+    )
+    .await?;
+    assert!(multilingual[0]
+        .target
+        .destination
+        .native_path
+        .ends_with("/unnamed-skill"));
+    assert!(multilingual[1]
+        .target
+        .destination
+        .native_path
+        .ends_with("/文档生成"));
+    // 多个新名称会共享同一个历史候选，旧目录只能被声明的原名复用。
+    let mut names = vec!["代码审查".to_owned()];
+    names.extend(
+        ('一'..='丿')
+            .take(31)
+            .map(|suffix| format!("文档生成{suffix}")),
+    );
+    let started = Instant::now();
+    let batch =
+        SkillPathObserver::resolve_install_targets(&targets, &collection, names.clone(), [], None)
+            .await?;
+    eprintln!(
+        "WSL multilingual target resolution ({} names): {:?}",
+        batch.len(),
+        started.elapsed()
+    );
+    assert_eq!(batch.len(), names.len());
+    for (index, target) in batch.iter().enumerate() {
+        let expected = if index == 0 {
+            "unnamed-skill"
+        } else {
+            names[index].as_str()
+        };
+        assert_eq!(target.target.directory_component()?, expected);
+    }
+    assert!(
+        crate::application::scope_skill_placements::eve_single_file_name(
+            &collection.environment,
+            &"汉".repeat(85)
+        )
+        .is_none()
+    );
     let records = ["CE Review".to_string(), "ce-review".to_string()];
     let observed = SkillPathObserver::resolve_install_targets(
         &targets,

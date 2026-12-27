@@ -1290,11 +1290,13 @@ version = "0.0.0"
 dependencies = [
  "icu_collator",
  "icu_locale_core",
+ "icu_properties",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]

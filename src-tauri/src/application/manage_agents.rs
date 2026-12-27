@@ -455,7 +455,7 @@ where
                 });
             }
         };
-        let additions = self.resolve_additions(&selection).await?;
+        let additions = Self::resolve_additions(&selection, &loaded.observed.placements)?;
         let original_payload = if selection.add_options.is_empty() {
             None
         } else {
@@ -617,7 +617,7 @@ where
                 .map(|entry| entry.public.clone())
                 .collect::<Vec<_>>(),
         )?;
-        let additions = self.resolve_additions(&selection).await?;
+        let additions = Self::resolve_additions(&selection, &observed.placements)?;
         let canonical_lease = match (&request.original_payload, selection.add_options.is_empty()) {
             (None, true) => None,
             (Some(handle), false)
@@ -659,29 +659,22 @@ where
         })
     }
 
-    async fn resolve_additions(
-        &self,
+    fn resolve_additions(
         request: &ResolvedManageSelection,
+        observed: &ResolvedScopeSkillPlacements,
     ) -> Result<ResolvedAdditions, AppError> {
         let options = request.add_options.clone();
-        let install_dir_name =
-            crate::application::installed_skill_resolver::InstalledSkillResolver::install_dir_name(
-                &request.skill_name,
-            )?;
-        let destinations = options
+        let facts = options
             .iter()
-            .map(|option| option.placement.root.join_child(&install_dir_name))
-            .collect::<Vec<_>>();
-        let facts = if destinations.is_empty() {
-            Vec::new()
-        } else {
-            self.targets
-                .resolve(&request.context, &destinations, None)
-                .await?
-        };
-        if facts.len() != destinations.len() {
-            return Err(AppError::StaleTarget);
-        }
+            .map(|option| {
+                observed
+                    .placements
+                    .facts()
+                    .get(&option.placement.id)
+                    .cloned()
+                    .ok_or(AppError::StaleTarget)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ResolvedAdditions { options, facts })
     }
 
@@ -939,9 +932,7 @@ fn manage_preview(
         original_payload
             .as_ref()
             .map(|handle| (&handle.payload_id, &handle.manifest_hash)),
-        facts
-            .lock_document
-            .directory_records(&snapshot.resolved.install_dir_name),
+        snapshot.resolved.records(&facts.lock_document),
         library_candidates.evidence_digest(),
         library_candidates.selected_agent_ids(),
         library_candidates

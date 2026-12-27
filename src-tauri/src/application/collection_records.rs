@@ -124,7 +124,7 @@ impl CollectionRecordReader for LockCollectionRecordReader<'_> {
         let names = selection;
         let mut records = Vec::new();
         for name in names {
-            let legacy_key = InstalledSkillResolver::install_dir_name(&name)?;
+            let legacy_key = InstalledSkillResolver::legacy_lock_key(&name)?;
             let raw_record = skills.get(&name);
             let legacy_record = (legacy_key != name)
                 .then(|| skills.get(&legacy_key))
@@ -487,6 +487,25 @@ mod tests {
             initial.records[0].source_record_revision,
             changed.records[0].source_record_revision,
         );
+    }
+
+    #[test]
+    fn normalized_name_cannot_supply_another_skills_source() {
+        let document = LosslessLockDocument::parse(
+            r#"{"version":2,"skills":{"é":{"source":"owner/repo","sourceType":"github","computedHash":""}}}"#.as_bytes(),
+        ).unwrap();
+        let records = LockCollectionRecordReader::new(
+            &EnvironmentRef::Native,
+            LockSchema::Project,
+            &document,
+            None,
+        )
+        .load_snapshot(BTreeSet::from(["e\u{301}".to_string()]))
+        .unwrap();
+        assert!(matches!(
+            records.records[0].projection,
+            RecordProjection::Missing
+        ));
     }
 
     #[test]

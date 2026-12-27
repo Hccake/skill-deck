@@ -66,12 +66,150 @@ pub struct ResolvedSkillTarget {
     pub root: ResolvedSkillRoot,
     pub install_dir_name: String,
     pub target: ResolvedTargetFact,
+    pub(crate) other_legacy_owner: Option<String>,
     pub target_revision: TargetRevision,
     pub content_revision: ContentRevision,
 }
 
 pub struct SkillTargetRequest {
     pub skill_name: String,
+}
+
+/// 一个名称可以有两种目录拼写。只在拼写有变化时检查旧目录，多个名称共用一次读取。
+#[derive(Default)]
+pub(crate) struct LegacyDirectories {
+    paths: Vec<ResourceLocator>,
+    indices: std::collections::HashMap<ResourceLocator, usize>,
+    candidates: Vec<(usize, usize, String, LegacyOwner)>,
+}
+
+pub(crate) enum LegacyOwner {
+    Document,
+    Eve {
+        recorded: Option<String>,
+        root: bool,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct LegacySelection {
+    pub observations: Vec<ResolvedTargetFact>,
+    pub other_owners: BTreeMap<String, String>,
+    pub other_documents: Vec<ResourceLocator>,
+}
+
+impl LegacyDirectories {
+    pub(crate) fn add(
+        &mut self,
+        index: usize,
+        root: &ResourceLocator,
+        name: &str,
+        owner: LegacyOwner,
+    ) {
+        let Some(directory) = InstalledSkillResolver::legacy_directory(name) else {
+            return;
+        };
+        let path = root.join_child(&directory);
+        let old = *self.indices.entry(path.clone()).or_insert_with(|| {
+            self.paths.push(path);
+            self.paths.len() - 1
+        });
+        self.candidates.push((index, old, name.to_owned(), owner));
+    }
+
+    /// 返回没有选作写入目标的另一个位置，用于确认时检测新出现的副本。
+    pub(crate) async fn select(
+        self,
+        targets: &(impl TargetFactResolver + ?Sized),
+        current: &mut [ResolvedTargetFact],
+        cancellation: Option<CancellationSignal>,
+    ) -> Result<LegacySelection, AppError> {
+        use crate::application::scope_skill_placements::{
+            ambiguous_installed_source, declared_name, read_documents,
+        };
+        let Some(first) = self.paths.first() else {
+            return Ok(LegacySelection::default());
+        };
+        let old = targets
+            .resolve_environment(&first.environment, &self.paths, cancellation)
+            .await?;
+        if old.len() != self.paths.len() {
+            return Err(AppError::StaleTarget);
+        }
+        let indices = self
+            .candidates
+            .iter()
+            .filter_map(|(_, pos, _, owner)| {
+                (matches!(owner, LegacyOwner::Document)
+                    && old[*pos].entry_kind != TargetEntryKind::Missing)
+                    .then_some(*pos)
+            })
+            .collect::<BTreeSet<_>>();
+        let files = indices
+            .iter()
+            .map(|pos| old[*pos].destination.join_child("SKILL.md"))
+            .collect::<Vec<_>>();
+        let metadata = read_documents(targets, &files).await?;
+        let headers = indices
+            .into_iter()
+            .zip(metadata)
+            .collect::<BTreeMap<_, _>>();
+        let mut selection = LegacySelection::default();
+        for (index, pos, name, owner) in self.candidates {
+            let actual = current.get_mut(index).ok_or(AppError::StaleTarget)?;
+            let legacy = &old[pos];
+            if legacy.key == actual.key {
+                continue;
+            }
+            if legacy.entry_kind == TargetEntryKind::Missing {
+                selection.observations.push(legacy.clone());
+                continue;
+            }
+            let ambiguous = || ambiguous_installed_source(&legacy.destination.native_path);
+            let original = match owner {
+                LegacyOwner::Document => {
+                    let header = headers.get(&pos).ok_or(AppError::StaleTarget)?;
+                    if header.error_code.is_some() {
+                        return Err(ambiguous());
+                    }
+                    let declared = declared_name(header)?.ok_or_else(ambiguous)?;
+                    if declared != name {
+                        selection.other_documents.push(header.locator.clone());
+                    }
+                    declared
+                }
+                LegacyOwner::Eve { recorded, root } => {
+                    let original = recorded.ok_or_else(ambiguous)?;
+                    // 没有 subagents 的项目记录也可能指向根 Agent。不能让新记录占用它的旧位置。
+                    if root && original != name {
+                        return Err(AppError::SkillDirectoryConflict {
+                            skill_name: name,
+                            other_name: original,
+                            directory: legacy.directory_component()?.to_owned(),
+                            existing: true,
+                        });
+                    }
+                    original
+                }
+            };
+            if name != original {
+                selection.other_owners.insert(name, original);
+                continue;
+            }
+            if actual.entry_kind != TargetEntryKind::Missing {
+                return Err(ambiguous());
+            }
+            selection
+                .observations
+                .push(std::mem::replace(actual, legacy.clone()));
+        }
+        Ok(selection)
+    }
+}
+
+enum TargetPurpose {
+    Inspect,
+    Install,
 }
 
 pub struct SkillPathObserver;
@@ -135,7 +273,8 @@ impl SkillPathObserver {
     where
         T: TargetFactResolver + ContentManifestReader + ?Sized,
     {
-        Self::resolve_install_targets(
+        Self::resolve_targets(
+            TargetPurpose::Inspect,
             targets,
             root,
             requests
@@ -158,6 +297,28 @@ impl SkillPathObserver {
     where
         T: TargetFactResolver + ContentManifestReader + ?Sized,
     {
+        Self::resolve_targets(
+            TargetPurpose::Install,
+            targets,
+            root,
+            requested_names,
+            existing_names,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn resolve_targets<T>(
+        purpose: TargetPurpose,
+        targets: &T,
+        root: &ResolvedSkillRoot,
+        requested_names: Vec<String>,
+        existing_names: impl IntoIterator<Item = String>,
+        cancellation: Option<CancellationSignal>,
+    ) -> Result<Vec<ResolvedSkillTarget>, AppError>
+    where
+        T: TargetFactResolver + ContentManifestReader + ?Sized,
+    {
         if requested_names.is_empty() {
             return Err(AppError::Validation {
                 field: Some("skills".to_string()),
@@ -165,13 +326,27 @@ impl SkillPathObserver {
             });
         }
         let mut destinations = Vec::with_capacity(requested_names.len());
+        let mut legacy = LegacyDirectories::default();
         let mut requested = BTreeSet::new();
+        let mut directory_owners = BTreeMap::new();
         let mut directories = Vec::with_capacity(requested_names.len());
         for name in &requested_names {
             if !requested.insert(name.as_str()) {
                 return Err(skill_name_conflict(name));
             }
             let directory = InstalledSkillResolver::install_dir_name(name)?;
+            // 安装前按新规则判重。读取历史成员时，只要实际位置不同就能分别读取。
+            if matches!(purpose, TargetPurpose::Install) {
+                if let Some(other_name) = directory_owners.insert(directory.clone(), name) {
+                    return Err(AppError::SkillDirectoryConflict {
+                        skill_name: name.clone(),
+                        other_name: other_name.clone(),
+                        directory,
+                        existing: false,
+                    });
+                }
+            }
+            legacy.add(destinations.len(), &root.root, name, LegacyOwner::Document);
             destinations.push(root.root.join_child(&directory));
             directories.push(directory);
         }
@@ -180,20 +355,27 @@ impl SkillPathObserver {
         let mut other_names = Vec::new();
         for name in existing_names {
             if !requested.contains(name.as_str()) {
-                destinations.push(
-                    root.root
-                        .join_child(&InstalledSkillResolver::install_dir_name(&name)?),
-                );
+                let directory = InstalledSkillResolver::install_dir_name(&name)?;
+                if let Some(owner) = directory_owners.get(&directory) {
+                    return Err(AppError::SkillDirectoryConflict {
+                        skill_name: (*owner).clone(),
+                        other_name: name,
+                        directory,
+                        existing: true,
+                    });
+                }
+                destinations.push(root.root.join_child(&directory));
                 other_names.push(name);
             }
         }
-        let facts = targets
-            .resolve_environment(&root.environment, &destinations, cancellation)
+        let mut facts = targets
+            .resolve_environment(&root.environment, &destinations, cancellation.clone())
             .await?;
         if facts.len() != destinations.len() {
             return Err(AppError::StaleTarget);
         }
 
+        let mut legacy = legacy.select(targets, &mut facts, cancellation).await?;
         let mut owners = BTreeMap::new();
         for (index, fact) in facts[..requested_names.len()].iter().enumerate() {
             if let Some(previous) = owners.insert(&fact.key, index) {
@@ -207,6 +389,12 @@ impl SkillPathObserver {
         }
         for (other_name, fact) in other_names.into_iter().zip(&facts[requested_names.len()..]) {
             if let Some(&index) = owners.get(&fact.key) {
+                // 已由 SKILL.md 确认的旧目录可能也是该项的历史记录键。
+                if InstalledSkillResolver::legacy_directory(&requested_names[index]).as_ref()
+                    == Some(&other_name)
+                {
+                    continue;
+                }
                 return Err(AppError::SkillDirectoryConflict {
                     skill_name: requested_names[index].clone(),
                     other_name,
@@ -240,6 +428,7 @@ impl SkillPathObserver {
                 ContentRevision(None)
             };
             resolved.push(ResolvedSkillTarget {
+                other_legacy_owner: legacy.other_owners.remove(&skill_name),
                 skill_name,
                 root: root.clone(),
                 install_dir_name,
@@ -615,6 +804,57 @@ mod tests {
             fs::read_to_string(existing.join("SKILL.md")).unwrap(),
             "original"
         );
+    }
+
+    #[tokio::test]
+    async fn distinct_legacy_directories_remain_readable_when_new_names_collide() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["é", "e\u{301}"];
+        for (name, old) in names.into_iter().zip(["unnamed-skill", "e"]) {
+            let path = root.path().join(old);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: original\n---\n"),
+            )
+            .unwrap();
+        }
+        let collection = SkillPathObserver::resolve_collection(
+            EnvironmentRef::Native,
+            ResourceLocator {
+                environment: EnvironmentRef::Native,
+                native_path: root.path().to_string_lossy().into_owned(),
+            },
+            "test",
+        )
+        .unwrap();
+        let targets = RuntimeTargetFactResolver::new(Arc::new(
+            crate::environment::wsl::WslRuntime::default(),
+        ));
+        let requests = names.map(|name| SkillTargetRequest {
+            skill_name: name.into(),
+        });
+        let read =
+            SkillPathObserver::resolve_skill_targets(&targets, &collection, requests.into(), None)
+                .await
+                .unwrap();
+        assert_eq!(
+            read[0].target.directory_component().unwrap(),
+            "unnamed-skill"
+        );
+        assert_eq!(read[1].target.directory_component().unwrap(), "e");
+        let install = SkillPathObserver::resolve_install_targets(
+            &targets,
+            &collection,
+            vec![names[1].into()],
+            [names[0].into()],
+            None,
+        )
+        .await;
+        assert!(matches!(
+            install,
+            Err(AppError::SkillDirectoryConflict { existing: true, .. })
+        ));
     }
 
     #[tokio::test]
