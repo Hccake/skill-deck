@@ -40,11 +40,6 @@ pub trait PreparedEntryTestDriver: Send + Sync {
         cancellation: CancellationSignal,
     ) -> BoxFuture<'a, Result<Self::Staged, AppError>>;
 
-    fn recheck_entries<'a>(
-        &'a self,
-        staged: &'a Self::Staged,
-    ) -> BoxFuture<'a, Result<(), AppError>>;
-
     fn swap<'a>(&'a self, staged: &'a mut Self::Staged) -> BoxFuture<'a, Result<(), AppError>>;
 
     fn verify<'a>(&'a self, staged: &'a Self::Staged) -> BoxFuture<'a, Result<(), AppError>>;
@@ -58,9 +53,19 @@ pub trait PreparedEntryTestDriver: Send + Sync {
 }
 
 pub trait PreparedLockCommitter: Send + Sync {
+    #[cfg(test)]
     fn commit<'a>(
         &'a self,
         mutation: &'a PreparedLockMutation,
+    ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
+        self.commit_verified(mutation, Box::pin(async { Ok(()) }))
+    }
+
+    /// 取得共享写入权后才核验最终目录，避免等待期间的编辑被当作安装结果。
+    fn commit_verified<'a>(
+        &'a self,
+        mutation: &'a PreparedLockMutation,
+        verify: BoxFuture<'a, Result<(), AppError>>,
     ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>>;
 }
 
@@ -126,17 +131,16 @@ where
     ) -> BoxFuture<'a, Result<UnitTransactionReceipt, AppError>> {
         Box::pin(async move {
             let result = async {
-                self.entries.recheck_entries(&prepared).await?;
                 self.entries.swap(&mut prepared).await?;
-                self.entries.verify(&prepared).await?;
+                let verify = self.entries.verify(&prepared);
                 match lock {
                     Some(lock) => self
                         .locks
-                        .commit(lock)
+                        .commit_verified(lock, verify)
                         .await
                         .map(Some)
                         .map_err(DocumentWriteFailure::into_error),
-                    None => Ok(None),
+                    None => verify.await.map(|()| None),
                 }
             }
             .await;

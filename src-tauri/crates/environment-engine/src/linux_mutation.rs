@@ -55,7 +55,7 @@ struct StagedEntry {
     stage: Option<PathBuf>,
     backup: PathBuf,
     backup_created: bool,
-    installed: bool,
+    installed: Option<String>,
 }
 
 #[derive(Debug)]
@@ -248,10 +248,10 @@ impl StagedMutation {
     {
         for entry in &self.entries {
             check_cancelled(&is_cancelled)?;
+            let current = checked_destination(entry)?;
             let valid = match &entry.intent.action {
                 EntryAction::Keep => {
-                    fingerprint_path(&entry.intent.destination)?
-                        == entry.intent.expected_fingerprint
+                    current == entry.intent.expected_fingerprint
                         && entry
                             .intent
                             .expected_content_hash
@@ -270,9 +270,7 @@ impl StagedMutation {
                         && fs::read_link(&entry.intent.destination)
                             .is_ok_and(|actual| &actual == target)
                 }
-                EntryAction::Remove => {
-                    fingerprint_path(&entry.intent.destination).as_deref() == Ok("entry-v1-missing")
-                }
+                EntryAction::Remove => current == "entry-v1-missing",
             };
             if !valid {
                 return Err(MutationError::VerificationFailed);
@@ -282,10 +280,23 @@ impl StagedMutation {
     }
 
     pub fn restore(&mut self) -> Result<(), MutationError> {
+        for entry in &self.entries {
+            if entry.installed.is_none() && !entry.backup_created {
+                continue;
+            }
+            let current = checked_destination(entry)?;
+            match &entry.installed {
+                Some(_) => {
+                    verify_staged_action(&entry.intent.action, Some(&entry.intent.destination))?;
+                }
+                None if current == "entry-v1-missing" => {}
+                _ => return Err(MutationError::StaleTarget),
+            }
+        }
         for entry in self.entries.iter_mut().rev() {
-            if entry.installed {
+            if entry.installed.is_some() {
                 remove_no_follow(&entry.intent.destination)?;
-                entry.installed = false;
+                entry.installed = None;
             }
             if entry.backup_created {
                 fs::rename(&entry.backup, &entry.intent.destination)?;
@@ -417,7 +428,7 @@ fn stage_platform(
                 stage: staged_path,
                 backup,
                 backup_created: false,
-                installed: false,
+                installed: None,
             };
             verify_stage(&staged)?;
             Ok(staged)
@@ -517,8 +528,35 @@ fn recheck_entry(entry: &StagedEntry) -> Result<(), MutationError> {
     verify_stage(entry)
 }
 
+fn checked_destination(entry: &StagedEntry) -> Result<String, MutationError> {
+    // 保留项和原本就不存在的移除项没有执行改名，其直接父目录也可能不存在。
+    if entry.installed.is_none() && !entry.backup_created {
+        return fingerprint_path(&entry.intent.destination);
+    }
+    let destination = &entry.intent.destination;
+    let parent = destination.parent().ok_or(MutationError::InvalidRequest)?;
+    if parent_identity(parent)?
+        != entry
+            .parent_identity
+            .unwrap_or(entry.intent.expected_parent)
+        || (entry.backup_created
+            && fingerprint_path(&entry.backup)? != entry.intent.expected_fingerprint)
+    {
+        return Err(MutationError::StaleTarget);
+    }
+    let current = fingerprint_path(destination)?;
+    if entry.installed.as_ref().is_some_and(|id| current != *id) {
+        return Err(MutationError::StaleTarget);
+    }
+    Ok(current)
+}
+
 fn verify_stage(entry: &StagedEntry) -> Result<(), MutationError> {
-    match (&entry.intent.action, &entry.stage) {
+    verify_staged_action(&entry.intent.action, entry.stage.as_deref())
+}
+
+fn verify_staged_action(action: &EntryAction, path: Option<&Path>) -> Result<(), MutationError> {
+    match (action, path) {
         (EntryAction::Materialize { payload_root }, Some(stage)) => {
             verify_materialized(payload_root, stage)
         }
@@ -541,9 +579,11 @@ fn swap_one(entry: &mut StagedEntry) -> Result<(), MutationError> {
         fs::rename(&entry.intent.destination, &entry.backup)?;
         entry.backup_created = true;
     }
-    if let Some(stage) = entry.stage.take() {
+    if let Some(stage) = &entry.stage {
+        let fingerprint = fingerprint_path(stage)?;
         fs::rename(stage, &entry.intent.destination)?;
-        entry.installed = true;
+        entry.stage = None;
+        entry.installed = Some(fingerprint);
     }
     Ok(())
 }

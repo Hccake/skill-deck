@@ -23,9 +23,7 @@ fn write_preflight_rejects_an_already_read_only_parent_without_leaving_files() {
 }
 use environment_engine::payload::build_payload;
 
-#[test]
-fn replace_rechecks_swaps_verifies_and_restores_one_linux_entry_set() {
-    let temp = tempfile::tempdir().unwrap();
+fn swapped_directory(temp: &tempfile::TempDir) -> (StagedMutation, std::path::PathBuf) {
     let destination = temp.path().join("targets/demo");
     std::fs::create_dir_all(&destination).unwrap();
     std::fs::write(destination.join("SKILL.md"), b"old").unwrap();
@@ -49,6 +47,37 @@ fn replace_rechecks_swaps_verifies_and_restores_one_linux_entry_set() {
     staged.swap(|| false).unwrap();
     staged.verify(|| false).unwrap();
     assert_eq!(std::fs::read(destination.join("SKILL.md")).unwrap(), b"new");
+    (staged, destination)
+}
+
+#[test]
+fn verification_rejects_a_replaced_backup_before_lock_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let (staged, _) = swapped_directory(&temp);
+    let backup = staged.recovery_entries().remove(0).backup;
+    std::fs::rename(&backup, temp.path().join("old")).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    assert!(staged.verify(|| false).is_err());
+}
+
+#[test]
+fn rollback_preserves_external_files_and_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut staged, destination) = swapped_directory(&temp);
+    let backup = staged.recovery_entries().remove(0).backup;
+    std::fs::write(destination.join("personal.md"), b"external").unwrap();
+    assert!(staged.restore().is_err());
+    assert_eq!(
+        std::fs::read(destination.join("personal.md")).unwrap(),
+        b"external"
+    );
+    assert_eq!(std::fs::read(backup.join("SKILL.md")).unwrap(), b"old");
+}
+
+#[test]
+fn replace_rechecks_swaps_verifies_and_restores_one_linux_entry_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut staged, destination) = swapped_directory(&temp);
     staged.restore().unwrap();
     assert_eq!(std::fs::read(destination.join("SKILL.md")).unwrap(), b"old");
     staged.cleanup().unwrap();

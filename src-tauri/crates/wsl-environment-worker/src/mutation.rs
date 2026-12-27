@@ -248,15 +248,15 @@ impl MutationManager {
             staged.swap(&is_cancelled)?;
             update_optional_marker_phase(&mut accepted.marker, "inProgress", Some("swapped"));
             self.write_marker(&accepted)?;
-            staged.verify(|| false)?;
-            update_optional_marker_phase(&mut accepted.marker, "inProgress", Some("verified"));
-            self.write_marker(&accepted)?;
             let pending = accepted
                 .request
                 .lock
                 .as_ref()
                 .map(|lock| acquire_lock_writer(lock).map(|writer| (lock, writer)))
                 .transpose()?;
+            staged.verify(|| false)?;
+            update_optional_marker_phase(&mut accepted.marker, "inProgress", Some("verified"));
+            self.write_marker(&accepted)?;
             let lock = match pending
                 .map(|(lock, writer)| apply_lock(lock, &writer))
                 .transpose()

@@ -18,9 +18,9 @@ use crate::application::payload_session::{PayloadLocalSource, PinnedPayloadLease
 use crate::core::mutation::CancellationSignal;
 use crate::core::skill_payload::{PayloadId, SkillPayload};
 use crate::environment::native::entry::{
-    cleanup_entry_set, planned_recovery_paths, preflight_entry_writes, recheck_entry_set,
-    restore_entry_set, stage_entry_set, swap_entry_set, verify_entry_set, NativeEntryAction,
-    NativeEntryIntent, NativeEntrySet,
+    cleanup_entry_set, planned_recovery_paths, preflight_entry_writes, restore_entry_set,
+    stage_entry_set, swap_entry_set, verify_entry_set, NativeEntryAction, NativeEntryIntent,
+    NativeEntrySet,
 };
 use crate::environment::recovery::{
     RecoveryEntryPhase, RecoveryMarker, RecoveryMarkerEntry, RecoveryMarkerKind, RecoveryMarkerRef,
@@ -195,26 +195,23 @@ where
                 if cancellation.is_cancelled() {
                     return Err(TransactionFailure::Entry(AppError::MutationCancelled));
                 }
-                self.entries
-                    .recheck_entries(&staged)
-                    .await
-                    .map_err(TransactionFailure::Entry)?;
+                // swap_entry_set 在首次改名前统一复核全部目录和暂存内容。
                 self.entries
                     .swap(&mut staged)
                     .await
                     .map_err(TransactionFailure::Entry)?;
-                self.entries
-                    .verify(&staged)
-                    .await
-                    .map_err(TransactionFailure::Entry)?;
+                let verify = self.entries.verify(&staged);
                 match lock {
                     Some(lock) => self
                         .locks
-                        .commit(lock)
+                        .commit_verified(lock, verify)
                         .await
                         .map(Some)
                         .map_err(TransactionFailure::Lock),
-                    None => Ok(None),
+                    None => verify
+                        .await
+                        .map(|()| None)
+                        .map_err(TransactionFailure::Entry),
                 }
             }
             .await;
@@ -387,18 +384,6 @@ impl NativePreparedEntryExecutor {
         })
     }
 
-    fn recheck_entries<'a>(
-        &'a self,
-        staged: &'a NativePreparedEntrySet,
-    ) -> BoxFuture<'a, Result<(), AppError>> {
-        let entries = staged.entries.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || recheck_entry_set(&entries))
-                .await
-                .map_err(native_task_error)?
-        })
-    }
-
     fn swap<'a>(
         &'a self,
         staged: &'a mut NativePreparedEntrySet,
@@ -517,13 +502,6 @@ impl PreparedEntryTestDriver for NativePreparedEntryExecutor {
         cancellation: CancellationSignal,
     ) -> BoxFuture<'a, Result<Self::Staged, AppError>> {
         NativePreparedEntryExecutor::stage(self, unit, payloads, cancellation)
-    }
-
-    fn recheck_entries<'a>(
-        &'a self,
-        staged: &'a Self::Staged,
-    ) -> BoxFuture<'a, Result<(), AppError>> {
-        NativePreparedEntryExecutor::recheck_entries(self, staged)
     }
 
     fn swap<'a>(&'a self, staged: &'a mut Self::Staged) -> BoxFuture<'a, Result<(), AppError>> {
@@ -1040,7 +1018,6 @@ mod tests {
                     })
         ));
 
-        executor.recheck_entries(&staged).await.expect("recheck");
         executor.swap(&mut staged).await.expect("swap");
         executor.verify(&staged).await.expect("verify");
         assert_eq!(fs::read(canonical.join("SKILL.md")).unwrap(), b"new");
@@ -1125,7 +1102,6 @@ mod tests {
             )
             .await
             .expect("stage fresh install");
-        executor.recheck_entries(&staged).await.expect("recheck");
         executor.swap(&mut staged).await.expect("swap");
         executor.verify(&staged).await.expect("verify");
 
@@ -1224,9 +1200,10 @@ mod tests {
     }
 
     impl PreparedLockCommitter for FailingLockCommitter {
-        fn commit<'a>(
+        fn commit_verified<'a>(
             &'a self,
             _mutation: &'a PreparedLockMutation,
+            verify: BoxFuture<'a, Result<(), AppError>>,
         ) -> BoxFuture<
             'a,
             Result<
@@ -1235,6 +1212,9 @@ mod tests {
             >,
         > {
             Box::pin(async move {
+                verify.await.map_err(
+                    crate::storage::atomic_document::DocumentWriteFailure::not_published,
+                )?;
                 if self.block_restore {
                     // The production entry set has already moved the original
                     // directory into its backup. A nonempty replacement makes

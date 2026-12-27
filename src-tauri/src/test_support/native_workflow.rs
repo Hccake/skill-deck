@@ -282,13 +282,6 @@ impl PreparedEntryTestDriver for SelectiveVerifyFailureEntryExecutor {
         })
     }
 
-    fn recheck_entries<'a>(
-        &'a self,
-        staged: &'a Self::Staged,
-    ) -> BoxFuture<'a, Result<(), AppError>> {
-        self.inner.recheck_entries(&staged.inner)
-    }
-
     fn swap<'a>(&'a self, staged: &'a mut Self::Staged) -> BoxFuture<'a, Result<(), AppError>> {
         self.inner.swap(&mut staged.inner)
     }
@@ -327,13 +320,6 @@ impl PreparedEntryTestDriver for VerifyFailureEntryExecutor {
         cancellation: CancellationSignal,
     ) -> BoxFuture<'a, Result<Self::Staged, AppError>> {
         self.inner.stage(unit, payloads, cancellation)
-    }
-
-    fn recheck_entries<'a>(
-        &'a self,
-        staged: &'a Self::Staged,
-    ) -> BoxFuture<'a, Result<(), AppError>> {
-        self.inner.recheck_entries(staged)
     }
 
     fn swap<'a>(&'a self, staged: &'a mut Self::Staged) -> BoxFuture<'a, Result<(), AppError>> {
@@ -383,13 +369,15 @@ struct RejectingLockCommitter {
 }
 
 impl PreparedLockCommitter for RejectingLockCommitter {
-    fn commit<'a>(
+    fn commit_verified<'a>(
         &'a self,
         _mutation: &'a PreparedLockMutation,
+        verify: BoxFuture<'a, Result<(), AppError>>,
     ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
-        self.attempted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
+        Box::pin(async move {
+            verify.await.map_err(DocumentWriteFailure::not_published)?;
+            self.attempted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Err(DocumentWriteFailure::not_published(
                 AppError::ExecutionFailed {
                     message: "injected Manage Agents lock failure".to_string(),
@@ -2337,13 +2325,6 @@ mod update_lifecycle {
             })
         }
 
-        fn recheck_entries<'a>(
-            &'a self,
-            staged: &'a Self::Staged,
-        ) -> BoxFuture<'a, Result<(), AppError>> {
-            self.inner.recheck_entries(staged)
-        }
-
         fn swap<'a>(&'a self, staged: &'a mut Self::Staged) -> BoxFuture<'a, Result<(), AppError>> {
             self.inner.swap(staged)
         }
@@ -2721,8 +2702,16 @@ mod update_lifecycle {
             names: &[&str],
             together: bool,
         ) -> Result<(), AppError> {
-            let clones_before = self.clone_count();
-            let discovery = SourceDiscoveryService::with_git_transport(
+            let units = self.install_units(reference, names, together).await?;
+            assert_succeeded(&units);
+            Ok(())
+        }
+
+        async fn discover_install_source(
+            &self,
+            reference: &str,
+        ) -> crate::application::source_acquisition::FetchResult {
+            SourceDiscoveryService::with_git_transport(
                 self.payloads.clone(),
                 self.git_transport.clone(),
             )
@@ -2742,7 +2731,15 @@ mod update_lifecycle {
                 CancellationSignal::default(),
             )
             .await
-            .expect("discover lifecycle source");
+            .expect("discover lifecycle source")
+        }
+
+        async fn install_payloads(
+            &self,
+            reference: &str,
+            names: &[&str],
+        ) -> (DiscoverySessionHandle, Vec<AcquiredPayloadHandle>) {
+            let discovery = self.discover_install_source(reference).await;
             let handles = SelectedPayloadAcquisitionService::new(self.payloads.clone())
                 .acquire(AcquireSelectedPayloadsRequest {
                     discovery_session: discovery.discovery_session.clone(),
@@ -2753,7 +2750,14 @@ mod update_lifecycle {
                 })
                 .await
                 .expect("acquire lifecycle payloads");
-            let install = InstallService::new(
+            (discovery.discovery_session, handles)
+        }
+
+        fn installer(
+            &self,
+        ) -> InstallService<impl crate::application::install::InstallPlanner, RuntimePlanExecutor>
+        {
+            InstallService::new(
                 self.payloads.clone(),
                 ConcreteInstallPlanner::new(
                     self.facts.clone(),
@@ -2763,7 +2767,49 @@ mod update_lifecycle {
                     Arc::new(EmptyLibraryCandidateSource),
                 ),
                 self.executor(),
-            );
+            )
+        }
+
+        async fn install_request(
+            &self,
+            discovery: &DiscoverySessionHandle,
+            skills: Vec<String>,
+            payloads: Vec<AcquiredPayloadHandle>,
+        ) -> InstallRequest {
+            let context = self.context();
+            let selection_facts = ScopePlanningSnapshotSource::snapshot(&self.facts, &context)
+                .await
+                .expect("load lifecycle Agent selection facts");
+            let agent_selection = test_submission_for_agents_and_own_directories(
+                &context,
+                &selection_facts.agent_runtime,
+                &selection_facts.eve_targets,
+                &selection_facts.resolved_context.skill_root,
+                &self.targets,
+                &["codebuddy", "minimax-code", "custom-test"],
+                InstallMode::Copy,
+            )
+            .await;
+            InstallRequest {
+                context,
+                source: self.remote.source(),
+                discovery_session: discovery.clone(),
+                payloads,
+                skills,
+                agent_selection,
+                acknowledge_redirect: true,
+            }
+        }
+
+        async fn install_units(
+            &self,
+            reference: &str,
+            names: &[&str],
+            together: bool,
+        ) -> Result<Vec<MutationUnitResult>, AppError> {
+            let clones_before = self.clone_count();
+            let (discovery, handles) = self.install_payloads(reference, names).await;
+            let install = self.installer();
             let mut batches = Vec::new();
             if together {
                 batches.push((names.iter().map(|name| name.to_string()).collect(), handles));
@@ -2775,42 +2821,20 @@ mod update_lifecycle {
                         .map(|(name, handle)| (vec![name.to_string()], vec![handle])),
                 );
             }
+            let mut units = Vec::new();
             for (skills, payloads) in batches {
-                let context = self.context();
-                let selection_facts = ScopePlanningSnapshotSource::snapshot(&self.facts, &context)
-                    .await
-                    .expect("load lifecycle Agent selection facts");
-                let agent_selection = test_submission_for_agents_and_own_directories(
-                    &context,
-                    &selection_facts.agent_runtime,
-                    &selection_facts.eve_targets,
-                    &selection_facts.resolved_context.skill_root,
-                    &self.targets,
-                    &["codebuddy", "minimax-code", "custom-test"],
-                    InstallMode::Copy,
-                )
-                .await;
-                let request = InstallRequest {
-                    context,
-                    source: self.remote.source(),
-                    discovery_session: discovery.discovery_session.clone(),
-                    payloads,
-                    skills,
-                    agent_selection,
-                    acknowledge_redirect: true,
-                };
+                let request = self.install_request(&discovery, skills, payloads).await;
                 let preview_outcome = install.preview(&request).await?;
                 let InstallPreviewOutcome::Ready { preview } = preview_outcome else {
                     panic!("expected ready lifecycle install preview");
                 };
                 let installed = install
                     .execute(&request, preview.token, CancellationSignal::default())
-                    .await
-                    .expect("execute lifecycle install");
-                assert_succeeded(&installed.units);
+                    .await?;
+                units.extend(installed.units);
             }
             assert_eq!(self.clone_count(), clones_before + 1);
-            Ok(())
+            Ok(units)
         }
 
         async fn check_automatic(&self) {
@@ -3247,6 +3271,54 @@ mod update_lifecycle {
             assert!(problem.contains(expected));
         }
         assert!(!problem.contains("shared") && !problem.contains("cli-only"));
+    }
+
+    #[tokio::test]
+    async fn native_reinstall_preserves_edits_made_while_waiting_for_lock() {
+        use tokio::time::{sleep, timeout, Duration};
+
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install_names("main", &["alpha"], false).await;
+        let lock = fixture.project_path.join("skills-lock.json");
+        let old = fs::read(&lock).unwrap();
+        let file = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        let original = fs::read(&file).unwrap();
+        fixture.remote.publish_change("alpha");
+        // 本地 Git 和预览在持锁前完成，避免并行测试消耗文件互斥的有效期。
+        let (discovery, handles) = fixture.install_payloads("main", &["alpha"]).await;
+        let request = fixture
+            .install_request(&discovery, vec!["alpha".into()], handles)
+            .await;
+        let installer = fixture.installer();
+        let InstallPreviewOutcome::Ready { preview } = installer.preview(&request).await.unwrap()
+        else {
+            panic!("expected reinstall preview");
+        };
+        let writer = environment_engine::lock::Writer::acquire(&lock).unwrap();
+        let install = installer.execute(&request, preview.token, CancellationSignal::default());
+        tokio::pin!(install);
+        let swapped = async {
+            while fs::read(&file)
+                .ok()
+                .is_none_or(|content| content == original)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut install => panic!("unexpected early result: {result:?}"),
+            result = timeout(Duration::from_secs(4), swapped) => result.unwrap(),
+        }
+        assert!(timeout(Duration::from_millis(100), &mut install)
+            .await
+            .is_err());
+        fs::write(&file, b"external edit").unwrap();
+        drop(writer);
+        let units = install.await.unwrap().units;
+        assert_eq!(units[0].status, MutationUnitStatus::RecoveryRequired);
+        assert!(!units[0].lock_committed);
+        assert_eq!(fs::read(file).unwrap(), b"external edit");
+        assert_eq!(fs::read(lock).unwrap(), old);
     }
 
     #[tokio::test]

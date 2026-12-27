@@ -38,18 +38,23 @@ impl RuntimeLockCommitter {
 
 #[cfg(test)]
 impl<I: AtomicDocumentIo> PreparedLockCommitter for LockPlanCommitter<I> {
-    fn commit<'a>(
+    fn commit_verified<'a>(
         &'a self,
         mutation: &'a PreparedLockMutation,
+        verify: BoxFuture<'a, Result<(), AppError>>,
     ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
-        Box::pin(async move { self.commit(mutation.clone()).await })
+        Box::pin(async move {
+            verify.await.map_err(DocumentWriteFailure::not_published)?;
+            self.commit(mutation.clone()).await
+        })
     }
 }
 
 impl PreparedLockCommitter for RuntimeLockCommitter {
-    fn commit<'a>(
+    fn commit_verified<'a>(
         &'a self,
         mutation: &'a PreparedLockMutation,
+        verify: BoxFuture<'a, Result<(), AppError>>,
     ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
         Box::pin(async move {
             if mutation.target.environment != EnvironmentRef::Native {
@@ -58,6 +63,7 @@ impl PreparedLockCommitter for RuntimeLockCommitter {
                 ));
             }
             let io = NativeLockDocumentIo::acquire(&mutation.target).await?;
+            verify.await.map_err(DocumentWriteFailure::not_published)?;
             LockPlanCommitter::new(Arc::new(io))
                 .commit(mutation.clone())
                 .await
@@ -258,11 +264,12 @@ impl MutationPlanExecutor for RuntimePlanExecutor {
 struct SharedLocks(Arc<dyn PreparedLockCommitter>);
 
 impl PreparedLockCommitter for SharedLocks {
-    fn commit<'a>(
+    fn commit_verified<'a>(
         &'a self,
         mutation: &'a PreparedLockMutation,
+        verify: BoxFuture<'a, Result<(), AppError>>,
     ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
-        self.0.commit(mutation)
+        self.0.commit_verified(mutation, verify)
     }
 }
 
@@ -419,9 +426,10 @@ mod tests {
     struct NoLocks;
 
     impl PreparedLockCommitter for NoLocks {
-        fn commit<'a>(
+        fn commit_verified<'a>(
             &'a self,
             _mutation: &'a PreparedLockMutation,
+            _verify: BoxFuture<'a, Result<(), AppError>>,
         ) -> BoxFuture<'a, Result<LockCommitReceipt, DocumentWriteFailure>> {
             Box::pin(async { panic!("test plan has no lock mutation") })
         }

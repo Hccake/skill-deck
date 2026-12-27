@@ -42,7 +42,7 @@ struct StagedEntry {
     staged_path: Option<PathBuf>,
     backup_path: PathBuf,
     backup_created: bool,
-    installed: bool,
+    installed: Option<EntryFingerprint>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,49 +63,57 @@ pub fn stage_entry_set(intents: &[NativeEntryIntent]) -> Result<NativeEntrySet, 
     preflight_initial_intents(intents)?;
     let mut entries = Vec::with_capacity(intents.len());
     for intent in intents {
-        let parent = intent
-            .destination
-            .parent()
-            .ok_or_else(|| unsafe_destination(&intent.destination))?;
-        let parent_identity = if matches!(intent.action, NativeEntryAction::Keep) {
-            intent.target.physical_parent.clone()
-        } else {
-            fs::create_dir_all(parent)?;
-            physical_parent_identity(parent)?
-        };
-        let backup_path = unique_sibling(&intent.destination, "backup")?;
-        let staged_path = match &intent.action {
-            NativeEntryAction::Keep => None,
-            NativeEntryAction::Materialize { payload } => {
-                let stage = unique_sibling(&intent.destination, "stage")?;
-                if let Err(error) = materialize_payload(payload, &stage) {
-                    let _ = remove_entry_no_follow(&stage);
-                    cleanup_staged(&mut entries);
-                    return Err(error);
-                }
-                Some(stage)
+        match stage_one(intent) {
+            Ok(entry) => entries.push(entry),
+            Err(error) => {
+                cleanup_staged(&mut entries);
+                return Err(error);
             }
-            NativeEntryAction::Symlink { target } => {
-                let stage = unique_sibling(&intent.destination, "stage")?;
-                if let Err(error) = create_directory_link(target, &stage) {
-                    let _ = remove_entry_no_follow(&stage);
-                    cleanup_staged(&mut entries);
-                    return Err(error);
-                }
-                Some(stage)
-            }
-            NativeEntryAction::Remove => None,
-        };
-        entries.push(StagedEntry {
-            intent: intent.clone(),
-            parent_identity,
-            staged_path,
-            backup_path,
-            backup_created: false,
-            installed: false,
-        });
+        }
     }
     Ok(NativeEntrySet { entries })
+}
+
+fn stage_one(intent: &NativeEntryIntent) -> Result<StagedEntry, AppError> {
+    let parent = intent
+        .destination
+        .parent()
+        .ok_or_else(|| unsafe_destination(&intent.destination))?;
+    let parent_identity = if matches!(intent.action, NativeEntryAction::Keep) {
+        intent.target.physical_parent.clone()
+    } else {
+        fs::create_dir_all(parent)?;
+        physical_parent_identity(parent)?
+    };
+    let backup_path = unique_sibling(&intent.destination, "backup")?;
+    let staged_path = match &intent.action {
+        NativeEntryAction::Keep => None,
+        NativeEntryAction::Materialize { payload } => {
+            let stage = unique_sibling(&intent.destination, "stage")?;
+            if let Err(error) = materialize_payload(payload, &stage) {
+                let _ = remove_entry_no_follow(&stage);
+                return Err(error);
+            }
+            Some(stage)
+        }
+        NativeEntryAction::Symlink { target } => {
+            let stage = unique_sibling(&intent.destination, "stage")?;
+            if let Err(error) = create_directory_link(target, &stage) {
+                let _ = remove_entry_no_follow(&stage);
+                return Err(error);
+            }
+            Some(stage)
+        }
+        NativeEntryAction::Remove => None,
+    };
+    Ok(StagedEntry {
+        intent: intent.clone(),
+        parent_identity,
+        staged_path,
+        backup_path,
+        backup_created: false,
+        installed: None,
+    })
 }
 
 pub fn preflight_entry_writes(intents: &[NativeEntryIntent]) -> Result<(), AppError> {
@@ -222,7 +230,7 @@ pub fn recheck_entry_set(entries: &NativeEntrySet) -> Result<(), AppError> {
         {
             return Err(AppError::StaleTarget);
         }
-        preflight_staged_entry(entry)?;
+        verify_staged_action(&entry.intent.action, entry.staged_path.as_deref())?;
         if !matches!(entry.intent.action, NativeEntryAction::Keep) {
             preflight_atomic_replace(parent)?;
         }
@@ -230,9 +238,37 @@ pub fn recheck_entry_set(entries: &NativeEntrySet) -> Result<(), AppError> {
     Ok(())
 }
 
+fn checked_destination(
+    entry: &StagedEntry,
+) -> Result<crate::environment::native::tree::NativeEntryInspection, AppError> {
+    let current = inspect_entry_no_follow(&entry.intent.destination)?;
+    if matches!(entry.intent.action, NativeEntryAction::Keep) {
+        return Ok(current);
+    }
+    let destination = &entry.intent.destination;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| unsafe_destination(destination))?;
+    if physical_parent_identity(parent)? != entry.parent_identity
+        || (entry.backup_created
+            && inspect_entry_no_follow(&entry.backup_path)?.fingerprint
+                != entry.intent.expected_fingerprint)
+    {
+        return Err(AppError::StaleTarget);
+    }
+    if entry
+        .installed
+        .as_ref()
+        .is_some_and(|id| current.fingerprint != *id)
+    {
+        return Err(AppError::StaleTarget);
+    }
+    Ok(current)
+}
+
 pub fn verify_entry_set(entries: &NativeEntrySet) -> Result<(), AppError> {
     for entry in &entries.entries {
-        let inspected = inspect_entry_no_follow(&entry.intent.destination)?;
+        let inspected = checked_destination(entry)?;
         let valid = match &entry.intent.action {
             NativeEntryAction::Keep => {
                 inspected.fingerprint == entry.intent.expected_fingerprint
@@ -268,10 +304,24 @@ pub fn verify_entry_set(entries: &NativeEntrySet) -> Result<(), AppError> {
 }
 
 pub fn restore_entry_set(entries: &mut NativeEntrySet) -> Result<(), AppError> {
+    // 先核对整组，避免回退一半才发现其他目录已被外部改写。
+    for entry in &entries.entries {
+        if entry.installed.is_none() && !entry.backup_created {
+            continue;
+        }
+        let current = checked_destination(entry)?;
+        match &entry.installed {
+            Some(_) => {
+                verify_staged_action(&entry.intent.action, Some(&entry.intent.destination))?;
+            }
+            None if current.kind == NativeEntryKind::Missing => {}
+            _ => return Err(AppError::StaleTarget),
+        }
+    }
     for entry in entries.entries.iter_mut().rev() {
-        if entry.installed {
+        if entry.installed.is_some() {
             remove_entry_no_follow(&entry.intent.destination)?;
-            entry.installed = false;
+            entry.installed = None;
         }
         if entry.backup_created {
             fs::rename(&entry.backup_path, &entry.intent.destination)?;
@@ -368,9 +418,11 @@ fn swap_one(entry: &mut StagedEntry) -> Result<(), AppError> {
         fs::rename(&entry.intent.destination, &entry.backup_path)?;
         entry.backup_created = true;
     }
-    if let Some(stage) = entry.staged_path.take() {
+    if let Some(stage) = &entry.staged_path {
+        let fingerprint = inspect_entry_no_follow(stage)?.fingerprint;
         fs::rename(stage, &entry.intent.destination)?;
-        entry.installed = true;
+        entry.staged_path = None;
+        entry.installed = Some(fingerprint);
     }
     Ok(())
 }
@@ -401,8 +453,8 @@ pub(crate) fn materialize_payload(
     Ok(())
 }
 
-fn preflight_staged_entry(entry: &StagedEntry) -> Result<(), AppError> {
-    match (&entry.intent.action, &entry.staged_path) {
+fn verify_staged_action(action: &NativeEntryAction, path: Option<&Path>) -> Result<(), AppError> {
+    match (action, path) {
         (NativeEntryAction::Materialize { payload }, Some(stage)) => {
             verify_materialized_payload(payload, stage)
         }
@@ -418,10 +470,7 @@ fn preflight_staged_entry(entry: &StagedEntry) -> Result<(), AppError> {
             Ok(())
         }
         (NativeEntryAction::Keep | NativeEntryAction::Remove, None) => Ok(()),
-        _ => Err(stage_preflight_failed(
-            &entry.intent.destination,
-            "staged action shape mismatch",
-        )),
+        _ => Err(AppError::StaleTarget),
     }
 }
 
@@ -536,8 +585,10 @@ fn unique_sibling(destination: &Path, kind: &str) -> Result<PathBuf, AppError> {
     })?;
     for _ in 0..8 {
         let candidate = parent.join(format!(".skill-deck-{kind}-{}", Uuid::new_v4().simple()));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error.into()),
+            Ok(_) => continue,
         }
     }
     Err(AppError::ExecutionFailed {
@@ -874,8 +925,93 @@ mod tests {
             verify_entry_set(&entries),
             Err(AppError::ExecutionFailed { .. })
         ));
-        restore_entry_set(&mut entries).expect("restore");
-        cleanup_entry_set(entries).expect("cleanup");
+        let backup = planned_recovery_paths(&entries).remove(0).backup;
+        assert!(restore_entry_set(&mut entries).is_err());
+        assert_eq!(fs::read(destination.join("SKILL.md")).unwrap(), b"tampered");
+        assert_eq!(fs::read(backup.join("SKILL.md")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn rollback_preserves_external_files_and_backup() {
+        let root = tempdir().unwrap();
+        let destination = existing_destination(root.path(), "demo", b"old");
+        let mut entries =
+            stage_entry_set(&[intent(root.path(), destination.clone(), payload())]).unwrap();
+        let backup = planned_recovery_paths(&entries).remove(0).backup;
+        swap_entry_set(&mut entries).unwrap();
+        verify_entry_set(&entries).unwrap();
+        fs::write(destination.join("personal.md"), b"external").unwrap();
+        assert!(restore_entry_set(&mut entries).is_err());
+        assert_eq!(
+            fs::read(destination.join("personal.md")).unwrap(),
+            b"external"
+        );
+        assert_eq!(fs::read(backup.join("SKILL.md")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn later_parent_failure_cleans_earlier_stages() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let existing = existing_destination(&root, "demo", b"old");
+        let parent = root.join("other");
+        fs::create_dir(&parent).unwrap();
+        let destination = parent.join("nested/demo");
+        let projection = project_target(&destination, native_backend()).unwrap();
+        let intents = [
+            intent(&root, existing, payload()),
+            NativeEntryIntent {
+                target: projection.key,
+                destination,
+                expected_fingerprint: projection.fingerprint,
+                expected_content_manifest_hash: None,
+                action: NativeEntryAction::Materialize { payload: payload() },
+            },
+        ];
+        preflight_entry_writes(&intents).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = stage_entry_set(&intents);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rollback_preserves_a_replacement_directory_with_identical_contents() {
+        let root = tempdir().unwrap();
+        let destination = existing_destination(root.path(), "demo", b"old");
+        let payload = payload();
+        let mut entries =
+            stage_entry_set(&[intent(root.path(), destination.clone(), payload.clone())]).unwrap();
+        swap_entry_set(&mut entries).unwrap();
+        fs::rename(&destination, root.path().join("moved")).unwrap();
+        materialize_payload(&payload, &destination).unwrap();
+        assert!(restore_entry_set(&mut entries).is_err());
+        assert_eq!(
+            fs::read(destination.join("SKILL.md")).unwrap(),
+            b"new skill"
+        );
+    }
+
+    #[test]
+    fn rollback_keeps_a_retargeted_link() {
+        let root = tempdir().unwrap();
+        let destination = existing_destination(root.path(), "demo", b"old");
+        let original = existing_destination(root.path(), "first", b"a");
+        let other = existing_destination(root.path(), "other", b"b");
+        let mut link = intent(root.path(), destination.clone(), payload());
+        link.action = NativeEntryAction::Symlink { target: original };
+        let mut entries = stage_entry_set(&[link]).unwrap();
+        swap_entry_set(&mut entries).unwrap();
+        remove_entry_no_follow(&destination).unwrap();
+        create_directory_link(&other, &destination).unwrap();
+        assert!(restore_entry_set(&mut entries).is_err());
+        assert_eq!(
+            fs::canonicalize(&destination).unwrap(),
+            fs::canonicalize(&other).unwrap()
+        );
     }
 
     #[test]
