@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::application::library_update::PreparedLibraryUpdate;
-use crate::application::skill_libraries::UpdateLibrarySkillsRequest;
+use crate::application::runtime_admission::{MutationPermit, RuntimeAdmissionCoordinator};
+use crate::application::skill_libraries::LibraryId;
 use crate::application::update::PreparedUpdate;
-use crate::core::mutation::CancellationSignal;
-use crate::environment::types::SkillLocationRef;
+use crate::core::mutation::{CancellationSignal, MutationKind};
+use crate::environment::types::{EnvironmentRef, SkillLocationRef};
 use crate::error::AppError;
 
 pub enum PreparedUpdates {
@@ -15,6 +16,16 @@ pub enum PreparedUpdates {
 }
 
 impl PreparedUpdates {
+    fn target(&self) -> PreparationTarget {
+        match self {
+            Self::Direct(prepared) => PreparationTarget::Direct(prepared.request.context.clone()),
+            Self::Library(prepared) => PreparationTarget::Library(
+                prepared.request.environment.clone(),
+                prepared.request.library_id.clone(),
+            ),
+        }
+    }
+
     fn expire_payloads(&mut self, now: u64) -> Option<u64> {
         match self {
             Self::Direct(value) => {
@@ -36,10 +47,10 @@ fn epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[derive(Clone)]
-pub enum PreparationTarget {
+#[derive(PartialEq, Eq)]
+enum PreparationTarget {
     Direct(SkillLocationRef),
-    Library(UpdateLibrarySkillsRequest),
+    Library(EnvironmentRef, LibraryId),
 }
 
 struct Operation {
@@ -100,33 +111,83 @@ impl UpdatePreparations {
         })
     }
 
-    pub fn target(&self, id: &str, owner: &str) -> Result<PreparationTarget, AppError> {
-        let operations = self.operations.lock().map_err(|_| AppError::StaleContext)?;
-        let operation = operations
-            .get(id)
-            .filter(|operation| operation.owner == owner)
-            .ok_or(AppError::StalePayload)?;
-        match operation.prepared.as_ref().ok_or(AppError::StalePayload)? {
-            PreparedUpdates::Direct(prepared) => {
-                Ok(PreparationTarget::Direct(prepared.request.context.clone()))
+    pub fn claim_direct(
+        &self,
+        id: &str,
+        owner: &str,
+        admission: &RuntimeAdmissionCoordinator,
+    ) -> Result<(PreparedUpdate, MutationPermit), AppError> {
+        let (prepared, permit) = self.claim(id, owner, |target| match target {
+            PreparationTarget::Direct(context) => {
+                admission.begin_mutation(MutationKind::Update, context.clone())
             }
-            PreparedUpdates::Library(prepared) => {
-                Ok(PreparationTarget::Library(prepared.request.clone()))
-            }
+            _ => Err(AppError::StaleContext),
+        })?;
+        match prepared {
+            PreparedUpdates::Direct(update) => Ok((update, permit)),
+            _ => Err(AppError::StaleContext),
         }
     }
 
-    pub fn take(&self, id: &str, owner: &str) -> Result<PreparedUpdates, AppError> {
-        let mut operations = self.operations.lock().map_err(|_| AppError::StaleContext)?;
-        operations
-            .get(id)
-            .filter(|operation| operation.owner == owner && operation.prepared.is_some())
-            .ok_or(AppError::StalePayload)?;
-        let mut operation = operations.remove(id).ok_or(AppError::StalePayload)?;
-        if let Some(prepared) = &mut operation.prepared {
-            prepared.expire_payloads(epoch_ms());
+    pub fn claim_library(
+        &self,
+        id: &str,
+        owner: &str,
+        admission: &RuntimeAdmissionCoordinator,
+    ) -> Result<(PreparedLibraryUpdate, MutationPermit), AppError> {
+        let (prepared, permit) = self.claim(id, owner, |target| match target {
+            PreparationTarget::Library(environment, library_id) => admission
+                .begin_library_mutation(
+                    MutationKind::ManageLibraries,
+                    environment.clone(),
+                    library_id.as_str().to_string(),
+                ),
+            _ => Err(AppError::StaleContext),
+        })?;
+        match prepared {
+            PreparedUpdates::Library(update) => Ok((update, permit)),
+            _ => Err(AppError::StaleContext),
         }
-        operation.prepared.ok_or(AppError::StalePayload)
+    }
+
+    fn claim(
+        &self,
+        id: &str,
+        owner: &str,
+        admit: impl FnOnce(&PreparationTarget) -> Result<MutationPermit, AppError>,
+    ) -> Result<(PreparedUpdates, MutationPermit), AppError> {
+        let (nonce, target) = {
+            let operations = self.operations.lock().map_err(|_| AppError::StaleContext)?;
+            let operation = operations
+                .get(id)
+                .filter(|op| op.owner == owner)
+                .ok_or(AppError::StalePayload)?;
+            (
+                operation.nonce,
+                operation
+                    .prepared
+                    .as_ref()
+                    .ok_or(AppError::StalePayload)?
+                    .target(),
+            )
+        };
+        // 申请许可会通知窗口，期间登记可能取消或被同一窗口替换。
+        let permit = admit(&target)?;
+        let mut prepared = {
+            let mut operations = self.operations.lock().map_err(|_| AppError::StaleContext)?;
+            operations
+                .get(id)
+                .filter(|op| op.owner == owner && op.nonce == nonce)
+                .and_then(|op| op.prepared.as_ref())
+                .filter(|prepared| prepared.target() == target)
+                .ok_or(AppError::StalePayload)?;
+            operations
+                .remove(id)
+                .and_then(|op| op.prepared)
+                .ok_or(AppError::StalePayload)?
+        };
+        prepared.expire_payloads(epoch_ms());
+        Ok((prepared, permit))
     }
 
     pub fn cancel(&self, id: &str, owner: &str) -> Result<(), AppError> {

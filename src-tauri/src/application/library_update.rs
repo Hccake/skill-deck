@@ -103,6 +103,27 @@ pub struct PreparedLibraryUpdate {
 }
 
 impl PreparedLibraryUpdate {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            request: UpdateLibrarySkillsRequest {
+                environment: crate::environment::types::EnvironmentRef::Native,
+                library_id: crate::application::skill_libraries::LibraryId::parse("lib-one"),
+                skill_names: vec!["demo".into()],
+            },
+            preview: PreparedLibraryUpdatePreview {
+                path_changes: None,
+                skill_names: Vec::new(),
+                blocked: Vec::new(),
+                redirected_download_hosts: Vec::new(),
+                download_redirects: None,
+            },
+            items: Vec::new(),
+            sources: Vec::new(),
+            source_by_skill: BTreeMap::new(),
+        }
+    }
+
     pub fn expires_at_epoch_ms(&self) -> Option<u64> {
         self.items
             .iter()

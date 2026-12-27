@@ -4,8 +4,8 @@ use crate::application::update::{
     PreparedUpdatePreview, UpdateCheckRequest, UpdateCheckResponse, UpdateExecutionProgress,
     UpdateExecutionStage, UpdateRequest, UpdateResponse,
 };
-use crate::application::update_preparation::{PreparationTarget, PreparedUpdates};
-use crate::core::mutation::{MutationKind, MutationPhase, MutationProgress};
+use crate::application::update_preparation::PreparedUpdates;
+use crate::core::mutation::{MutationPhase, MutationProgress};
 use crate::environment::runtime::ObservedEntryId;
 use crate::error::AppError;
 use crate::runtime::RuntimeServiceGraph;
@@ -59,21 +59,11 @@ pub async fn execute_update(
     window: WebviewWindow,
     runtime: State<'_, RuntimeServiceGraph>,
 ) -> Result<UpdateResponse, AppError> {
-    let PreparationTarget::Direct(context) = runtime
-        .update_preparations()
-        .target(&operation_id, window.label())?
-    else {
-        return Err(AppError::StaleContext);
-    };
-    let guard = runtime
-        .admission()
-        .begin_mutation(MutationKind::Update, context.clone())?;
-    let PreparedUpdates::Direct(prepared) = runtime
-        .update_preparations()
-        .take(&operation_id, window.label())?
-    else {
-        return Err(AppError::StaleContext);
-    };
+    let (prepared, guard) = runtime.update_preparations().claim_direct(
+        &operation_id,
+        window.label(),
+        runtime.admission(),
+    )?;
     guard.transition(MutationPhase::Validating, None, true);
     let result = runtime
         .update()

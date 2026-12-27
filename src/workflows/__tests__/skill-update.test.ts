@@ -50,6 +50,16 @@ describe('skill update workflow', () => {
     });
   });
 
+  it('cancels a direct preparation when a mutation is already running', async () => {
+    mocks.prepareUpdate.mockResolvedValue(preview());
+    mocks.executeUpdate.mockRejectedValue({ kind: 'mutationBusy' });
+    await useSkillUpdateWorkflow.getState().open(context, ['demo']);
+    const id = useSkillUpdateWorkflow.getState().operationId;
+    await useSkillUpdateWorkflow.getState().confirm();
+    expect(mocks.cancelUpdatePreparation).toHaveBeenCalledWith(id);
+    expect(useSkillUpdateWorkflow.getState()).toMatchObject({ phase: 'result', operationId: null });
+  });
+
   it('preserves reacquisition through a stale-preview retry and resets it for a normal update', async () => {
     mocks.prepareUpdate.mockResolvedValue(preview());
     await useSkillUpdateWorkflow.getState().open(context, ['demo'], false, 'reacquire');

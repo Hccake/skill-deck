@@ -15,7 +15,7 @@ use crate::application::skill_libraries::{
     SkillLibraryDetail, UpdateLibrarySkillsRequest,
 };
 use crate::application::update::{UpdateCheckMode, UpdateCheckResponse};
-use crate::application::update_preparation::{PreparationTarget, PreparedUpdates};
+use crate::application::update_preparation::PreparedUpdates;
 use crate::core::mutation::{CancellationSignal, MutationKind, MutationPhase};
 use crate::environment::types::EnvironmentRef;
 use crate::environment::types::SkillLocationRef;
@@ -156,23 +156,11 @@ pub async fn update_library_skills(
     window: WebviewWindow,
     runtime: State<'_, RuntimeServiceGraph>,
 ) -> Result<LibraryUpdateResponse, AppError> {
-    let PreparationTarget::Library(request) = runtime
-        .update_preparations()
-        .target(&operation_id, window.label())?
-    else {
-        return Err(AppError::StaleContext);
-    };
-    let permit = runtime.admission().begin_library_mutation(
-        MutationKind::ManageLibraries,
-        request.environment.clone(),
-        request.library_id.as_str().to_string(),
+    let (prepared, permit) = runtime.update_preparations().claim_library(
+        &operation_id,
+        window.label(),
+        runtime.admission(),
     )?;
-    let PreparedUpdates::Library(prepared) = runtime
-        .update_preparations()
-        .take(&operation_id, window.label())?
-    else {
-        return Err(AppError::StaleContext);
-    };
     permit.transition(MutationPhase::Validating, None, true);
     let result = runtime
         .library_update()

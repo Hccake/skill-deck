@@ -1811,31 +1811,94 @@ mod tests {
         }
     }
 
+    fn prepared() -> crate::application::update_preparation::PreparedUpdates {
+        use crate::application::update_preparation::PreparedUpdates;
+        PreparedUpdates::Direct(PreparedUpdate {
+            request: UpdateRequest {
+                context: SkillLocationRef {
+                    environment: EnvironmentRef::Native,
+                    scope: SkillLocation::Global,
+                },
+                skill_names: vec!["demo".into()],
+            },
+            preview: PreparedUpdatePreview {
+                sources: Vec::new(),
+                path_base: None,
+                skills: Vec::new(),
+                blocked: Vec::new(),
+                redirected_download_hosts: Vec::new(),
+            },
+            items: Vec::new(),
+            sources: Vec::new(),
+            source_by_skill: Default::default(),
+        })
+    }
+
     #[test]
-    fn cancellation_and_window_replacement_cannot_publish_late_results() {
+    fn confirmation_cannot_consume_a_new_registration_during_admission() {
+        use crate::application::library_update::PreparedLibraryUpdate;
+        use crate::application::runtime_admission::RuntimeAdmissionCoordinator;
         use crate::application::update_preparation::{PreparedUpdates, UpdatePreparations};
 
-        let prepared = || {
-            PreparedUpdates::Direct(PreparedUpdate {
-                request: UpdateRequest {
-                    context: SkillLocationRef {
-                        environment: EnvironmentRef::Native,
-                        scope: SkillLocation::Global,
-                    },
-                    skill_names: vec!["demo".into()],
-                },
-                preview: PreparedUpdatePreview {
-                    sources: Vec::new(),
-                    path_base: None,
-                    skills: Vec::new(),
-                    blocked: Vec::new(),
-                    redirected_download_hosts: Vec::new(),
-                },
-                items: Vec::new(),
-                sources: Vec::new(),
-                source_by_skill: Default::default(),
-            })
+        let library = || PreparedUpdates::Library(PreparedLibraryUpdate::empty_for_test());
+        let PreparedUpdates::Direct(mut project) = prepared() else {
+            unreachable!()
         };
+        project.request.context.scope = SkillLocation::Project {
+            project_id: "next".into(),
+        };
+        for (initial, replacement) in [
+            (prepared(), prepared()),
+            (prepared(), PreparedUpdates::Direct(project)),
+            (prepared(), library()),
+            (library(), prepared()),
+            (library(), library()),
+        ] {
+            let direct = matches!(initial, PreparedUpdates::Direct(_));
+            let next_direct = matches!(replacement, PreparedUpdates::Direct(_));
+            let registry = UpdatePreparations::default();
+            let admission = RuntimeAdmissionCoordinator::default();
+            let id = uuid::Uuid::new_v4().to_string();
+            registry
+                .begin(id.clone(), "main")
+                .unwrap()
+                .publish(initial)
+                .unwrap();
+            let slot = registry.clone();
+            let key = id.clone();
+            let replacement = std::sync::Mutex::new(Some(replacement));
+            admission.set_mutation_listener(move |snapshot| {
+                if snapshot.active.is_some() {
+                    if let Some(next) = replacement.lock().unwrap().take() {
+                        slot.cancel(&key, "main").unwrap();
+                        slot.begin(key.clone(), "main")
+                            .unwrap()
+                            .publish(next)
+                            .unwrap();
+                    }
+                }
+            });
+            let claim = |direct| {
+                if direct {
+                    registry.claim_direct(&id, "main", &admission).map(|_| ())
+                } else {
+                    registry.claim_library(&id, "main", &admission).map(|_| ())
+                }
+            };
+            assert_eq!(claim(direct), Err(AppError::StalePayload));
+            assert!(admission.active().is_none());
+            assert_eq!(claim(!next_direct), Err(AppError::StaleContext));
+            assert_eq!(claim(next_direct), Ok(()));
+            assert_eq!(claim(next_direct), Err(AppError::StalePayload));
+        }
+    }
+
+    #[test]
+    fn cancellation_and_window_replacement_cannot_publish_late_results() {
+        use crate::application::update_preparation::UpdatePreparations;
+        let admission =
+            crate::application::runtime_admission::RuntimeAdmissionCoordinator::default();
+
         let registry = UpdatePreparations::default();
         let id = uuid::Uuid::new_v4().to_string();
         let cancelled = registry.begin(id.clone(), "main").unwrap();
@@ -1854,15 +1917,15 @@ mod tests {
         );
         replacement.publish(prepared()).unwrap();
         assert!(matches!(
-            registry.take(&id, "other-window"),
+            registry.claim_direct(&id, "other-window", &admission),
             Err(AppError::StalePayload)
         ));
         assert!(matches!(
-            registry.take(&id, "main"),
-            Ok(PreparedUpdates::Direct(_))
+            registry.claim_direct(&id, "main", &admission),
+            Ok((_, _))
         ));
         assert!(matches!(
-            registry.take(&id, "main"),
+            registry.claim_direct(&id, "main", &admission),
             Err(AppError::StalePayload)
         ));
 
