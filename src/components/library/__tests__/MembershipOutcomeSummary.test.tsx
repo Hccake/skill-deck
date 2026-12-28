@@ -23,6 +23,19 @@ describe('MembershipOutcomeSummary', () => {
     expect(screen.queryByRole('status')).toBeNull();
   });
 
+  it('identifies retained content when cleanup cannot verify the directory', () => {
+    render(<MembershipOutcomeSummary outcome={{
+      scopes: [],
+      cleanup: [
+        { libraryId: 'lib-1', memberName: 'demo', retirementId: 'old', state: 'failed', error: { kind: 'staleTarget' } },
+        { libraryId: 'lib-1', memberName: 'busy', retirementId: 'other', state: 'failed', error: { kind: 'staleEnvironment' } },
+      ],
+      snapshotError: null,
+    }} />);
+    expect(screen.getByText('libraries.membership.unverifiedCleanup:{"members":"demo"}')).toBeTruthy();
+    expect(screen.getByText('libraries.membership.cleanupState.failed:{"count":2}')).toBeTruthy();
+  });
+
   it('keeps every Scope and cleanup state distinct', () => {
     const context = { environment: { kind: 'native' as const }, scope: { scope: 'global' as const } };
     render(<MembershipOutcomeSummary outcome={{

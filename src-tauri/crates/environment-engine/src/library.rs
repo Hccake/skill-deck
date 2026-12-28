@@ -64,6 +64,25 @@ impl From<std::io::Error> for LibraryError {
     }
 }
 
+/// 删除事务先记阶段、再移动原目录。中断后只能在原位置空闲时放回备份。
+/// 若原位置已被占用，两份内容和事务记录都要留下。失效链接也占用原位置。
+pub fn restore_pending_deletion(destination: &Path, backup: &Path) -> std::io::Result<()> {
+    fn present(path: &Path) -> std::io::Result<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    match (present(destination)?, present(backup)?) {
+        (true, false) => Ok(()),
+        (false, true) => std::fs::rename(backup, destination),
+        _ => Err(std::io::Error::other(
+            "cannot identify the original library directory",
+        )),
+    }
+}
+
 pub fn read_catalog(root: &Path) -> Result<CatalogSnapshot, LibraryError> {
     read_catalog_platform(root)
 }
@@ -118,7 +137,7 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
     if current.revision != request.catalog.expected_revision {
         return Err(LibraryError::StaleTarget);
     }
-    validate_target(&request.destination, &request.expected_target)?;
+    validate_target(&request)?;
 
     let transaction = request
         .root
@@ -159,10 +178,13 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
                 }
             }
         }
-        validate_target(&request.destination, &request.expected_target)?;
+        validate_target(&request)?;
         if std::fs::symlink_metadata(&request.destination).is_ok() {
             write_state(&transaction.join("phase"), "backedUp")?;
             std::fs::rename(&request.destination, &backup)?;
+            if !matches!(request.content, ContentAction::DeleteIfPresent) {
+                validate_entry(&backup, &request)?;
+            }
         }
         write_state(&transaction.join("phase"), "activated")?;
         if matches!(request.content, ContentAction::Upsert { .. }) {
@@ -203,7 +225,9 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_target(destination: &Path, expected: &TargetExpectation) -> Result<(), LibraryError> {
+fn validate_target(request: &LibraryCommit) -> Result<(), LibraryError> {
+    let destination = &request.destination;
+    let expected = &request.expected_target;
     let target = crate::projection::project_targets(&crate::projection::ProjectionRequest {
         destinations: vec![destination.to_path_buf()],
     })
@@ -213,19 +237,36 @@ fn validate_target(destination: &Path, expected: &TargetExpectation) -> Result<(
     .ok_or(LibraryError::StaleTarget)?;
     if target.anchor_device != expected.parent.device
         || target.anchor_inode != expected.parent.inode
-        || crate::linux_mutation::fingerprint_path(&target.physical_destination).as_deref()
-            != Ok(expected.fingerprint.as_str())
     {
         return Err(LibraryError::StaleTarget);
     }
-    if let Some(expected_hash) = &expected.content_hash {
-        if crate::linux_mutation::content_hash_path(&target.physical_destination).as_deref()
-            != Ok(expected_hash.as_str())
-        {
-            return Err(LibraryError::StaleTarget);
+    validate_entry(&target.physical_destination, request)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_entry(path: &Path, request: &LibraryCommit) -> Result<(), LibraryError> {
+    let expected = &request.expected_target;
+    if crate::linux_mutation::fingerprint_path(path).as_deref() != Ok(expected.fingerprint.as_str())
+    {
+        return Err(LibraryError::StaleTarget);
+    }
+    let Some(expected_hash) = &expected.content_hash else {
+        return Ok(());
+    };
+    let current =
+        crate::linux_mutation::content_hash_path(path).map_err(|_| LibraryError::StaleTarget)?;
+    if current == *expected_hash {
+        return Ok(());
+    }
+    // 仅库成员可能沿用旧快照。直接核对实际文件树，不能依赖主进程预览时的取样。
+    if !matches!(request.content, ContentAction::DeleteIfPresent) {
+        let entries =
+            crate::payload::read_installed_entries(path).map_err(|_| LibraryError::StaleTarget)?;
+        if crate::payload::compute_payload_root_hash(&entries) == *expected_hash {
+            return Ok(());
         }
     }
-    Ok(())
+    Err(LibraryError::StaleTarget)
 }
 
 #[cfg(target_os = "linux")]
@@ -432,6 +473,10 @@ fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryErr
         }
         match phase.as_str() {
             "preparing" | "staged" => {}
+            "backedUp" | "activated" if !desired_presence => {
+                restore_pending_deletion(&destination, &backup)
+                    .map_err(|_| LibraryError::RecoveryIncomplete)?;
+            }
             "backedUp" if !destination.exists() && backup.is_dir() && stage.exists() => {
                 std::fs::rename(&backup, &destination)?;
             }
@@ -441,7 +486,12 @@ fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryErr
             "catalogPrepared" if destination.exists() == desired_presence => {
                 let expected = read_required_text(&transaction.join("expected-catalog-hash"))?;
                 if !same_revision(catalog_revision, &expected) {
-                    rollback(&destination, &backup)?;
+                    if desired_presence {
+                        rollback(&destination, &backup)?;
+                    } else {
+                        restore_pending_deletion(&destination, &backup)
+                            .map_err(|_| LibraryError::RecoveryIncomplete)?;
+                    }
                 }
             }
             _ => return Err(LibraryError::RecoveryIncomplete),

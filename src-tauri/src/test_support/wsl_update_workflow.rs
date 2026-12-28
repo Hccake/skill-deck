@@ -1101,6 +1101,33 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
         .await?
         .pending
         .is_some());
+    // 先核对现行记录，再用同一份 v2 内容模拟旧版仅保存快照摘要的目录。
+    membership.preview_add_skills(request.clone()).await?;
+    let v1_hash = request.skills[0].payload.manifest_hash.clone();
+    let old = tempfile::tempdir()?;
+    std::fs::write(
+        old.path().join("SKILL.md"),
+        markdown("library-v2").replace("name: demo", "name: library-demo"),
+    )?;
+    let mut catalog = repository.load(&environment).await?;
+    catalog.libraries[0].retired_skills[0]
+        .member
+        .content_manifest_hash =
+        crate::core::skill_payload::build_skill_payload(old.path())?.payload_root_hash;
+    repository.save(&environment, &catalog).await?;
+    let member_dir = format!(
+        "{root}/home/.skill-deck/skill-libraries/libraries/{}/skills/library-demo",
+        id.as_str()
+    );
+    let member_files =
+        async |script: &str| run_fixture(&distro, script, std::slice::from_ref(&member_dir)).await;
+    member_files(r#"printf mine > "$1/metadata.json""#).await?;
+    assert!(matches!(
+        membership.preview_add_skills(request.clone()).await,
+        Err(AppError::CapabilityUnavailable { capability, .. }) if capability == "retiredMemberUnverified"
+    ));
+    assert_eq!(member_files(r#"cat "$1/metadata.json""#).await?, b"mine");
+    member_files(r#"rm "$1/metadata.json""#).await?;
     let preview = membership.preview_add_skills(request.clone()).await?;
     let reactivated = membership
         .execute_add_skills(
@@ -1133,12 +1160,31 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
             &crate::application::library_application::LibraryApplicationRecord::empty(),
         )
         .await?;
+    let mut catalog = repository.load(&environment).await?;
+    assert_ne!(
+        catalog.libraries[0].skills[0].content_manifest_hash,
+        v1_hash
+    );
+    catalog.libraries[0].skills[0].content_manifest_hash = v1_hash;
+    repository.save(&environment, &catalog).await?;
+    member_files(r#"printf mine > "$1/metadata.json""#).await?;
     let retired = retire().await?;
     assert_eq!(
-        retired.membership.cleanup[0].state,
-        RetiredCleanupState::Purged,
+        retired.membership.cleanup[0].error,
+        Some(AppError::StaleTarget),
         "{retired:?}"
     );
+    assert_eq!(member_files(r#"cat "$1/metadata.json""#).await?, b"mine");
+    member_files(r#"rm "$1/metadata.json""#).await?;
+    let resumed = membership
+        .resume(
+            environment.clone(),
+            Some(id.clone()),
+            CancellationSignal::default(),
+        )
+        .await?;
+    assert_eq!(resumed.cleanup[0].state, RetiredCleanupState::Purged);
+    member_files(r#"test ! -e "$1""#).await?;
     assert!(repository.load(&environment).await?.libraries[0]
         .retired_skills
         .is_empty());

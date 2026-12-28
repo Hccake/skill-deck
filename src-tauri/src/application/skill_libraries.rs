@@ -571,6 +571,15 @@ pub trait SkillLibraryRepository: Send + Sync {
         request: CommitLibraryMemberRequest,
     ) -> LibraryFuture<'a, Result<(), AppError>>;
 
+    /// 目录清单不匹配时，只允许能完整核对旧快照的存储端继续。
+    fn verify_legacy_member<'a>(
+        &'a self,
+        _target: &'a ResolvedSkillTarget,
+        _recorded: &'a str,
+    ) -> LibraryFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Err(AppError::StaleTarget) })
+    }
+
     fn purge_retired<'a>(
         &'a self,
         request: PurgeRetiredLibraryMemberRequest,
@@ -1020,13 +1029,8 @@ impl SkillLibraryModule {
                     .iter()
                     .find(|record| record.skill_name == change.skill_name)
                     .is_some_and(|record| record.projection.metadata().is_some());
-                let reactivating = retired
-                    .get(change.skill_name.as_str())
-                    .is_some_and(|member| matches_retired_member(&change.canonical_target, member));
-                if existing_record
-                    || (change.canonical_target.target.entry_kind != TargetEntryKind::Missing
-                        && !reactivating)
-                {
+                let member = retired.get(change.skill_name.as_str()).copied();
+                if existing_record || !self.can_add_at(&change.canonical_target, member).await? {
                     return Err(AppError::Validation {
                         field: Some("skillName".to_string()),
                         message: "Skill name already exists in this Library".to_string(),
@@ -1415,11 +1419,14 @@ impl SkillLibraryModule {
         .await?
         .pop()
         .ok_or(AppError::StaleTarget)?;
-        let reactivating = library.retired_skills.iter().any(|retired| {
-            retired.member.name == skill_name && matches_retired_member(&resolved, &retired.member)
-        });
+        let retired = library
+            .retired_skills
+            .iter()
+            .find(|retired| retired.member.name == skill_name);
         if resolved.install_dir_name != install_dir_name
-            || (resolved.target.entry_kind != TargetEntryKind::Missing && !reactivating)
+            || !self
+                .can_add_at(&resolved, retired.map(|r| &r.member))
+                .await?
         {
             return Err(AppError::StaleTarget);
         }
@@ -1435,14 +1442,37 @@ impl SkillLibraryModule {
             },
         })
     }
-}
 
-fn matches_retired_member(target: &ResolvedSkillTarget, member: &LibrarySkillRecord) -> bool {
-    target.target.entry_kind == TargetEntryKind::Directory
-        && target
+    async fn can_add_at(
+        &self,
+        target: &ResolvedSkillTarget,
+        retired: Option<&LibrarySkillRecord>,
+    ) -> Result<bool, AppError> {
+        if target.target.entry_kind == TargetEntryKind::Missing {
+            return Ok(true);
+        }
+        let Some(retired) = retired else {
+            return Ok(false);
+        };
+        let unverified = || AppError::CapabilityUnavailable {
+            capability: "retiredMemberUnverified".into(),
+            path: Some(target.target.destination.native_path.clone()),
+        };
+        let hash = target
             .content_revision
             .manifest_hash()
-            .is_some_and(|hash| hash.as_str() == member.content_manifest_hash)
+            .ok_or_else(unverified)?;
+        if hash.as_str() != retired.content_manifest_hash {
+            self.repository
+                .verify_legacy_member(target, &retired.content_manifest_hash)
+                .await
+                .map_err(|error| match error {
+                    AppError::StaleTarget => unverified(),
+                    other => other,
+                })?;
+        }
+        Ok(true)
+    }
 }
 
 fn detail_from_record(

@@ -1,3 +1,6 @@
+mod installed;
+pub use installed::read_installed_entries;
+
 use crate::source_hash::portable_excludes;
 use std::collections::BTreeSet;
 use std::fmt;

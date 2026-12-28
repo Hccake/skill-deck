@@ -209,6 +209,19 @@ impl CollectionRecordReader for LibraryCatalogRecordReader<'_> {
             .into_iter()
             .map(|name| {
                 let record = library.skills.iter().find(|record| record.name == name);
+                // 同名目录即使内容完全相同，新一轮退役也必须重新确认。
+                let retired = library
+                    .retired_skills
+                    .iter()
+                    .find(|entry| entry.member.name == name);
+                let source_revision = match retired {
+                    Some(entry) => stable_digest(&("retired-library-member-v1", entry))?,
+                    None => stable_digest(&(
+                        "library-source-record-v2",
+                        &name,
+                        record.map(|record| &record.source_record),
+                    ))?,
+                };
                 Ok(CollectionSkillRecord {
                     skill_name: name.clone(),
                     projection: match record {
@@ -218,11 +231,7 @@ impl CollectionRecordReader for LibraryCatalogRecordReader<'_> {
                         },
                         None => RecordProjection::Missing,
                     },
-                    source_record_revision: SourceRecordRevision(stable_digest(&(
-                        "library-source-record-v2",
-                        &name,
-                        record.map(|record| &record.source_record),
-                    ))?),
+                    source_record_revision: SourceRecordRevision(source_revision),
                 })
             })
             .collect::<Result<Vec<_>, AppError>>()?;

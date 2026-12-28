@@ -304,3 +304,81 @@ fn payload_fixture(parent: &Path, content: &[u8]) -> std::path::PathBuf {
     environment_engine::payload::build_payload(&source, &payload).unwrap();
     payload
 }
+
+#[test]
+fn legacy_member_delete_requires_an_exact_unfiltered_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let destination = root.join("libraries/lib-1/skills/demo");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(
+        destination.join("SKILL.md"),
+        b"---\nname: demo\ndescription: demo\n---\nBody\n",
+    )
+    .unwrap();
+    let extra = destination.join("metadata.json");
+    let delete = || {
+        let mut expected_target = target_expectation(&destination);
+        // 旧版实际添加 demo 时保存的快照摘要。
+        expected_target.content_hash =
+            Some("7c46da9488c23310efac9c3ca7fee1b9c7a252b3b12b9877664c5e32bef971d6".into());
+        commit(LibraryCommit {
+            root: root.clone(),
+            operation_id: "delete-legacy".into(),
+            destination: destination.clone(),
+            expected_target,
+            content: ContentAction::Delete,
+            catalog: CatalogWrite {
+                expected_revision: None,
+                bytes: b"{}".to_vec(),
+                max_current_bytes: 1024,
+            },
+        })
+    };
+    std::fs::write(&extra, b"user").unwrap();
+    assert!(matches!(
+        delete(),
+        Err(environment_engine::library::LibraryError::StaleTarget)
+    ));
+    assert_eq!(std::fs::read(&extra).unwrap(), b"user");
+    std::fs::remove_file(&extra).unwrap();
+    delete().unwrap();
+    assert!(!destination.exists());
+    assert_eq!(read_catalog(&root).unwrap().bytes, Some(b"{}".to_vec()));
+}
+
+#[test]
+fn interrupted_member_delete_restores_the_unverified_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let destination = root.join("libraries/lib-1/skills/demo");
+    let transaction = root.join(".transactions/interrupted");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(transaction.join("backup")).unwrap();
+    std::fs::write(transaction.join("backup/metadata.json"), b"mine").unwrap();
+    std::fs::write(
+        transaction.join("destination"),
+        destination.as_os_str().as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(transaction.join("desired-presence"), b"0").unwrap();
+    std::os::unix::fs::symlink("missing", &destination).unwrap();
+    std::fs::write(transaction.join("expected-catalog-hash"), b"uncommitted").unwrap();
+    for phase in ["backedUp", "activated", "catalogPrepared"] {
+        std::fs::write(transaction.join("phase"), phase).unwrap();
+        assert!(
+            matches!(read_catalog(&root), Err(LibraryError::RecoveryIncomplete)),
+            "{phase}"
+        );
+        assert!(destination.is_symlink());
+        assert!(transaction.join("backup/metadata.json").is_file());
+    }
+    std::fs::remove_file(&destination).unwrap();
+    std::fs::write(transaction.join("phase"), b"backedUp").unwrap();
+    read_catalog(&root).unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("metadata.json")).unwrap(),
+        b"mine"
+    );
+    assert!(!transaction.exists());
+}

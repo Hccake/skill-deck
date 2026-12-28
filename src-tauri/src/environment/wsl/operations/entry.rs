@@ -24,6 +24,7 @@ pub enum PosixEntryKind {
 pub struct PosixEntryState {
     pub index: u32,
     pub kind: PosixEntryKind,
+    pub size: Option<u64>,
     pub fingerprint: EntryFingerprint,
     pub link_target: Option<String>,
 }
@@ -117,6 +118,7 @@ where
                     .map(String::from_utf8)
                     .transpose()
                     .map_err(|_| protocol_error())?;
+                let size = fact.metadata.as_ref().map(|m| m.size);
                 let fingerprint = if kind == PosixEntryKind::Missing {
                     if fact.metadata.is_some() || link_target.is_some() {
                         return Err(protocol_error());
@@ -146,6 +148,7 @@ where
                 Ok(PosixEntryState {
                     index: (offset + index) as u32,
                     kind,
+                    size,
                     fingerprint,
                     link_target,
                 })

@@ -104,7 +104,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_cli_v2_ --
 
 提交回归覆盖整份转换、未知字段保留、原 lock 并发变化、多个任务的状态推进、部分成功及恢复记录。转换取样后其他未操作目录的编辑不阻断当前操作；本次实际写入目标继续受原有防覆盖检查保护。复制来源不因读取而升级，复制目标保存 v2。普通 Git 记录在成功写入时更新已有提交。外部别名和声明特殊摘要范围的记录保持写入保护。
 
-全局内容摘要回归分别验证历史双算法比较与新写入的当前算法。库私有记录保持原算法。缓存回归验证同源摘要复用、名称匹配、Environment 隔离、迟到响应及 v2/v3 状态迁移后的等待时间保留。
+全局内容摘要回归分别验证历史双算法比较与新写入的当前算法。库来源记录的比较摘要保持原算法，退役目录按[当前清单和旧快照的核对规则](./execution-and-recovery.md#成员与整库提交)验证。缓存回归验证同源摘要复用、名称匹配、Environment 隔离、迟到响应及 v2/v3 状态迁移后的等待时间保留。
 
 Windows Native 执行相同转换和维护用例；首个读取与保存流程通过后，运行真实 WSL 用例 `real_wsl2_project_lock_conversion_preserves_records_and_uses_worker_commit`，校验当前 CLI 安装摘要、历史记录转换及 Worker 原子提交，再扩展其他维护流程。Worker 来自本轮源码。macOS 由质量工作流或实际设备执行相同共享测试及原生流程，其他平台的结果不能替代 macOS 验证。
 
@@ -484,7 +484,7 @@ SKILL_DECK_E2E_SPEC=source-filter pnpm test:desktop
 
 `native_download_install_check_preview_and_update_preserve_scope_and_source` 使用本地 HTTP 服务和真实文件事务，覆盖全局／项目、原始文件／ZIP 路径迁移、同主机／重定向八种组合，验证自动跳过、手动比较、预览快照复用、固定内容执行、来源记录与未知字段保留。来源获取回归另验证 429 等待、失败重检后的旧候选撤销及已固定内容的有效性。
 
-Windows 设置 `SKILL_DECK_TEST_WSL_DISTRO` 后，显式运行 `real_wsl2_source_hash_matches_cli_reference_vectors` 和 `real_wsl2_download_install_check_and_update_use_native_http_and_worker_storage` 的 `--ignored` 用例，分别验证真实 Worker 哈希以及 Native HTTP、WSL 直接安装和库成员的完整维护链路。库验证在临时 HOME 中运行 Worker，覆盖添加后的项目同步、后续内容更新及链接读取，测试结束后清理隔离目录。这两项用例不依赖 CLI 进程。
+Windows 设置 `SKILL_DECK_TEST_WSL_DISTRO` 后，显式运行 `real_wsl2_source_hash_matches_cli_reference_vectors` 和 `real_wsl2_download_install_check_and_update_use_native_http_and_worker_storage` 的 `--ignored` 用例，分别验证真实 Worker 哈希以及 Native HTTP、WSL 直接安装和库成员的完整维护链路。库验证在临时 HOME 中运行 Worker，覆盖添加后的项目同步、内容更新、链接读取、待处理引用、旧快照重新激活及清理。额外添加 `metadata.json` 时要保留文件和记录，移走该文件后再次同步才能清理。测试结束后清理隔离目录。这两项用例不依赖 CLI 进程。
 
 `library_download_` 用例验证库的可维护与一次性下载、跨主机许可、同 URL 多成员共用获取、缺少版本信息时重新获取和逐成员失败；实际库应用同步新增成员，内容更新保持成员目录、既有链接和应用记录。
 

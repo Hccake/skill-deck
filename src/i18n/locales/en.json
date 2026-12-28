@@ -37,6 +37,7 @@
     "membership": {
       "affectedScopes": "{{count}} applied locations will be synchronized",
       "inventoryIncomplete": "{{count}} locations were identified; others cannot currently be verified",
+      "unverifiedCleanup": "Cleanup stopped because the retired directories for {{members}} could not be verified.",
       "snapshotError": "The Library was saved, but its latest display snapshot could not be loaded.",
       "retry": "Retry synchronization",
       "impact": {
@@ -1614,6 +1615,7 @@
         "installedSkillContentWrite": "This Skill cannot be overwritten or updated right now.",
         "installedSkillCopy": "This Skill cannot be copied to other projects right now.",
         "sharedSkillLinkSource": "This Skill has no shared installation to link to. Select copy mode.",
+        "retiredMemberUnverified": "The retired member’s contents could not be verified. The original directory was kept. Review the files in {{path}}.",
         "libraryContentTarget": "This target is a library member directory. Manage it from its library: {{path}}",
         "dependencyContentTarget": "This target is inside a dependency package. Change the Skill installation directory first; package contents are managed by the package manager: {{path}}",
         "skillDirectoryConflict": "“{{skillName}}” and “{{otherName}}” would both use the “{{directory}}” folder. Select only one.",

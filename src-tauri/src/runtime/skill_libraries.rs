@@ -1,3 +1,6 @@
+mod member_guard;
+
+use member_guard::NativeMemberGuard;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -351,6 +354,46 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                     async move { commit_wsl_member(&session, &workspace, request, directory).await }
                 })
                 .await
+        })
+    }
+
+    fn verify_legacy_member<'a>(
+        &'a self,
+        target: &'a crate::application::skill_paths::ResolvedSkillTarget,
+        recorded: &'a str,
+    ) -> LibraryFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let manifest = target
+                .content_revision
+                .manifest_hash()
+                .ok_or(AppError::StaleTarget)?;
+            let fact = &target.target;
+            match &fact.destination.environment {
+                EnvironmentRef::Native => {
+                    let target = fact.clone();
+                    let manifest = manifest.clone();
+                    let recorded = recorded.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        NativeMemberGuard {
+                            target: &target,
+                            manifest: &manifest,
+                            recorded: &recorded,
+                        }
+                        .verify_original(Path::new(&target.destination.native_path))
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: error.to_string(),
+                    })?
+                }
+                EnvironmentRef::Wsl { distro_name } => {
+                    let workspace = self.wsl.workspace(distro_name)?;
+                    crate::environment::wsl::operations::content_manifest::verify_legacy_member(
+                        &workspace, fact, manifest, recorded,
+                    )
+                    .await
+                }
+            }
         })
     }
 
@@ -926,7 +969,7 @@ fn delete_native_library(root: &Path, library_id: &LibraryId) -> Result<LibraryC
     }
     let catalog_hash = bytes_sha256(&updated_bytes);
     let commit = (|| {
-        stage_native_skill_deletion(root, &destination)?;
+        stage_native_skill_deletion(root, &destination, None)?;
         prepare_native_catalog_commit(root, &catalog_hash)?;
         save_native_catalog_if_unchanged(root, Some(&original_bytes), &updated_bytes)?;
         finalize_native_catalog_commit(root, &catalog_hash)
@@ -1061,17 +1104,13 @@ fn purge_native_retired(
     let target = crate::environment::planning::resolve_native_targets(&[locator])?
         .pop()
         .ok_or(AppError::StaleTarget)?;
-    match target.entry_kind {
+    let actual = match target.entry_kind {
         crate::environment::planning::TargetEntryKind::Directory => {
-            let actual =
-                crate::environment::native::content_manifest::read_directory(&destination)?;
-            if actual.hash().as_str() != expected_hash {
-                return Err(AppError::StaleTarget);
-            }
+            Some(crate::environment::native::content_manifest::read_directory(&destination)?)
         }
-        crate::environment::planning::TargetEntryKind::Missing => {}
+        crate::environment::planning::TargetEntryKind::Missing => None,
         _ => return Err(AppError::StaleTarget),
-    }
+    };
     apply_membership_change(
         &mut catalog,
         &request.library_id,
@@ -1082,11 +1121,17 @@ fn purge_native_retired(
     )?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
     let catalog_hash = bytes_sha256(&catalog_bytes);
-    if target.entry_kind == crate::environment::planning::TargetEntryKind::Missing {
+    let Some(actual) = actual else {
         return save_native_catalog_if_unchanged(root, Some(&original_bytes), &catalog_bytes);
-    }
+    };
+    let guard = NativeMemberGuard {
+        target: &target,
+        manifest: actual.hash(),
+        recorded: &expected_hash,
+    };
+    guard.verify_original(&destination)?;
     let commit = (|| {
-        stage_native_skill_deletion(root, &destination)?;
+        stage_native_skill_deletion(root, &destination, Some(&guard))?;
         prepare_native_catalog_commit(root, &catalog_hash)?;
         save_native_catalog_if_unchanged(root, Some(&original_bytes), &catalog_bytes)?;
         finalize_native_catalog_commit(root, &catalog_hash)
@@ -1141,22 +1186,9 @@ async fn purge_wsl_retired(
     .await?
     .pop()
     .ok_or(AppError::StaleTarget)?;
+    // 把退役前保存的原值交给 Worker，目录快照和旧证据都由实际写入端复核。
     let expected_content_hash = match target.entry_kind {
-        crate::environment::planning::TargetEntryKind::Directory => {
-            let manifest = crate::environment::wsl::operations::content_manifest::inspect(
-                workspace,
-                &crate::environment::content_manifest::ContentManifestTarget {
-                    key: target.key.clone(),
-                    location: target.destination.clone(),
-                },
-                None,
-            )
-            .await?;
-            if manifest.hash().as_str() != expected_hash {
-                return Err(AppError::StaleTarget);
-            }
-            Some(expected_hash)
-        }
+        crate::environment::planning::TargetEntryKind::Directory => Some(expected_hash),
         crate::environment::planning::TargetEntryKind::Missing => None,
         _ => return Err(AppError::StaleTarget),
     };
@@ -1271,9 +1303,6 @@ async fn commit_wsl_member(
         _ => return Err(AppError::StaleTarget),
     };
     let expected_fingerprint = target.fingerprint.0.clone();
-    let expected_content_hash = manifest
-        .as_ref()
-        .map(|manifest| manifest.as_str().to_string());
     let catalog_snapshot = workspace.read_library_catalog_once().await?;
     if catalog_snapshot.generation != session.runtime_generation {
         return Err(AppError::StaleEnvironment);
@@ -1296,6 +1325,9 @@ async fn commit_wsl_member(
         return Err(AppError::StaleTarget);
     }
     let _document_changed = snapshot.document_revision != request.expected.document_revision;
+    let expected_content_hash = manifest.as_ref().map(|hash| {
+        retired_content_hash(&catalog, &request).unwrap_or_else(|| hash.as_str().to_owned())
+    });
     request.apply_to_catalog(&mut catalog)?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
     if matches!(request.mutation, LibraryMemberMutation::Retire { .. }) {
@@ -1376,6 +1408,20 @@ async fn commit_wsl_member(
     result
 }
 
+fn retired_content_hash(
+    catalog: &LibraryCatalog,
+    request: &CommitLibraryMemberRequest,
+) -> Option<String> {
+    catalog
+        .libraries
+        .iter()
+        .find(|lib| lib.id == request.library_id)?
+        .retired_skills
+        .iter()
+        .find(|item| item.member.name == request.skill_name)
+        .map(|item| item.member.content_manifest_hash.clone())
+}
+
 fn commit_native_member(
     root: &Path,
     request: CommitLibraryMemberRequest,
@@ -1436,6 +1482,7 @@ fn commit_native_member(
     }
     let _document_changed = snapshot.document_revision != request.expected.document_revision;
 
+    let retired = retired_content_hash(&catalog, &request);
     request.apply_to_catalog(&mut catalog)?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
     let catalog_hash = bytes_sha256(&catalog_bytes);
@@ -1451,7 +1498,14 @@ fn commit_native_member(
     let commit = (|| {
         match &request.mutation {
             LibraryMemberMutation::Upsert(write) => {
-                replace_native_skill(root, &destination, write.content())?;
+                let guard = content_revision
+                    .manifest_hash()
+                    .map(|manifest| NativeMemberGuard {
+                        target: &target,
+                        manifest,
+                        recorded: retired.as_deref().unwrap_or_else(|| manifest.as_str()),
+                    });
+                replace_native_skill(root, &destination, write.content(), guard.as_ref())?;
                 if !write.matches(
                     &crate::environment::native::content_manifest::read_directory(&destination)?,
                 ) {
@@ -1477,7 +1531,11 @@ fn commit_native_member(
     Ok(())
 }
 
-fn stage_native_skill_deletion(root: &Path, destination: &Path) -> Result<(), AppError> {
+fn stage_native_skill_deletion(
+    root: &Path,
+    destination: &Path,
+    guard: Option<&NativeMemberGuard<'_>>,
+) -> Result<(), AppError> {
     let catalog_hash = fs::read(root.join("catalog.json"))
         .ok()
         .map(|bytes| bytes_sha256(&bytes));
@@ -1503,6 +1561,9 @@ fn stage_native_skill_deletion(root: &Path, destination: &Path) -> Result<(), Ap
         None,
     )?;
     fs::rename(destination, &backup)?;
+    if let Some(guard) = guard {
+        guard.verify_backup(&backup)?;
+    }
     write_native_transaction(
         &marker,
         destination,
@@ -1517,6 +1578,7 @@ fn replace_native_skill(
     root: &Path,
     destination: &Path,
     payload: &SkillPayload,
+    guard: Option<&NativeMemberGuard<'_>>,
 ) -> Result<(), AppError> {
     let catalog_hash = match fs::read(root.join("catalog.json")) {
         Ok(bytes) => Some(bytes_sha256(&bytes)),
@@ -1547,7 +1609,8 @@ fn replace_native_skill(
         true,
         None,
     )?;
-    if fs::symlink_metadata(destination).is_ok() {
+    if let Some(guard) = guard {
+        guard.verify_original(destination)?;
         write_native_transaction(
             &marker,
             destination,
@@ -1556,6 +1619,10 @@ fn replace_native_skill(
             None,
         )?;
         fs::rename(destination, &backup)?;
+        guard.verify_backup(&backup)?;
+    } else if !matches!(fs::symlink_metadata(destination), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(AppError::StaleTarget);
     }
     fs::create_dir_all(destination.parent().ok_or_else(|| AppError::UnsafePath {
         path: destination.to_string_lossy().into_owned(),
@@ -1649,6 +1716,11 @@ fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Resul
         match record.phase {
             NativeLibraryTransactionPhase::Preparing => {}
             NativeLibraryTransactionPhase::Staged if destination.exists() || stage.exists() => {}
+            NativeLibraryTransactionPhase::BackedUp | NativeLibraryTransactionPhase::Activated
+                if !record.desired_presence =>
+            {
+                environment_engine::library::restore_pending_deletion(&destination, &backup)?;
+            }
             NativeLibraryTransactionPhase::BackedUp if destination.exists() && !backup.exists() => {
             }
             NativeLibraryTransactionPhase::BackedUp
@@ -1657,26 +1729,16 @@ fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Resul
                 fs::rename(&backup, &destination)?;
             }
             NativeLibraryTransactionPhase::BackedUp
-                if !record.desired_presence
-                    && !destination.exists()
-                    && backup.exists()
-                    && !stage.exists() =>
-            {
-                fs::rename(&backup, &destination)?;
-            }
-            NativeLibraryTransactionPhase::BackedUp
                 if destination.exists() && backup.exists() && !stage.exists() => {}
             NativeLibraryTransactionPhase::Activated => {
                 rollback_native_library_content(&destination, &backup)?;
             }
-            NativeLibraryTransactionPhase::CatalogPrepared if destination.exists() => {
+            NativeLibraryTransactionPhase::CatalogPrepared if !record.desired_presence => {
                 if record.expected_catalog_hash.as_deref() != catalog_hash {
-                    rollback_native_library_content(&destination, &backup)?;
+                    environment_engine::library::restore_pending_deletion(&destination, &backup)?;
                 }
             }
-            NativeLibraryTransactionPhase::CatalogPrepared
-                if !record.desired_presence && !destination.exists() =>
-            {
+            NativeLibraryTransactionPhase::CatalogPrepared if destination.exists() => {
                 if record.expected_catalog_hash.as_deref() != catalog_hash {
                     rollback_native_library_content(&destination, &backup)?;
                 }
@@ -2972,6 +3034,52 @@ mod tests {
             .unwrap();
         assert!(!usage.inventory_complete);
         assert_eq!(usage.problem_count, 4);
+    }
+
+    #[tokio::test]
+    async fn interrupted_member_delete_keeps_both_directories_if_the_destination_reappears() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("storage");
+        let repository = RuntimeSkillLibraryRepository::new(
+            root.clone(),
+            Arc::new(WslRuntime::new_with_support(false, false)),
+            projects(),
+        );
+        repository
+            .save(&EnvironmentRef::Native, &LibraryCatalog::default())
+            .await
+            .unwrap();
+        let destination = root.join("libraries/lib/skills/demo");
+        let transaction = root.join(".transactions/interrupted");
+        let backup = transaction.join("backup");
+        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("metadata.json"), "mine").unwrap();
+        fs::write(destination.join("SKILL.md"), "other").unwrap();
+        for phase in [
+            NativeLibraryTransactionPhase::BackedUp,
+            NativeLibraryTransactionPhase::Activated,
+            NativeLibraryTransactionPhase::CatalogPrepared,
+        ] {
+            write_native_transaction(
+                &transaction.join("transaction.json"),
+                &destination,
+                phase,
+                false,
+                Some("uncommitted".into()),
+            )
+            .unwrap();
+
+            assert!(
+                matches!(
+                    repository.load(&EnvironmentRef::Native).await,
+                    Err(AppError::LibraryRecoveryIncomplete { .. })
+                ),
+                "{phase:?}"
+            );
+            assert_eq!(fs::read(backup.join("metadata.json")).unwrap(), b"mine");
+            assert_eq!(fs::read(destination.join("SKILL.md")).unwrap(), b"other");
+        }
     }
 
     #[tokio::test]

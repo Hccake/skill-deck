@@ -37,6 +37,7 @@
     "membership": {
       "affectedScopes": "将同步 {{count}} 个已应用位置",
       "inventoryIncomplete": "已识别 {{count}} 个位置，另有位置当前无法验证",
+      "unverifiedCleanup": "无法核实 {{members}} 的退役目录，已停止清理。",
       "snapshotError": "库已保存，但无法读取最新展示信息。",
       "retry": "重试同步",
       "impact": {
@@ -1614,6 +1615,7 @@
         "installedSkillContentWrite": "当前无法覆盖或更新此 Skill。",
         "installedSkillCopy": "当前无法将此 Skill 复制到其他项目。",
         "sharedSkillLinkSource": "当前 Skill 没有可共享的通用安装位置，请选择复制方式。",
+        "retiredMemberUnverified": "无法确认退役成员的内容是否有变化，已保留原目录。请先核对 {{path}} 中的文件。",
         "libraryContentTarget": "目标实际位于 Skill 库中，请从库页面维护该成员：{{path}}",
         "dependencyContentTarget": "目标实际位于依赖包中。请先调整 Skill 安装目录，包内容由包管理器维护：{{path}}",
         "skillDirectoryConflict": "“{{skillName}}”和“{{otherName}}”都将安装到目录“{{directory}}”，请只选择一个。",

@@ -12,6 +12,7 @@ export function formatCapabilityError(
     case 'installationRecordsInvalid':
     case 'dependencyContentTarget':
     case 'libraryContentTarget':
+    case 'retiredMemberUnverified':
     case 'installedSkillFormat':
     case 'sharedSkillLinkSource':
     case 'eveSingleFile':
