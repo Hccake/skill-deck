@@ -112,7 +112,7 @@ Skill 详情读取按当前对象和请求标识隔离，旧响应不覆盖新�
 
 `RuntimeAdmissionCoordinator` 统一协调安装会话、Skill 写入、设置、应用生命周期和应用更新的运行许可。应用采用单实例运行，修改 Skill、库、项目、Agent 配置或凭据等业务状态前，先取得对应许可。缓存写入和前端外观偏好由各自模块管理。
 
-Skill 库的元数据文档（catalog）属于应用私有数据，由当前应用实例写入。运行时按 Environment 串行化库内容与内部恢复 I/O，崩溃一致性由原子文档、条件提交和恢复数据保证。单写者取舍见 [ADR-0010](./adr/0010-use-single-writer-library-persistence.md)。
+Skill 库的元数据文档（catalog）属于应用私有数据，由当前应用实例写入。运行时按 Environment 串行处理库内容读写和内部恢复。本机后台任务持有对应的互斥锁，直到文件操作完成。调用方提前结束等待时，后续任务仍需等待原任务释放锁。崩溃一致性由原子文档、条件提交和恢复数据保证。单写者取舍见 [ADR-0010](./adr/0010-use-single-writer-library-persistence.md)。
 
 ### Skill 读取
 

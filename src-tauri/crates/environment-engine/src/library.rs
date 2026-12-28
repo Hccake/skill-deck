@@ -1,5 +1,5 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
+use std::{fmt, fs, io};
 
 use crate::linux_mutation::ParentIdentity;
 
@@ -64,16 +64,122 @@ impl From<std::io::Error> for LibraryError {
     }
 }
 
-/// 删除事务先记阶段、再移动原目录。中断后只能在原位置空闲时放回备份。
-/// 若原位置已被占用，两份内容和事务记录都要留下。失效链接也占用原位置。
-pub fn restore_pending_deletion(destination: &Path, backup: &Path) -> std::io::Result<()> {
-    fn present(path: &Path) -> std::io::Result<bool> {
-        match path.symlink_metadata() {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+fn present(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
+}
+
+// 新事务在改名前保留暂存目录的身份和已验证的内容摘要。旧记录没有此文件。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum MemberActivation {
+    Restoring {
+        backup_fingerprint: String,
+    },
+    Activated {
+        fingerprint: String,
+        payload_hash: String,
+        had_backup: bool,
+    },
+}
+
+impl MemberActivation {
+    fn save(&self, transaction: &Path) -> io::Result<()> {
+        crate::atomic_document::replace(
+            &transaction.join("activation.json"),
+            &serde_json::to_vec(self)?,
+        )
+        .map_err(io::Error::other)
+    }
+}
+
+pub fn record_member_activation(
+    transaction: &Path,
+    fingerprint: String,
+    payload_hash: String,
+) -> io::Result<()> {
+    MemberActivation::Activated {
+        fingerprint,
+        payload_hash,
+        had_backup: present(&transaction.join("backup"))?,
+    }
+    .save(transaction)
+}
+
+/// 激活标记会先于改名落盘。暂存目录仍在时，原位置后来出现的内容不能删除。
+pub fn rollback_member_activation(
+    transaction: &Path,
+    destination: &Path,
+    fingerprint: impl Fn(&Path) -> Option<String>,
+) -> io::Result<()> {
+    let stage = transaction.join("stage");
+    let backup = transaction.join("backup");
+    let has_backup = present(&backup)?;
+    let occupied = present(destination)?;
+    let staged = present(&stage)?;
+    let conflict = || io::Error::other("cannot confirm library member ownership");
+    let evidence = match fs::read(transaction.join("activation.json")) {
+        Ok(bytes) => Some(serde_json::from_slice::<MemberActivation>(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    // 备份改名后可能尚未清理暂存目录。只允许继续还原或确认原目录已还原。
+    if let Some(MemberActivation::Restoring { backup_fingerprint }) = evidence {
+        let original = if has_backup { &backup } else { destination };
+        if has_backup == occupied || fingerprint(original) != Some(backup_fingerprint) {
+            return Err(conflict());
+        }
+        return restore_pending_deletion(destination, &backup);
+    }
+    if staged && occupied {
+        return Err(conflict());
+    }
+    if let Some(MemberActivation::Activated {
+        fingerprint: expected,
+        payload_hash,
+        had_backup,
+    }) = evidence
+    {
+        if had_backup != has_backup {
+            return Err(conflict());
+        }
+        if occupied {
+            if fingerprint(destination) != Some(expected) {
+                return Err(conflict());
+            }
+            let entries =
+                crate::payload::read_installed_entries(destination).map_err(|_| conflict())?;
+            if crate::payload::compute_payload_root_hash(&entries) != payload_hash {
+                return Err(conflict());
+            }
+        }
+    } else if occupied && !has_backup {
+        // 旧记录只剩一个目录时，它也可能是已放回的原件。
+        return Err(conflict());
+    }
+    if occupied {
+        // 退回暂存位置后再还原备份。若中途退出，下一次恢复仍可识别这三个目录。
+        let metadata = fs::symlink_metadata(destination)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(conflict());
+        }
+        fs::rename(destination, &stage)?;
+    }
+    if has_backup {
+        MemberActivation::Restoring {
+            backup_fingerprint: fingerprint(&backup).ok_or_else(conflict)?,
+        }
+        .save(transaction)?;
+        restore_pending_deletion(destination, &backup)?;
+    }
+    Ok(())
+}
+
+/// 删除事务只在原位置空闲时放回备份。失效链接也占用原位置。
+pub fn restore_pending_deletion(destination: &Path, backup: &Path) -> std::io::Result<()> {
     match (present(destination)?, present(backup)?) {
         (true, false) => Ok(()),
         (false, true) => std::fs::rename(backup, destination),
@@ -159,16 +265,18 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
 
     let new_revision = revision(&request.catalog.bytes);
     let result = (|| {
-        match &request.content {
+        let staged_hash = match &request.content {
             ContentAction::Upsert { payload_root } => {
-                materialize_payload(payload_root, &stage)?;
+                let hash = materialize_payload(payload_root, &stage)?;
                 verify_materialized(payload_root, &stage)?;
                 write_state(&transaction.join("phase"), "staged")?;
+                Some(hash)
             }
             ContentAction::Delete => {
                 if !request.destination.is_dir() {
                     return Err(LibraryError::StaleTarget);
                 }
+                None
             }
             ContentAction::DeleteIfPresent => {
                 if std::fs::symlink_metadata(&request.destination)
@@ -176,8 +284,9 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
                 {
                     return Err(LibraryError::StaleTarget);
                 }
+                None
             }
-        }
+        };
         validate_target(&request)?;
         if std::fs::symlink_metadata(&request.destination).is_ok() {
             write_state(&transaction.join("phase"), "backedUp")?;
@@ -186,7 +295,20 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
                 validate_entry(&backup, &request)?;
             }
         }
-        write_state(&transaction.join("phase"), "activated")?;
+        let upsert = staged_hash.is_some();
+        if let Some(hash) = staged_hash {
+            let fingerprint = crate::linux_mutation::fingerprint_path(&stage)
+                .map_err(|_| LibraryError::StaleTarget)?;
+            record_member_activation(&transaction, fingerprint, hash)?;
+        }
+        write_state(
+            &transaction.join("phase"),
+            if upsert {
+                "memberActivated"
+            } else {
+                "activated"
+            },
+        )?;
         if matches!(request.content, ContentAction::Upsert { .. }) {
             std::fs::create_dir_all(
                 request
@@ -200,7 +322,14 @@ fn commit_platform(request: LibraryCommit) -> Result<(), LibraryError> {
             }
         }
         write_state(&transaction.join("expected-catalog-hash"), &new_revision)?;
-        write_state(&transaction.join("phase"), "catalogPrepared")?;
+        write_state(
+            &transaction.join("phase"),
+            if upsert {
+                "memberCatalogPrepared"
+            } else {
+                "catalogPrepared"
+            },
+        )?;
         write_catalog_document(
             &request.root.join("catalog.json"),
             request.catalog.expected_revision.as_deref(),
@@ -403,7 +532,7 @@ fn write_catalog_document(
 }
 
 #[cfg(target_os = "linux")]
-fn materialize_payload(payload_root: &Path, destination: &Path) -> Result<(), LibraryError> {
+fn materialize_payload(payload_root: &Path, destination: &Path) -> Result<String, LibraryError> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
@@ -430,7 +559,7 @@ fn materialize_payload(payload_root: &Path, destination: &Path) -> Result<(), Li
             }
         }
     }
-    Ok(())
+    Ok(manifest.payload_root_hash)
 }
 
 #[cfg(target_os = "linux")]
@@ -442,8 +571,10 @@ fn verify_materialized(payload_root: &Path, destination: &Path) -> Result<(), Li
 #[cfg(target_os = "linux")]
 fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryError> {
     let transactions = root.join(".transactions");
-    let Ok(entries) = std::fs::read_dir(&transactions) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(&transactions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(LibraryError::RecoveryIncomplete),
     };
     for entry in entries {
         let transaction = entry?.path();
@@ -472,7 +603,7 @@ fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryErr
             continue;
         }
         match phase.as_str() {
-            "preparing" | "staged" => {}
+            "preparing" | "staged" | "rolledBack" => {}
             "backedUp" | "activated" if !desired_presence => {
                 restore_pending_deletion(&destination, &backup)
                     .map_err(|_| LibraryError::RecoveryIncomplete)?;
@@ -482,12 +613,21 @@ fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryErr
             }
             "backedUp" if destination.exists() && !backup.exists() => {}
             "backedUp" if destination.exists() && backup.is_dir() && !stage.exists() => {}
-            "activated" => rollback(&destination, &backup)?,
-            "catalogPrepared" if destination.exists() == desired_presence => {
+            "memberActivated" | "memberCatalogPrepared"
+                if !transaction.join("activation.json").is_file() =>
+            {
+                return Err(LibraryError::RecoveryIncomplete);
+            }
+            "activated" | "memberActivated" => rollback(&transaction, &destination)?,
+            "catalogPrepared" | "memberCatalogPrepared" => {
                 let expected = read_required_text(&transaction.join("expected-catalog-hash"))?;
-                if !same_revision(catalog_revision, &expected) {
+                if same_revision(catalog_revision, &expected) {
+                    if present(&destination)? != desired_presence {
+                        return Err(LibraryError::RecoveryIncomplete);
+                    }
+                } else {
                     if desired_presence {
-                        rollback(&destination, &backup)?;
+                        rollback(&transaction, &destination)?;
                     } else {
                         restore_pending_deletion(&destination, &backup)
                             .map_err(|_| LibraryError::RecoveryIncomplete)?;
@@ -504,12 +644,12 @@ fn recover(root: &Path, catalog_revision: Option<&str>) -> Result<(), LibraryErr
 }
 
 #[cfg(target_os = "linux")]
-fn rollback(destination: &Path, backup: &Path) -> Result<(), LibraryError> {
-    remove_any(destination)?;
-    if backup.exists() {
-        std::fs::rename(backup, destination)?;
-    }
-    Ok(())
+fn rollback(transaction: &Path, destination: &Path) -> Result<(), LibraryError> {
+    rollback_member_activation(transaction, destination, |path| {
+        crate::linux_mutation::fingerprint_path(path).ok()
+    })
+    .map_err(|_| LibraryError::RecoveryIncomplete)?;
+    write_state(&transaction.join("phase"), "rolledBack")
 }
 
 #[cfg(target_os = "linux")]

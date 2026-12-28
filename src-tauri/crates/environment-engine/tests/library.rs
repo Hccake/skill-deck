@@ -240,6 +240,26 @@ fn catalog_read_recovers_an_activated_legacy_wsl_transaction() {
     let catalog = br#"{"schemaVersion":1,"libraries":[]}"#.to_vec();
     std::fs::write(root.join("catalog.json"), &catalog).unwrap();
 
+    std::fs::create_dir(transaction.join("stage")).unwrap();
+    assert!(matches!(
+        read_catalog(&root),
+        Err(LibraryError::RecoveryIncomplete)
+    ));
+    assert_eq!(std::fs::read(destination.join("SKILL.md")).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(transaction.join("backup/SKILL.md")).unwrap(),
+        b"old"
+    );
+    std::fs::remove_dir(transaction.join("stage")).unwrap();
+
+    // 新格式缺少激活记录时，不能沿用旧格式的推断。
+    std::fs::write(transaction.join("phase"), b"memberActivated").unwrap();
+    assert!(matches!(
+        read_catalog(&root),
+        Err(LibraryError::RecoveryIncomplete)
+    ));
+    assert_eq!(std::fs::read(destination.join("SKILL.md")).unwrap(), b"new");
+    std::fs::write(transaction.join("phase"), b"activated").unwrap();
     assert_eq!(read_catalog(&root).unwrap().bytes, Some(catalog));
     assert_eq!(std::fs::read(destination.join("SKILL.md")).unwrap(), b"old");
     assert!(!transaction.exists());
@@ -381,4 +401,57 @@ fn interrupted_member_delete_restores_the_unverified_backup() {
         b"mine"
     );
     assert!(!transaction.exists());
+}
+
+fn check_interrupted_rollback(phase: &str, after_restore: bool) {
+    use environment_engine::library::{record_member_activation, rollback_member_activation};
+    use environment_engine::payload::{compute_payload_root_hash, read_installed_entries};
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tx = root.join(".transactions/interrupted");
+    let dest = root.join("libraries/demo/skills/s1");
+    let stage = tx.join("stage");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::create_dir_all(tx.join("backup")).unwrap();
+    fs::write(tx.join("backup/SKILL.md"), b"old").unwrap();
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("SKILL.md"), b"new").unwrap();
+    fs::write(tx.join("destination"), dest.as_os_str().as_encoded_bytes()).unwrap();
+    fs::write(tx.join("desired-presence"), b"1").unwrap();
+    fs::write(tx.join("phase"), phase).unwrap();
+    fs::write(tx.join("expected-catalog-hash"), "e".repeat(64)).unwrap();
+    fs::write(
+        root.join("catalog.json"),
+        br#"{"schemaVersion":1,"libraries":[]}"#,
+    )
+    .unwrap();
+    let sha = compute_payload_root_hash(&read_installed_entries(&stage).unwrap());
+    record_member_activation(&tx, fingerprint_path(&stage).unwrap(), sha).unwrap();
+    fs::rename(&stage, &dest).unwrap();
+    if after_restore {
+        rollback_member_activation(&tx, &dest, |p| fingerprint_path(p).ok()).unwrap();
+        assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), b"old");
+    } else {
+        fs::rename(&dest, &stage).unwrap();
+    }
+    for _ in 0..2 {
+        read_catalog(root).unwrap();
+        assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), b"old");
+        assert!(!tx.exists());
+    }
+}
+
+#[test]
+fn catalog_read_resumes_interrupted_member_rollback() {
+    for phase in [
+        "activated",
+        "catalogPrepared",
+        "memberActivated",
+        "memberCatalogPrepared",
+    ] {
+        for restored in [false, true] {
+            check_interrupted_rollback(phase, restored);
+        }
+    }
 }

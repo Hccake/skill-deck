@@ -48,6 +48,7 @@ struct LibraryIoCoordinator {
 }
 
 impl LibraryIoCoordinator {
+    // Native 调用把许可移入阻塞任务。调用方停止等待时，文件操作仍由原任务完成。
     async fn acquire(&self, environment: &EnvironmentRef) -> OwnedMutexGuard<()> {
         let gate = self
             .gates
@@ -242,15 +243,18 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         environment: &'a EnvironmentRef,
     ) -> LibraryFuture<'a, Result<LibraryCatalog, AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(environment).await;
+            let io = self.io.acquire(environment).await;
             let bytes = match environment {
                 EnvironmentRef::Native => {
                     let root = self.native_root.clone();
-                    tokio::task::spawn_blocking(move || load_native_catalog_bytes(&root))
-                        .await
-                        .map_err(|error| AppError::ExecutionFailed {
-                            message: format!("Skill Library read task failed: {error}"),
-                        })??
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = io;
+                        load_native_catalog_bytes(&root)
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: format!("Skill Library read task failed: {error}"),
+                    })??
                 }
                 EnvironmentRef::Wsl { distro_name } => {
                     self.wsl
@@ -273,7 +277,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         catalog: &'a LibraryCatalog,
     ) -> LibraryFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(environment).await;
+            let io = self.io.acquire(environment).await;
             let bytes = serde_json::to_vec_pretty(catalog)?;
             match environment {
                 EnvironmentRef::Native => {
@@ -284,6 +288,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                         .map(|library| library.id.clone())
                         .collect();
                     tokio::task::spawn_blocking(move || {
+                        let _permit = io;
                         save_native_catalog(&root, &library_ids, &bytes)
                     })
                     .await
@@ -323,7 +328,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         request: CommitLibraryMemberRequest,
     ) -> LibraryFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(&request.environment).await;
+            let io = self.io.acquire(&request.environment).await;
             let directory = self
                 .member_directory(
                     &request.environment,
@@ -334,6 +339,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
             if matches!(request.environment, EnvironmentRef::Native) {
                 let root = self.native_root.clone();
                 return tokio::task::spawn_blocking(move || {
+                    let _permit = io;
                     commit_native_member(&root, request, &directory)
                 })
                 .await
@@ -402,7 +408,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         request: PurgeRetiredLibraryMemberRequest,
     ) -> LibraryFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(&request.environment).await;
+            let io = self.io.acquire(&request.environment).await;
             let directory = self
                 .member_directory(
                     &request.environment,
@@ -414,6 +420,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                 EnvironmentRef::Native => {
                     let root = self.native_root.clone();
                     tokio::task::spawn_blocking(move || {
+                        let _permit = io;
                         purge_native_retired(&root, request, &directory)
                     })
                     .await
@@ -445,17 +452,20 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         library_id: &'a LibraryId,
     ) -> LibraryFuture<'a, Result<LibraryCatalog, AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(environment).await;
+            let io = self.io.acquire(environment).await;
             validate_storage_component(library_id.as_str())?;
             match environment {
                 EnvironmentRef::Native => {
                     let root = self.native_root.clone();
                     let library_id = library_id.clone();
-                    tokio::task::spawn_blocking(move || delete_native_library(&root, &library_id))
-                        .await
-                        .map_err(|error| AppError::ExecutionFailed {
-                            message: format!("Skill Library deletion task failed: {error}"),
-                        })?
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = io;
+                        delete_native_library(&root, &library_id)
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: format!("Skill Library deletion task failed: {error}"),
+                    })?
                 }
                 EnvironmentRef::Wsl { distro_name } => {
                     let distro_name = distro_name.clone();
@@ -482,7 +492,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
         skill_name: &'a str,
     ) -> LibraryFuture<'a, Result<String, AppError>> {
         Box::pin(async move {
-            let _io = self.io.acquire(environment).await;
+            let io = self.io.acquire(environment).await;
             let directory = self
                 .member_directory(environment, library_id, skill_name)
                 .await?;
@@ -490,6 +500,7 @@ impl SkillLibraryRepository for RuntimeSkillLibraryRepository {
                 EnvironmentRef::Native => {
                     let path = self.native_skill_root(library_id).join(directory);
                     tokio::task::spawn_blocking(move || {
+                        let _permit = io;
                         crate::core::skill::read_skill_content(&path.to_string_lossy())
                     })
                     .await
@@ -869,20 +880,27 @@ enum NativeLibraryTransactionPhase {
     Staged,
     BackedUp,
     Activated,
+    MemberActivated,
     CatalogPrepared,
+    MemberCatalogPrepared,
     CatalogCommitted,
+    RolledBack,
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn read_native_catalog(root: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    match fs::read(root.join("catalog.json")) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn load_native_catalog_bytes(root: &Path) -> Result<Option<Vec<u8>>, AppError> {
-    let bytes = match fs::read(root.join("catalog.json")) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let bytes = read_native_catalog(root)?;
     let hash = bytes.as_deref().map(bytes_sha256);
     recover_native_library_transactions(root, hash.as_deref())?;
     Ok(bytes)
@@ -913,10 +931,7 @@ fn save_native_catalog(
     library_ids: &[LibraryId],
     bytes: &[u8],
 ) -> Result<(), AppError> {
-    let current_hash = fs::read(root.join("catalog.json"))
-        .ok()
-        .map(|bytes| bytes_sha256(&bytes));
-    recover_native_library_transactions(root, current_hash.as_deref())?;
+    load_native_catalog_bytes(root)?;
     for library_id in library_ids {
         fs::create_dir_all(
             root.join("libraries")
@@ -967,22 +982,9 @@ fn delete_native_library(root: &Path, library_id: &LibraryId) -> Result<LibraryC
         save_native_catalog_if_unchanged(root, Some(&original_bytes), &updated_bytes)?;
         return Ok(catalog);
     }
-    let catalog_hash = bytes_sha256(&updated_bytes);
-    let commit = (|| {
-        stage_native_skill_deletion(root, &destination, None)?;
-        prepare_native_catalog_commit(root, &catalog_hash)?;
-        save_native_catalog_if_unchanged(root, Some(&original_bytes), &updated_bytes)?;
-        finalize_native_catalog_commit(root, &catalog_hash)
-    })();
-    if let Err(error) = commit {
-        let current_hash = fs::read(root.join("catalog.json"))
-            .ok()
-            .map(|bytes| bytes_sha256(&bytes));
-        recover_native_library_transactions(root, current_hash.as_deref())?;
-        if current_hash.as_deref() != Some(&catalog_hash) {
-            return Err(error);
-        }
-    }
+    commit_native_library_content(root, Some(&original_bytes), &updated_bytes, || {
+        stage_native_skill_deletion(root, &destination, None)
+    })?;
     Ok(catalog)
 }
 
@@ -1120,7 +1122,6 @@ fn purge_native_retired(
         },
     )?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
-    let catalog_hash = bytes_sha256(&catalog_bytes);
     let Some(actual) = actual else {
         return save_native_catalog_if_unchanged(root, Some(&original_bytes), &catalog_bytes);
     };
@@ -1130,23 +1131,9 @@ fn purge_native_retired(
         recorded: &expected_hash,
     };
     guard.verify_original(&destination)?;
-    let commit = (|| {
-        stage_native_skill_deletion(root, &destination, Some(&guard))?;
-        prepare_native_catalog_commit(root, &catalog_hash)?;
-        save_native_catalog_if_unchanged(root, Some(&original_bytes), &catalog_bytes)?;
-        finalize_native_catalog_commit(root, &catalog_hash)
-    })();
-    if let Err(error) = commit {
-        let current_hash = fs::read(root.join("catalog.json"))
-            .ok()
-            .map(|bytes| bytes_sha256(&bytes));
-        recover_native_library_transactions(root, current_hash.as_deref())?;
-        if current_hash.as_deref() == Some(&catalog_hash) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    Ok(())
+    commit_native_library_content(root, Some(&original_bytes), &catalog_bytes, || {
+        stage_native_skill_deletion(root, &destination, Some(&guard))
+    })
 }
 
 async fn purge_wsl_retired(
@@ -1324,7 +1311,6 @@ async fn commit_wsl_member(
     if current.source_record_revision != request.expected.source_record_revision {
         return Err(AppError::StaleTarget);
     }
-    let _document_changed = snapshot.document_revision != request.expected.document_revision;
     let expected_content_hash = manifest.as_ref().map(|hash| {
         retired_content_hash(&catalog, &request).unwrap_or_else(|| hash.as_str().to_owned())
     });
@@ -1427,13 +1413,7 @@ fn commit_native_member(
     request: CommitLibraryMemberRequest,
     directory: &str,
 ) -> Result<(), AppError> {
-    let current_catalog_bytes = match fs::read(root.join("catalog.json")) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let current_catalog_hash = current_catalog_bytes.as_deref().map(bytes_sha256);
-    recover_native_library_transactions(root, current_catalog_hash.as_deref())?;
+    let current_catalog_bytes = load_native_catalog_bytes(root)?;
 
     let mut catalog = current_catalog_bytes
         .as_deref()
@@ -1480,66 +1460,46 @@ fn commit_native_member(
     {
         return Err(AppError::StaleTarget);
     }
-    let _document_changed = snapshot.document_revision != request.expected.document_revision;
 
     let retired = retired_content_hash(&catalog, &request);
     request.apply_to_catalog(&mut catalog)?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
-    let catalog_hash = bytes_sha256(&catalog_bytes);
 
-    if matches!(request.mutation, LibraryMemberMutation::Retire { .. }) {
+    let LibraryMemberMutation::Upsert(write) = &request.mutation else {
         return save_native_catalog_if_unchanged(
             root,
             current_catalog_bytes.as_deref(),
             &catalog_bytes,
         );
+    };
+    let guard = content_revision
+        .manifest_hash()
+        .map(|manifest| NativeMemberGuard {
+            target: &target,
+            manifest,
+            recorded: retired.as_deref().unwrap_or_else(|| manifest.as_str()),
+        });
+    // 落盘后逐项核对文件、目录和执行位。记录摘要只需和同一份快照核对。
+    let expected = crate::environment::content_manifest::ContentManifest::from_payload(
+        &write.content().entries,
+        &target.key.backend,
+    )?;
+    if !write.matches(&expected) {
+        return Err(AppError::StaleTarget);
     }
-
-    let commit = (|| {
-        match &request.mutation {
-            LibraryMemberMutation::Upsert(write) => {
-                let guard = content_revision
-                    .manifest_hash()
-                    .map(|manifest| NativeMemberGuard {
-                        target: &target,
-                        manifest,
-                        recorded: retired.as_deref().unwrap_or_else(|| manifest.as_str()),
-                    });
-                replace_native_skill(root, &destination, write.content(), guard.as_ref())?;
-                if !write.matches(
-                    &crate::environment::native::content_manifest::read_directory(&destination)?,
-                ) {
-                    return Err(AppError::StaleTarget);
-                }
-            }
-            LibraryMemberMutation::Retire { .. } => unreachable!("retire returns before staging"),
-        }
-        prepare_native_catalog_commit(root, &catalog_hash)?;
-        save_native_catalog_if_unchanged(root, current_catalog_bytes.as_deref(), &catalog_bytes)?;
-        finalize_native_catalog_commit(root, &catalog_hash)
-    })();
-    if let Err(error) = commit {
-        let current_hash = fs::read(root.join("catalog.json"))
-            .ok()
-            .map(|bytes| bytes_sha256(&bytes));
-        recover_native_library_transactions(root, current_hash.as_deref())?;
-        if current_hash.as_deref() == Some(&catalog_hash) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    Ok(())
+    commit_native_library_content(
+        root,
+        current_catalog_bytes.as_deref(),
+        &catalog_bytes,
+        || replace_native_skill(root, &destination, write.content(), guard.as_ref()),
+    )
 }
 
 fn stage_native_skill_deletion(
     root: &Path,
     destination: &Path,
     guard: Option<&NativeMemberGuard<'_>>,
-) -> Result<(), AppError> {
-    let catalog_hash = fs::read(root.join("catalog.json"))
-        .ok()
-        .map(|bytes| bytes_sha256(&bytes));
-    recover_native_library_transactions(root, catalog_hash.as_deref())?;
+) -> Result<PathBuf, AppError> {
     let transaction = root
         .join(".transactions")
         .join(uuid::Uuid::new_v4().simple().to_string());
@@ -1571,7 +1531,7 @@ fn stage_native_skill_deletion(
         false,
         None,
     )?;
-    Ok(())
+    Ok(transaction)
 }
 
 fn replace_native_skill(
@@ -1579,13 +1539,7 @@ fn replace_native_skill(
     destination: &Path,
     payload: &SkillPayload,
     guard: Option<&NativeMemberGuard<'_>>,
-) -> Result<(), AppError> {
-    let catalog_hash = match fs::read(root.join("catalog.json")) {
-        Ok(bytes) => Some(bytes_sha256(&bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    recover_native_library_transactions(root, catalog_hash.as_deref())?;
+) -> Result<PathBuf, AppError> {
     let transactions = root.join(".transactions");
     fs::create_dir_all(&transactions)?;
     let transaction = transactions.join(uuid::Uuid::new_v4().simple().to_string());
@@ -1628,6 +1582,24 @@ fn replace_native_skill(
         path: destination.to_string_lossy().into_owned(),
         reason: "Skill Library destination has no parent".to_string(),
     })?)?;
+    let fingerprint =
+        crate::environment::native::tree::inspect_entry_no_follow(&stage)?.fingerprint;
+    #[cfg(not(windows))]
+    let payload_hash = payload.payload_root_hash.clone();
+    #[cfg(windows)]
+    let payload_hash = {
+        // Windows 落盘后没有 Unix 执行位，恢复时按可实际观察的内容核对。
+        let mut entries = payload.entries.clone();
+        for entry in &mut entries {
+            entry.executable = false;
+        }
+        environment_engine::payload::compute_payload_root_hash(&entries)
+    };
+    environment_engine::library::record_member_activation(
+        &transaction,
+        fingerprint.0,
+        payload_hash,
+    )?;
     write_native_transaction(
         &marker,
         destination,
@@ -1637,7 +1609,7 @@ fn replace_native_skill(
     )?;
     fs::rename(&stage, destination)?;
     verify_materialized_payload(payload, destination)?;
-    Ok(())
+    Ok(transaction)
 }
 
 fn write_native_transaction(
@@ -1648,8 +1620,19 @@ fn write_native_transaction(
     expected_catalog_hash: Option<String>,
 ) -> Result<(), AppError> {
     let bytes = serde_json::to_vec(&NativeLibraryTransaction {
-        destination: destination.to_string_lossy().into_owned(),
-        phase,
+        destination: destination
+            .to_str()
+            .ok_or(AppError::StaleTarget)?
+            .to_owned(),
+        phase: match phase {
+            NativeLibraryTransactionPhase::Activated if desired_presence => {
+                NativeLibraryTransactionPhase::MemberActivated
+            }
+            NativeLibraryTransactionPhase::CatalogPrepared if desired_presence => {
+                NativeLibraryTransactionPhase::MemberCatalogPrepared
+            }
+            other => other,
+        },
         desired_presence,
         expected_catalog_hash,
     })?;
@@ -1680,14 +1663,17 @@ fn recover_native_library_transactions(
 
 fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Result<(), AppError> {
     let transactions = root.join(".transactions");
-    let Ok(entries) = fs::read_dir(&transactions) else {
-        return Ok(());
+    let entries = match fs::read_dir(&transactions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
     for entry in entries {
-        let transaction = entry?.path();
-        if !transaction.is_dir() {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
+        let transaction = entry.path();
         let marker = transaction.join("transaction.json");
         if !marker.is_file() {
             return Err(AppError::ConfigurationCorrupted {
@@ -1714,7 +1700,8 @@ fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Resul
             continue;
         }
         match record.phase {
-            NativeLibraryTransactionPhase::Preparing => {}
+            NativeLibraryTransactionPhase::Preparing
+            | NativeLibraryTransactionPhase::RolledBack => {}
             NativeLibraryTransactionPhase::Staged if destination.exists() || stage.exists() => {}
             NativeLibraryTransactionPhase::BackedUp | NativeLibraryTransactionPhase::Activated
                 if !record.desired_presence =>
@@ -1730,17 +1717,27 @@ fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Resul
             }
             NativeLibraryTransactionPhase::BackedUp
                 if destination.exists() && backup.exists() && !stage.exists() => {}
-            NativeLibraryTransactionPhase::Activated => {
-                rollback_native_library_content(&destination, &backup)?;
+            NativeLibraryTransactionPhase::MemberActivated
+            | NativeLibraryTransactionPhase::MemberCatalogPrepared
+                if !transaction.join("activation.json").is_file() =>
+            {
+                return Err(AppError::StaleTarget);
+            }
+            NativeLibraryTransactionPhase::Activated
+            | NativeLibraryTransactionPhase::MemberActivated => {
+                rollback_native_library_content(&transaction, &destination)?;
             }
             NativeLibraryTransactionPhase::CatalogPrepared if !record.desired_presence => {
                 if record.expected_catalog_hash.as_deref() != catalog_hash {
                     environment_engine::library::restore_pending_deletion(&destination, &backup)?;
                 }
             }
-            NativeLibraryTransactionPhase::CatalogPrepared if destination.exists() => {
+            NativeLibraryTransactionPhase::CatalogPrepared
+            | NativeLibraryTransactionPhase::MemberCatalogPrepared => {
                 if record.expected_catalog_hash.as_deref() != catalog_hash {
-                    rollback_native_library_content(&destination, &backup)?;
+                    rollback_native_library_content(&transaction, &destination)?;
+                } else if !destination.try_exists()? {
+                    return Err(AppError::StaleTarget);
                 }
             }
             _ => {
@@ -1763,60 +1760,64 @@ fn recover_native_transactions(root: &Path, catalog_hash: Option<&str>) -> Resul
     Ok(())
 }
 
-fn rollback_native_library_content(destination: &Path, backup: &Path) -> Result<(), AppError> {
-    if destination.exists() {
-        fs::remove_dir_all(destination)?;
-    }
-    if backup.exists() {
-        fs::rename(backup, destination)?;
-    }
-    Ok(())
+fn rollback_native_library_content(transaction: &Path, destination: &Path) -> Result<(), AppError> {
+    environment_engine::library::rollback_member_activation(transaction, destination, |path| {
+        crate::environment::native::tree::inspect_entry_no_follow(path)
+            .ok()
+            .map(|entry| entry.fingerprint.0)
+    })?;
+    write_native_transaction(
+        &transaction.join("transaction.json"),
+        destination,
+        NativeLibraryTransactionPhase::RolledBack,
+        true,
+        None,
+    )
 }
 
-fn prepare_native_catalog_commit(root: &Path, catalog_hash: &str) -> Result<(), AppError> {
-    for transaction in native_transaction_directories(root)? {
+// 只推进本次激活的记录。其他事务由加载库清单时的恢复流程处理。
+fn commit_native_library_content(
+    root: &Path,
+    previous: Option<&[u8]>,
+    next: &[u8],
+    activate: impl FnOnce() -> Result<PathBuf, AppError>,
+) -> Result<(), AppError> {
+    let commit = (|| {
+        let transaction = activate()?;
         let marker = transaction.join("transaction.json");
-        if !marker.is_file() {
-            continue;
-        }
         let record: NativeLibraryTransaction = serde_json::from_slice(&fs::read(&marker)?)?;
-        if matches!(record.phase, NativeLibraryTransactionPhase::Activated) {
+        if !matches!(
+            record.phase,
+            NativeLibraryTransactionPhase::Activated
+                | NativeLibraryTransactionPhase::MemberActivated
+        ) {
+            return Err(AppError::StaleTarget);
+        }
+        let hash = bytes_sha256(next);
+        let advance = |phase| {
             write_native_transaction(
                 &marker,
                 Path::new(&record.destination),
-                NativeLibraryTransactionPhase::CatalogPrepared,
+                phase,
                 record.desired_presence,
-                Some(catalog_hash.to_string()),
-            )?;
+                Some(hash.clone()),
+            )
+        };
+        advance(NativeLibraryTransactionPhase::CatalogPrepared)?;
+        save_native_catalog_if_unchanged(root, previous, next)?;
+        advance(NativeLibraryTransactionPhase::CatalogCommitted)?;
+        if let Err(error) = cleanup_native_committed_transaction(&transaction) {
+            log::warn!(
+                "库清单已提交，事务目录 {} 待清理：{error}",
+                transaction.display()
+            );
         }
-    }
-    Ok(())
-}
-
-fn finalize_native_catalog_commit(root: &Path, catalog_hash: &str) -> Result<(), AppError> {
-    for transaction in native_transaction_directories(root)? {
-        let marker = transaction.join("transaction.json");
-        if !marker.is_file() {
-            continue;
-        }
-        let record: NativeLibraryTransaction = serde_json::from_slice(&fs::read(&marker)?)?;
-        if matches!(record.phase, NativeLibraryTransactionPhase::CatalogPrepared) {
-            if record.expected_catalog_hash.as_deref() != Some(catalog_hash) {
-                return Err(AppError::StaleTarget);
-            }
-            write_native_transaction(
-                &marker,
-                Path::new(&record.destination),
-                NativeLibraryTransactionPhase::CatalogCommitted,
-                record.desired_presence,
-                record.expected_catalog_hash,
-            )?;
-            if let Err(error) = cleanup_native_committed_transaction(&transaction) {
-                log::warn!(
-                    "Skill Library commit succeeded but cleanup remains pending at {}: {error}",
-                    transaction.display()
-                );
-            }
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        let current = load_native_catalog_bytes(root)?;
+        if current.as_deref() != Some(next) || previous == Some(next) {
+            return Err(error);
         }
     }
     Ok(())
@@ -1833,21 +1834,6 @@ fn cleanup_native_committed_transaction(transaction: &Path) -> Result<(), AppErr
     }
     fs::remove_dir_all(transaction)?;
     Ok(())
-}
-
-fn native_transaction_directories(root: &Path) -> Result<Vec<PathBuf>, AppError> {
-    let transactions = root.join(".transactions");
-    let Ok(entries) = fs::read_dir(transactions) else {
-        return Ok(Vec::new());
-    };
-    let mut directories = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
-            directories.push(path);
-        }
-    }
-    Ok(directories)
 }
 
 fn bytes_sha256(bytes: &[u8]) -> String {
@@ -3117,5 +3103,211 @@ mod tests {
             b"retired content"
         );
         assert!(!transaction.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_transactions_block_library_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("libraries");
+        let repository = Arc::new(RuntimeSkillLibraryRepository::new(
+            root.clone(),
+            Arc::new(WslRuntime::new_with_support(false, false)),
+            projects(),
+        ));
+        let created = SkillLibraryModule::new(repository.clone())
+            .create(EnvironmentRef::Native, "Backend".to_string())
+            .await
+            .unwrap();
+        let library_id = created.libraries[0].id.clone();
+
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join(".transactions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(fs::read_dir(&dir).is_err());
+        let path = root.join("libraries").join(library_id.as_str());
+        let deletion = repository
+            .delete_library(&EnvironmentRef::Native, &library_id)
+            .await;
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = repository.load(&EnvironmentRef::Native).await.unwrap();
+        assert!(matches!(
+            deletion,
+            Err(AppError::LibraryRecoveryIncomplete { .. })
+        ));
+        assert_eq!(catalog.libraries.len(), 1);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn interrupted_activation_preserves_an_occupied_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dest = root.join("libraries/demo/skills/item");
+        let tx = root.join(".transactions/activation");
+        fs::create_dir_all(tx.join("stage")).unwrap();
+        fs::write(tx.join("stage/SKILL.md"), "staged").unwrap();
+        fs::create_dir_all(tx.join("backup")).unwrap();
+        fs::write(tx.join("backup/SKILL.md"), "old").unwrap();
+        write_native_transaction(
+            &tx.join("transaction.json"),
+            &dest,
+            NativeLibraryTransactionPhase::Activated,
+            true,
+            None,
+        )
+        .unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("personal.md"), "external edit").unwrap();
+        let result = load_native_catalog_bytes(root);
+        assert!(dest.join("personal.md").exists() && tx.join("backup").exists() && result.is_err());
+    }
+
+    #[test]
+    fn queued_library_io_retains_permit_when_the_caller_leaves() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("libraries");
+            let repository = Arc::new(RuntimeSkillLibraryRepository::new(
+                root.clone(),
+                Arc::new(WslRuntime::new_with_support(false, false)),
+                projects(),
+            ));
+            let created = SkillLibraryModule::new(repository.clone())
+                .create(EnvironmentRef::Native, "Backend".to_string())
+                .await
+                .unwrap();
+            let library_id = created.libraries[0].id.clone();
+
+            let path = root.join("libraries").join(library_id.as_str());
+            assert!(path.is_dir());
+            let (go, wait) = std::sync::mpsc::channel();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            started.await.unwrap();
+            let env = EnvironmentRef::Native;
+            let mut deletion = repository.delete_library(&env, &library_id);
+            assert!(futures_util::poll!(deletion.as_mut()).is_pending());
+            let gate = repository.io.acquire(&env);
+            tokio::pin!(gate);
+            assert!(futures_util::poll!(gate.as_mut()).is_pending());
+            drop(deletion);
+            let next = futures_util::poll!(gate.as_mut());
+            let acquired = next.is_ready();
+            assert!(path.exists());
+            go.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            drop(next);
+            assert!(
+                !acquired,
+                "a queued filesystem operation still owns the permit"
+            );
+            assert!(!path.exists());
+        });
+    }
+    #[test]
+    fn interrupted_activation_rechecks_published_member_before_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "installed").unwrap();
+        let payload = crate::core::skill_payload::build_skill_payload(&source).unwrap();
+        let target = root.join("libraries/lib/skills/demo");
+        replace_native_skill(root, &target, &payload, None).unwrap();
+        fs::write(target.join("SKILL.md"), "user edit").unwrap();
+        assert!(matches!(
+            load_native_catalog_bytes(root),
+            Err(AppError::LibraryRecoveryIncomplete { .. })
+        ));
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), b"user edit");
+    }
+
+    #[test]
+    fn missing_activation_proof_never_authorizes_removing_an_edited_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dest = root.join("libraries/lib/skills/demo");
+        let tx = root.join(".transactions/interrupted");
+        fs::create_dir_all(tx.join("backup")).unwrap();
+        fs::write(tx.join("backup/SKILL.md"), b"old").unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("personal.md"), b"external edit").unwrap();
+        write_native_transaction(
+            &tx.join("transaction.json"),
+            &dest,
+            NativeLibraryTransactionPhase::Activated,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_native_catalog_bytes(root),
+            Err(AppError::LibraryRecoveryIncomplete { .. })
+        ));
+        assert_eq!(
+            fs::read(dest.join("personal.md")).unwrap(),
+            b"external edit"
+        );
+        assert_eq!(fs::read(tx.join("backup/SKILL.md")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn interrupted_member_rollback_keeps_restored_content_during_cleanup() {
+        for cleaned in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let tx = root.join(".transactions/interrupted");
+            let dest = root.join("libraries/demo/skills/s1");
+            let stage = tx.join("stage");
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::create_dir_all(tx.join("backup")).unwrap();
+            fs::write(tx.join("backup/SKILL.md"), b"old").unwrap();
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("SKILL.md"), b"new").unwrap();
+            write_native_transaction(
+                &tx.join("transaction.json"),
+                &dest,
+                NativeLibraryTransactionPhase::Activated,
+                true,
+                None,
+            )
+            .unwrap();
+            let payload = crate::core::skill_payload::build_skill_payload(&stage).unwrap();
+            let fp = crate::environment::native::tree::inspect_entry_no_follow(&stage)
+                .unwrap()
+                .fingerprint
+                .0;
+            environment_engine::library::record_member_activation(
+                &tx,
+                fp,
+                payload.payload_root_hash.clone(),
+            )
+            .unwrap();
+            fs::rename(&stage, &dest).unwrap();
+            rollback_native_library_content(&tx, &dest).unwrap();
+            assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), b"old");
+            if cleaned {
+                fs::remove_dir_all(&stage).unwrap();
+                fs::remove_file(tx.join("activation.json")).unwrap();
+            }
+            for _ in 0..2 {
+                let next = load_native_catalog_bytes(root);
+                assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), b"old");
+                next.unwrap();
+                assert!(!tx.exists());
+            }
+        }
     }
 }
