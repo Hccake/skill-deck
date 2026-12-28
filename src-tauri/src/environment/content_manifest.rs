@@ -5,7 +5,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::environment::runtime::PhysicalTargetKey;
+use crate::core::skill_payload::{PayloadEntry, PayloadEntryKind};
+use crate::environment::runtime::{ExecutionBackend, PhysicalTargetKey};
 use crate::environment::types::ResourceLocator;
 use crate::error::AppError;
 
@@ -128,6 +129,42 @@ pub struct ContentManifest {
 }
 
 impl ContentManifest {
+    /// 按目标文件系统解释快照。Windows 主程序写入 WSL 时仍需保留执行位。
+    pub(crate) fn from_payload(
+        entries: &[PayloadEntry],
+        backend: &ExecutionBackend,
+    ) -> Result<Self, AppError> {
+        let mut records = Vec::with_capacity(entries.len());
+        let mut directories = std::collections::BTreeSet::new();
+        for entry in entries {
+            let path = entry.relative_path.as_str();
+            let mut child = path;
+            while let Some((parent, _)) = child.rsplit_once('/') {
+                if !directories.insert(parent) {
+                    break;
+                }
+                child = parent;
+            }
+            match entry.kind {
+                PayloadEntryKind::Directory => {
+                    directories.insert(path);
+                }
+                PayloadEntryKind::File => records.push(ContentManifestRecord::file(
+                    path,
+                    entry
+                        .content_hash
+                        .as_deref()
+                        .ok_or(AppError::StalePayload)?,
+                    entry.executable && !matches!(backend, ExecutionBackend::NativeWindows),
+                )?),
+            }
+        }
+        for directory in directories {
+            records.push(ContentManifestRecord::directory(directory)?);
+        }
+        Self::from_records(records)
+    }
+
     pub fn from_records(mut records: Vec<ContentManifestRecord>) -> Result<Self, AppError> {
         records.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         if records
@@ -219,6 +256,37 @@ mod tests {
 
     fn file(path: &str, digest: &str) -> ContentManifestRecord {
         ContentManifestRecord::file(path, digest, false).unwrap()
+    }
+
+    #[test]
+    fn projected_payload_uses_the_target_executable_bit_and_normalizes_all_parents() {
+        use crate::core::skill_payload::{PayloadEntry, PayloadEntryKind};
+        use crate::environment::runtime::ExecutionBackend;
+
+        let file = |path: &str| PayloadEntry {
+            relative_path: path.into(),
+            kind: PayloadEntryKind::File,
+            blob_id: Some("a".repeat(64)),
+            content_hash: Some("a".repeat(64)),
+            size: 42,
+            executable: true,
+        };
+        let wsl = ExecutionBackend::WslPosix {
+            distro_name: "Ubuntu".into(),
+        };
+        for (backend, executable) in [(&ExecutionBackend::NativeWindows, false), (&wsl, true)] {
+            let tree =
+                ContentManifest::from_payload(&[file("docs/e\u{301}/run")], backend).unwrap();
+            assert_eq!(
+                tree.records(),
+                &[
+                    ContentManifestRecord::directory("docs").unwrap(),
+                    ContentManifestRecord::directory("docs/é").unwrap(),
+                    ContentManifestRecord::file("docs/é/run", "a".repeat(64), executable).unwrap(),
+                ]
+            );
+        }
+        assert!(ContentManifest::from_payload(&[file("é/a"), file("e\u{301}/b")], &wsl).is_err());
     }
 
     #[test]

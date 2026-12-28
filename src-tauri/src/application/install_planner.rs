@@ -671,7 +671,7 @@ fn validate_facts(
             payload.planning_metadata().validate().is_err()
                 || payload.planning_metadata().skill_name != request.skills[index]
                 || payload.handle().payload_id != request.payloads[index].payload_id
-                || payload.content_manifest() != request.payloads[index].manifest_hash
+                || payload.manifest().payload_root_hash != request.payloads[index].manifest_hash
         })
     {
         return Err(AppError::StaleContext);

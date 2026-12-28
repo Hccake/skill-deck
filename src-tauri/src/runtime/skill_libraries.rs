@@ -1296,30 +1296,7 @@ async fn commit_wsl_member(
         return Err(AppError::StaleTarget);
     }
     let _document_changed = snapshot.document_revision != request.expected.document_revision;
-    match &request.mutation {
-        LibraryMemberMutation::Upsert { record, .. } => {
-            apply_membership_change(
-                &mut catalog,
-                &request.library_id,
-                &request.skill_name,
-                MembershipChange::Upsert((**record).clone()),
-            )?;
-        }
-        LibraryMemberMutation::Retire {
-            retirement_id,
-            retired_at,
-        } => {
-            apply_membership_change(
-                &mut catalog,
-                &request.library_id,
-                &request.skill_name,
-                MembershipChange::Retire {
-                    retirement_id: retirement_id.clone(),
-                    retired_at: retired_at.clone(),
-                },
-            )?;
-        }
-    }
+    request.apply_to_catalog(&mut catalog)?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
     if matches!(request.mutation, LibraryMemberMutation::Retire { .. }) {
         return workspace
@@ -1348,9 +1325,9 @@ async fn commit_wsl_member(
         install_dir_name.clone(),
     );
     let mutation = match &request.mutation {
-        LibraryMemberMutation::Upsert { content, .. } => {
+        LibraryMemberMutation::Upsert(write) => {
             payload_storage
-                .store(&payload_key, (**content).clone())
+                .store(&payload_key, write.content().clone())
                 .await?;
             match payload_storage.local_source(&payload_key)? {
                 PayloadLocalSource::WslManaged {
@@ -1393,7 +1370,7 @@ async fn commit_wsl_member(
         )
         .await
         .map(|_| ());
-    if matches!(request.mutation, LibraryMemberMutation::Upsert { .. }) {
+    if matches!(request.mutation, LibraryMemberMutation::Upsert(_)) {
         let _ = payload_storage.remove(&payload_key).await;
     }
     result
@@ -1459,30 +1436,7 @@ fn commit_native_member(
     }
     let _document_changed = snapshot.document_revision != request.expected.document_revision;
 
-    match &request.mutation {
-        LibraryMemberMutation::Upsert { record, .. } => {
-            apply_membership_change(
-                &mut catalog,
-                &request.library_id,
-                &request.skill_name,
-                MembershipChange::Upsert((**record).clone()),
-            )?;
-        }
-        LibraryMemberMutation::Retire {
-            retirement_id,
-            retired_at,
-        } => {
-            apply_membership_change(
-                &mut catalog,
-                &request.library_id,
-                &request.skill_name,
-                MembershipChange::Retire {
-                    retirement_id: retirement_id.clone(),
-                    retired_at: retired_at.clone(),
-                },
-            )?;
-        }
-    }
+    request.apply_to_catalog(&mut catalog)?;
     let catalog_bytes = serde_json::to_vec_pretty(&catalog)?;
     let catalog_hash = bytes_sha256(&catalog_bytes);
 
@@ -1496,8 +1450,13 @@ fn commit_native_member(
 
     let commit = (|| {
         match &request.mutation {
-            LibraryMemberMutation::Upsert { content, .. } => {
-                replace_native_skill(root, &destination, content)?;
+            LibraryMemberMutation::Upsert(write) => {
+                replace_native_skill(root, &destination, write.content())?;
+                if !write.matches(
+                    &crate::environment::native::content_manifest::read_directory(&destination)?,
+                ) {
+                    return Err(AppError::StaleTarget);
+                }
             }
             LibraryMemberMutation::Retire { .. } => unreachable!("retire returns before staging"),
         }
@@ -2499,28 +2458,30 @@ mod tests {
                     target_revision: target.target_revision,
                     content_revision: target.content_revision,
                 },
-                mutation: LibraryMemberMutation::Upsert {
-                    content: Box::new(payload),
-                    record: Box::new(crate::application::skill_libraries::LibrarySkillRecord {
-                        name: "demo".to_string(),
-                        description: "New".to_string(),
-                        source_record: serde_json::json!({
-                            "sourceType": "local",
-                            "source": "/source",
-                            "reacquisitionUrl": null,
-                            "refName": null,
-                            "skillPath": "demo",
-                            "installedRevision": null,
-                            "computedHash": "new",
-                            "artifactUrl": null,
-                            "pluginName": null,
-                            "wellKnown": null
-                        }),
-                        content_manifest_hash: "new".to_string(),
-                        updated_at: None,
-                        extra: serde_json::Map::new(),
-                    }),
-                },
+                mutation: LibraryMemberMutation::Upsert(
+                    crate::application::skill_libraries::PreparedMemberWrite::fixture(
+                        payload,
+                        crate::application::skill_libraries::LibrarySkillRecord {
+                            name: "demo".to_string(),
+                            description: "New".to_string(),
+                            source_record: serde_json::json!({
+                                "sourceType": "local",
+                                "source": "/source",
+                                "reacquisitionUrl": null,
+                                "refName": null,
+                                "skillPath": "demo",
+                                "installedRevision": null,
+                                "computedHash": "new",
+                                "artifactUrl": null,
+                                "pluginName": null,
+                                "wellKnown": null
+                            }),
+                            content_manifest_hash: "new".to_string(),
+                            updated_at: None,
+                            extra: serde_json::Map::new(),
+                        },
+                    ),
+                ),
             })
             .await;
 
@@ -2578,28 +2539,30 @@ mod tests {
                 library_id: library_id.clone(),
                 skill_name: name.to_string(),
                 expected: native_member_expectation(repository.as_ref(), &library_id, name).await,
-                mutation: LibraryMemberMutation::Upsert {
-                    content: Box::new(payload),
-                    record: Box::new(crate::application::skill_libraries::LibrarySkillRecord {
-                        name: name.to_string(),
-                        description: "Demo".to_string(),
-                        source_record: serde_json::json!({
-                            "sourceType": "local",
-                            "source": "/source",
-                            "reacquisitionUrl": null,
-                            "refName": null,
-                            "skillPath": "demo",
-                            "installedRevision": null,
-                            "computedHash": "hash",
-                            "artifactUrl": null,
-                            "pluginName": null,
-                            "wellKnown": null
-                        }),
-                        content_manifest_hash: manifest_hash,
-                        updated_at: None,
-                        extra: serde_json::Map::new(),
-                    }),
-                },
+                mutation: LibraryMemberMutation::Upsert(
+                    crate::application::skill_libraries::PreparedMemberWrite::fixture(
+                        payload,
+                        crate::application::skill_libraries::LibrarySkillRecord {
+                            name: name.to_string(),
+                            description: "Demo".to_string(),
+                            source_record: serde_json::json!({
+                                "sourceType": "local",
+                                "source": "/source",
+                                "reacquisitionUrl": null,
+                                "refName": null,
+                                "skillPath": "demo",
+                                "installedRevision": null,
+                                "computedHash": "hash",
+                                "artifactUrl": null,
+                                "pluginName": null,
+                                "wellKnown": null
+                            }),
+                            content_manifest_hash: manifest_hash,
+                            updated_at: None,
+                            extra: serde_json::Map::new(),
+                        },
+                    ),
+                ),
             })
             .await
             .unwrap();

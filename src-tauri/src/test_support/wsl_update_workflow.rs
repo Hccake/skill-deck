@@ -870,11 +870,19 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
         .libraries[0]
         .id
         .clone();
-    let applications = Arc::new(LibraryApplicationModule::new(
+    let execution = crate::runtime::plan_runner::RuntimeExecutionDependencies::new(
+        runtime.clone(),
+        recovery.path().join("operations"),
+    )?;
+    execution
+        .recovery_graph()
+        .wsl_store(facts.workspace.clone())?;
+    let applications = Arc::new(LibraryApplicationModule::with_recovery_status(
         repository.clone(),
         facts.clone(),
         targets.clone(),
-        executor(),
+        execution.executor(runtime.clone(), Arc::new(facts.clone())),
+        Arc::new(execution.recovery_service()),
     ));
     let draft = LibraryApplicationDraft {
         context: context.clone(),
@@ -940,7 +948,7 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
     let added = membership
         .execute_add_skills(
             ExecuteAddLibrarySkillsRequest {
-                request,
+                request: request.clone(),
                 expected_token: preview.token,
                 membership: preview.membership,
                 acknowledge_redirect: true,
@@ -1041,8 +1049,8 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
     assert_eq!(
         checks
             .check(
-                environment,
-                id,
+                environment.clone(),
+                id.clone(),
                 UpdateCheckMode::Force,
                 BTreeSet::from(["library-demo".into()])
             )
@@ -1051,6 +1059,89 @@ async fn real_wsl2_download_install_check_and_update_use_native_http_and_worker_
             .status,
         SkillUpdateCheckStatus::UpToDate
     );
+    let remove = crate::application::skill_libraries::RemoveLibrarySkillRequest {
+        environment: environment.clone(),
+        library_id: id.clone(),
+        skill_name: "library-demo".into(),
+    };
+    // 第二个项目暂时无法访问，仍保存着上一次同步的成员身份。
+    let offline = SkillLocationRef {
+        environment: environment.clone(),
+        scope: SkillLocation::Project {
+            project_id: "offline".into(),
+        },
+    };
+    let other = repository.load_application(&offline).await?;
+    let linked = repository.load_application(&context).await?;
+    repository
+        .save_application_if(&other, &linked.record)
+        .await?;
+    let retire = async || {
+        let preview = membership.preview_retire_skill(remove.clone()).await?;
+        membership
+            .retire_skill(
+                crate::application::skill_libraries::ExecuteRetireLibrarySkillRequest {
+                    request: remove.clone(),
+                    expected_token: preview.token,
+                    membership: preview.membership,
+                },
+                CancellationSignal::default(),
+            )
+            .await
+    };
+    use crate::application::library_membership::RetiredCleanupState;
+    let retained = retire().await?;
+    assert_eq!(
+        retained.membership.cleanup[0].state,
+        RetiredCleanupState::Retained,
+        "{retained:?}"
+    );
+    assert!(repository
+        .load_application(&offline)
+        .await?
+        .pending
+        .is_some());
+    let preview = membership.preview_add_skills(request.clone()).await?;
+    let reactivated = membership
+        .execute_add_skills(
+            ExecuteAddLibrarySkillsRequest {
+                request,
+                expected_token: preview.token,
+                membership: preview.membership,
+                acknowledge_redirect: true,
+            },
+            CancellationSignal::default(),
+        )
+        .await?;
+    assert!(
+        reactivated
+            .results
+            .iter()
+            .all(|result| result.error.is_none()),
+        "{reactivated:?}"
+    );
+    assert_eq!(
+        run_fixture(&distro, read_member, std::slice::from_ref(&root)).await?,
+        markdown("library-v1")
+            .replace("name: demo", "name: library-demo")
+            .into_bytes()
+    );
+    let other = repository.load_application(&offline).await?;
+    repository
+        .save_application_if(
+            &other,
+            &crate::application::library_application::LibraryApplicationRecord::empty(),
+        )
+        .await?;
+    let retired = retire().await?;
+    assert_eq!(
+        retired.membership.cleanup[0].state,
+        RetiredCleanupState::Purged,
+        "{retired:?}"
+    );
+    assert!(repository.load(&environment).await?.libraries[0]
+        .retired_skills
+        .is_empty());
     manager.retire_wsl_sessions();
     manager.cleanup().await?;
     Ok(())

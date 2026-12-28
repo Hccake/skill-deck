@@ -394,26 +394,8 @@ fn materialize_payload(payload_root: &Path, destination: &Path) -> Result<(), Li
 
 #[cfg(target_os = "linux")]
 fn verify_materialized(payload_root: &Path, destination: &Path) -> Result<(), LibraryError> {
-    let manifest =
-        crate::payload::verify_payload(payload_root).map_err(|_| LibraryError::InvalidPayload)?;
-    for entry in manifest.entries {
-        let target = destination.join(&entry.relative_path);
-        let valid = match entry.kind {
-            crate::payload::PayloadEntryKind::Directory => target.is_dir(),
-            crate::payload::PayloadEntryKind::File => {
-                target.is_file()
-                    && entry.content_hash.as_deref().is_some_and(|expected| {
-                        std::fs::read(&target)
-                            .ok()
-                            .is_some_and(|bytes| revision_raw(&bytes) == expected)
-                    })
-            }
-        };
-        if !valid {
-            return Err(LibraryError::InvalidPayload);
-        }
-    }
-    Ok(())
+    crate::linux_mutation::verify_materialized(payload_root, destination)
+        .map_err(|_| LibraryError::InvalidPayload)
 }
 
 #[cfg(target_os = "linux")]
@@ -522,4 +504,33 @@ fn revision_raw(bytes: &[u8]) -> String {
 fn same_revision(actual: Option<&str>, expected: &str) -> bool {
     actual.map(|value| value.strip_prefix("sha256:").unwrap_or(value))
         == Some(expected.strip_prefix("sha256:").unwrap_or(expected))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn library_verification_rejects_extra_files_links_and_executable_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let payload = temp.path().join("payload");
+        let stage = temp.path().join("stage");
+        std::fs::create_dir_all(source.join("assets/empty")).unwrap();
+        std::fs::write(source.join("SKILL.md"), "demo").unwrap();
+        crate::payload::build_payload(&source, &payload).unwrap();
+        materialize_payload(&payload, &stage).unwrap();
+        verify_materialized(&payload, &stage).unwrap();
+        let extra = stage.join("metadata.json");
+        std::fs::write(&extra, "{}").unwrap();
+        assert!(verify_materialized(&payload, &stage).is_err());
+        std::fs::remove_file(extra).unwrap();
+        let skill = stage.join("SKILL.md");
+        std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_materialized(&payload, &stage).is_err());
+        std::fs::remove_file(&skill).unwrap();
+        symlink(source.join("SKILL.md"), &skill).unwrap();
+        assert!(verify_materialized(&payload, &stage).is_err());
+    }
 }

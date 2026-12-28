@@ -24,7 +24,6 @@ pub struct ValidatedSkillPayload {
     payload: SkillPayload,
     name: String,
     install_dir_name: String,
-    content_manifest: String,
     source: NormalizedSkillSource,
 }
 
@@ -131,14 +130,12 @@ impl ValidatedSkillPayload {
         let source = normalized_source(metadata);
         let name = frontmatter.name;
         let install_dir_name = metadata.install_dir_name.clone();
-        let content_manifest = lease.manifest().payload_root_hash.clone();
         Ok(Self {
             handle,
             lease,
             payload,
             name,
             install_dir_name,
-            content_manifest,
             source,
         })
     }
@@ -163,10 +160,6 @@ impl ValidatedSkillPayload {
         &self.install_dir_name
     }
 
-    pub fn content_manifest(&self) -> &str {
-        &self.content_manifest
-    }
-
     pub fn source(&self) -> &NormalizedSkillSource {
         &self.source
     }
@@ -177,6 +170,10 @@ impl ValidatedSkillPayload {
 
     pub fn manifest(&self) -> &SkillPayloadManifest {
         self.lease.manifest()
+    }
+
+    pub(crate) fn into_content_and_lease(self) -> (SkillPayload, PinnedPayloadLease) {
+        (self.payload, self.lease)
     }
 
     pub fn into_lease(self) -> PinnedPayloadLease {
@@ -334,7 +331,6 @@ mod tests {
         assert_eq!(validated.handle.manifest_hash, handle.manifest_hash);
         assert_eq!(validated.name, "demo");
         assert_eq!(validated.install_dir_name, "demo");
-        assert_eq!(validated.content_manifest, expected_manifest);
         assert_eq!(validated.payload.payload_root_hash, expected_manifest);
         assert_eq!(validated.source.update.source_type, "well-known");
         assert_eq!(

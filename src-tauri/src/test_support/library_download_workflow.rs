@@ -289,6 +289,13 @@ async fn verify_library_download(
             "ad45766dfa9cc05ae1061f9c12418e5e4babc82d300bb3aea15062273f910145"
         );
     }
+    if !archive && !redirected {
+        // 旧版下载成员没有目录证据，只有明确确认并成功提交更新后才能取得新证据。
+        let member = &mut stored.libraries[0].skills[0];
+        member.content_manifest_hash =
+            "63a10c0cc8bebbcef03aefa06dabf764ebb924e6ee683f872f20854980936c69".into();
+        member.updated_at = None;
+    }
     stored.libraries[0].skills[0].source_record["vendorField"] = serde_json::json!("preserved");
     repository.save(&environment, &stored).await?;
     let root = repository.resolve_collection(&environment, &id).await?.root;
@@ -384,6 +391,14 @@ async fn verify_library_download(
         markdown("v2")
     );
     let after = repository.load(&environment).await?;
+    let updated = crate::environment::native::content_manifest::read_directory(
+        &std::path::Path::new(&root.native_path).join("demo"),
+    )?;
+    assert_eq!(
+        after.libraries[0].skills[0].content_manifest_hash,
+        updated.hash().as_str()
+    );
+    assert!(after.libraries[0].skills[0].updated_at.is_some());
     assert_eq!(after.libraries[0].id, id);
     assert_eq!(after.libraries[0].skills[0].name, "demo");
     if !archive {

@@ -15,17 +15,17 @@ use crate::application::library_membership::LibraryMembershipOutcome;
 use crate::application::library_membership::LibraryMembershipPreview;
 use crate::application::mutation::plan::stable_digest;
 use crate::application::payload_session::{
-    AcquiredPayloadHandle, DiscoverySessionHandle, PayloadSessionManager,
+    AcquiredPayloadHandle, DiscoverySessionHandle, PayloadSessionManager, PinnedPayloadLease,
 };
 use crate::application::skill_changes::{ReadyUpdatePayload, ValidatedSkillPayload};
 use crate::application::skill_paths::{
     ContentRevision, ResolvedSkillRoot, ResolvedSkillTarget, SkillPathObserver, SkillTargetRequest,
     TargetRevision,
 };
-use crate::core::skill::parse_skill_md_content;
-use crate::core::skill_payload::{PayloadEntryKind, SkillPayload};
+use crate::core::skill_payload::{validate_manifest_for_target, SkillPayload, TargetPathProfile};
 use crate::environment::content_manifest::ContentManifestReader;
 use crate::environment::planning::{TargetEntryKind, TargetFactResolver};
+use crate::environment::runtime::ExecutionBackend;
 use crate::environment::types::{same_environment_identity, EnvironmentRef, SkillLocationRef};
 use crate::error::AppError;
 
@@ -448,14 +448,58 @@ pub(crate) struct LibraryMemberCommitExpectation {
 
 #[derive(Debug, Clone)]
 pub(crate) enum LibraryMemberMutation {
-    Upsert {
-        content: Box<SkillPayload>,
-        record: Box<LibrarySkillRecord>,
-    },
+    Upsert(Arc<PreparedMemberWrite>),
     Retire {
         retirement_id: RetirementId,
         retired_at: String,
     },
+}
+
+/// 库记录与落盘内容必须来自同一份已校验快照。预览只投影记录，不复制文件内容。
+#[derive(Debug)]
+pub(crate) struct PreparedMemberWrite {
+    content: SkillPayload,
+    record: LibrarySkillRecord,
+}
+
+impl PreparedMemberWrite {
+    fn prepare(
+        payload: ValidatedSkillPayload,
+        target: &ResolvedSkillTarget,
+    ) -> Result<(Self, PinnedPayloadLease), AppError> {
+        let backend = &target.target.key.backend;
+        let profile = match backend {
+            ExecutionBackend::NativeWindows => TargetPathProfile::native_windows(),
+            ExecutionBackend::NativeUnix | ExecutionBackend::WslPosix { .. } => {
+                TargetPathProfile::native_unix()
+            }
+        };
+        validate_manifest_for_target(payload.payload(), &target.target.destination, &profile)?;
+        let record = library_record(&payload, backend)?;
+        let (content, lease) = payload.into_content_and_lease();
+        Ok((Self { content, record }, lease))
+    }
+
+    fn into_mutation(mut self) -> LibraryMemberMutation {
+        self.record.updated_at = Some(committed_at());
+        LibraryMemberMutation::Upsert(Arc::new(self))
+    }
+
+    pub(crate) fn content(&self) -> &SkillPayload {
+        &self.content
+    }
+
+    pub(crate) fn matches(
+        &self,
+        manifest: &crate::environment::content_manifest::ContentManifest,
+    ) -> bool {
+        self.record.content_manifest_hash == manifest.hash().as_str()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(content: SkillPayload, record: LibrarySkillRecord) -> Arc<Self> {
+        Arc::new(Self { content, record })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -465,6 +509,25 @@ pub(crate) struct CommitLibraryMemberRequest {
     pub(crate) skill_name: String,
     pub(crate) expected: LibraryMemberCommitExpectation,
     pub(crate) mutation: LibraryMemberMutation,
+}
+
+impl CommitLibraryMemberRequest {
+    pub(crate) fn apply_to_catalog(&self, catalog: &mut LibraryCatalog) -> Result<(), AppError> {
+        use crate::application::library_membership::{apply_membership_change, MembershipChange};
+
+        let change = match &self.mutation {
+            LibraryMemberMutation::Upsert(write) => MembershipChange::Upsert(write.record.clone()),
+            LibraryMemberMutation::Retire {
+                retirement_id,
+                retired_at,
+            } => MembershipChange::Retire {
+                retirement_id: retirement_id.clone(),
+                retired_at: retired_at.clone(),
+            },
+        };
+        apply_membership_change(catalog, &self.library_id, &self.skill_name, change)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -815,9 +878,6 @@ impl SkillLibraryModule {
                     continue;
                 }
             };
-            let frontmatter = payload_frontmatter(change.payload.payload())?;
-            let record = library_record(&change.payload, frontmatter.description)?;
-            let payload = change.payload.payload().clone();
             let result = self
                 .repository
                 .commit_member(CommitLibraryMemberRequest {
@@ -825,10 +885,7 @@ impl SkillLibraryModule {
                     library_id: built.request.library_id.clone(),
                     skill_name: skill_name.clone(),
                     expected: observed.expected,
-                    mutation: LibraryMemberMutation::Upsert {
-                        content: Box::new(payload),
-                        record: Box::new(record),
-                    },
+                    mutation: change.write.into_mutation(),
                 })
                 .await;
             if let Err(error) = result {
@@ -979,7 +1036,7 @@ impl SkillLibraryModule {
         }
         let redirected_download_host = if prepared
             .clone()
-            .any(|change| change.payload.source().update.source_type == "download")
+            .any(|change| change.lease.planning_metadata().source_type == "download")
         {
             payloads
                 .source_snapshot(&request.discovery_session)?
@@ -1078,10 +1135,7 @@ impl SkillLibraryModule {
         {
             return Err(AppError::StaleTarget);
         }
-        let payload = prepared.payload;
-        let description = payload_frontmatter(payload.payload())?.description;
-        let record = library_record(&payload, description)?;
-        let skill_payload = payload.payload().clone();
+        let (write, _lease) = PreparedMemberWrite::prepare(prepared.payload, &current_target)?;
         let catalog = self.repository.load(environment).await?;
         validate_catalog(&catalog)?;
         let snapshot = LibraryCatalogRecordReader::new(&catalog, library_id)
@@ -1103,10 +1157,7 @@ impl SkillLibraryModule {
                     target_revision: current_target.target_revision,
                     content_revision: current_target.content_revision,
                 },
-                mutation: LibraryMemberMutation::Upsert {
-                    content: Box::new(skill_payload),
-                    record: Box::new(record),
-                },
+                mutation: write.into_mutation(),
             })
             .await
     }
@@ -1394,27 +1445,6 @@ fn matches_retired_member(target: &ResolvedSkillTarget, member: &LibrarySkillRec
             .is_some_and(|hash| hash.as_str() == member.content_manifest_hash)
 }
 
-fn payload_frontmatter(
-    payload: &SkillPayload,
-) -> Result<crate::core::skill::SkillFrontmatter, AppError> {
-    let entry = payload
-        .entries
-        .iter()
-        .find(|entry| {
-            entry.kind == PayloadEntryKind::File
-                && entry.relative_path.eq_ignore_ascii_case("SKILL.md")
-        })
-        .ok_or_else(|| AppError::InvalidSkillMd {
-            message: "Skill payload is missing SKILL.md".to_string(),
-        })?;
-    let blob_id = entry.blob_id.as_deref().ok_or(AppError::StalePayload)?;
-    let content = payload.blobs.get(blob_id).ok_or(AppError::StalePayload)?;
-    let content = std::str::from_utf8(content).map_err(|error| AppError::InvalidSkillMd {
-        message: error.to_string(),
-    })?;
-    parse_skill_md_content(content)
-}
-
 fn detail_from_record(
     library: SkillLibraryRecord,
     usages: Vec<LibraryUsage>,
@@ -1512,14 +1542,13 @@ fn projected_add_catalog(built: &BuiltLibraryAdd) -> Result<LibraryCatalog, AppE
         BuiltLibraryAddItem::Prepared(change) => Some(change.as_ref()),
         BuiltLibraryAddItem::Failed(_) => None,
     }) {
-        let frontmatter = payload_frontmatter(change.payload.payload())?;
-        let mut record = library_record(&change.payload, frontmatter.description)?;
-        record.updated_at = None;
         crate::application::library_membership::apply_membership_change(
             &mut catalog,
             &built.request.library_id,
             &change.skill_name,
-            crate::application::library_membership::MembershipChange::Upsert(record),
+            crate::application::library_membership::MembershipChange::Upsert(
+                change.write.record.clone(),
+            ),
         )?;
     }
     Ok(catalog)
@@ -1535,7 +1564,8 @@ struct PreparedLibraryAdd {
     install_dir_name: String,
     canonical_target: ResolvedSkillTarget,
     expected_source_record_revision: SourceRecordRevision,
-    payload: ValidatedSkillPayload,
+    write: PreparedMemberWrite,
+    lease: PinnedPayloadLease,
 }
 
 impl BuiltLibraryAddItem {
@@ -1613,6 +1643,7 @@ where
                 return Err(AppError::StalePayload);
             }
             let skill_name = payload.name().to_string();
+            let (write, lease) = PreparedMemberWrite::prepare(payload, &canonical_target)?;
             Ok(PreparedLibraryAdd {
                 install_dir_name: canonical_target.install_dir_name.clone(),
                 expected_source_record_revision: source_revisions
@@ -1621,7 +1652,8 @@ where
                     .ok_or(AppError::StaleContext)?,
                 skill_name,
                 canonical_target,
-                payload,
+                write,
+                lease,
             })
         })
         .collect()
@@ -1695,15 +1727,21 @@ fn not_run_library_add(skill_name: &str) -> LibraryAddSkillResult {
 
 fn library_record(
     payload: &ValidatedSkillPayload,
-    description: String,
+    backend: &ExecutionBackend,
 ) -> Result<LibrarySkillRecord, AppError> {
+    let description =
+        crate::application::skill_changes::payload_frontmatter(payload.payload())?.description;
+    let manifest = crate::environment::content_manifest::ContentManifest::from_payload(
+        &payload.manifest().entries,
+        backend,
+    )?;
     let source = payload.source();
     Ok(LibrarySkillRecord {
         name: payload.name().to_string(),
         description,
         source_record: serde_json::to_value(library_source_record(source))?,
-        content_manifest_hash: payload.content_manifest().to_string(),
-        updated_at: Some(committed_at()),
+        content_manifest_hash: manifest.hash().as_str().to_string(),
+        updated_at: None,
         extra: serde_json::Map::new(),
     })
 }
@@ -1937,6 +1975,8 @@ fn valid_library_storage_component(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod retirement;
+
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -2063,11 +2103,6 @@ mod tests {
                 if current.source_record_revision != request.expected.source_record_revision {
                     return Err(AppError::StaleTarget);
                 }
-                let _ = (
-                    request.expected.document_revision,
-                    request.expected.target_revision,
-                    request.expected.content_revision,
-                );
                 if let Some(error) = self
                     .write_failures
                     .lock()
@@ -2077,39 +2112,16 @@ mod tests {
                 {
                     return Err(error);
                 }
-                match request.mutation {
-                    LibraryMemberMutation::Upsert { content, record } => {
-                        crate::application::library_membership::apply_membership_change(
-                            catalog,
-                            &request.library_id,
-                            &request.skill_name,
-                            crate::application::library_membership::MembershipChange::Upsert(
-                                *record,
-                            ),
-                        )?;
-                        self.payloads.lock().expect("payloads").insert(
-                            (
-                                environment_key,
-                                request.library_id.as_str().to_string(),
-                                request.skill_name,
-                            ),
-                            *content,
-                        );
-                    }
-                    LibraryMemberMutation::Retire {
-                        retirement_id,
-                        retired_at,
-                    } => {
-                        crate::application::library_membership::apply_membership_change(
-                            catalog,
-                            &request.library_id,
-                            &request.skill_name,
-                            crate::application::library_membership::MembershipChange::Retire {
-                                retirement_id,
-                                retired_at,
-                            },
-                        )?;
-                    }
+                request.apply_to_catalog(catalog)?;
+                if let LibraryMemberMutation::Upsert(write) = request.mutation {
+                    self.payloads.lock().expect("payloads").insert(
+                        (
+                            environment_key,
+                            request.library_id.as_str().to_string(),
+                            request.skill_name,
+                        ),
+                        write.content().clone(),
+                    );
                 }
                 Ok(())
             })
@@ -2668,10 +2680,10 @@ mod tests {
                     target_revision: TargetRevision::for_test("target-alpha"),
                     content_revision: ContentRevision::missing_for_test(),
                 },
-                mutation: LibraryMemberMutation::Upsert {
-                    content: Box::new(build_skill_payload_for_test("alpha", "alpha-v2")),
-                    record: Box::new(test_library_record("alpha", "alpha-v2")),
-                },
+                mutation: LibraryMemberMutation::Upsert(PreparedMemberWrite::fixture(
+                    build_skill_payload_for_test("alpha", "alpha-v2"),
+                    test_library_record("alpha", "alpha-v2"),
+                )),
             })
             .await
             .unwrap();

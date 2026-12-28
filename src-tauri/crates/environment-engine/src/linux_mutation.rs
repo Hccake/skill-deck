@@ -627,7 +627,10 @@ fn materialize(payload_root: &Path, destination: &Path) -> Result<(), MutationEr
     Ok(())
 }
 
-fn verify_materialized(payload_root: &Path, destination: &Path) -> Result<(), MutationError> {
+pub(crate) fn verify_materialized(
+    payload_root: &Path,
+    destination: &Path,
+) -> Result<(), MutationError> {
     let manifest = verify_payload(payload_root).map_err(|_| MutationError::InvalidPayload)?;
     verify_manifest_tree(&manifest, payload_root, destination)
 }
@@ -637,6 +640,9 @@ fn verify_manifest_tree(
     payload_root: &Path,
     destination: &Path,
 ) -> Result<(), MutationError> {
+    if !fs::symlink_metadata(destination)?.file_type().is_dir() {
+        return Err(MutationError::VerificationFailed);
+    }
     let expected = manifest
         .entries
         .iter()
