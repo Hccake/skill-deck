@@ -9,8 +9,8 @@ mod state;
 
 use crate::application::library_application::{
     ApplicationInventory, ApplicationRegistry, LibraryApplicationModule,
-    LibraryApplicationResponse, LibraryApplicationScopePlan, LibraryApplicationSyncState,
-    ReconciliationAttention,
+    LibraryApplicationRecoveryStatus, LibraryApplicationResponse, LibraryApplicationScopePlan,
+    LibraryApplicationSyncState, ReconciliationAttention,
 };
 use crate::application::mutation::executor::MutationPlanExecutor;
 use crate::application::payload_session::PayloadSessionManager;
@@ -182,6 +182,8 @@ pub(crate) struct LibraryMembershipExecution<L> {
 pub enum RetiredCleanupState {
     Purged,
     Retained,
+    RetainedUnverified,
+    RetainedForRecovery,
     Failed,
 }
 
@@ -219,6 +221,7 @@ impl<L> LibraryMembershipExecution<L> {
 }
 
 struct RetiredMemberCollector {
+    recovery: Arc<dyn LibraryApplicationRecoveryStatus>,
     applications: Arc<dyn ApplicationRegistry>,
     libraries: Arc<dyn SkillLibraryRepository>,
 }
@@ -234,9 +237,11 @@ impl MembershipReconciliationModule {
         applications: Arc<dyn ApplicationRegistry>,
         reconciler: Arc<dyn LibraryApplicationMembership>,
         libraries: Arc<dyn SkillLibraryRepository>,
+        recovery: Arc<dyn LibraryApplicationRecoveryStatus>,
     ) -> Self {
         Self {
             collector: RetiredMemberCollector {
+                recovery,
                 applications: applications.clone(),
                 libraries,
             },
@@ -431,20 +436,27 @@ pub(crate) struct LibraryMembershipModule {
 }
 
 impl LibraryMembershipModule {
-    pub(crate) fn new(
+    pub(crate) fn new<F, T, E>(
         applications: Arc<dyn ApplicationRegistry>,
-        reconciler: Arc<dyn LibraryApplicationMembership>,
+        reconciler: Arc<LibraryApplicationModule<F, T, E>>,
         repository: Arc<dyn SkillLibraryRepository>,
         admission: Arc<RuntimeAdmissionCoordinator>,
         libraries: Arc<SkillLibraryModule>,
         payloads: Arc<PayloadSessionManager>,
         targets: Arc<dyn LibraryTargetFacts>,
-    ) -> Self {
+    ) -> Self
+    where
+        F: ScopePlanningSnapshotSource + Send + Sync + 'static,
+        T: TargetFactResolver + Send + Sync + 'static,
+        E: MutationPlanExecutor + Send + Sync + 'static,
+    {
+        let recovery = reconciler.recovery_status();
         Self {
             reconciliation: MembershipReconciliationModule::new(
                 applications,
                 reconciler,
                 repository,
+                recovery,
             ),
             libraries,
             payloads,
@@ -742,8 +754,27 @@ impl RetiredMemberCollector {
         selected_library: Option<&LibraryId>,
     ) -> Result<Vec<RetiredCleanupResult>, AppError> {
         let catalog = self.libraries.load(environment).await?;
-        let inventory = match self.applications.enumerate(environment).await {
-            Ok(inventory) => inventory,
+        if !catalog.libraries.iter().any(|library| {
+            selected_library.is_none_or(|id| id == &library.id)
+                && !library.retired_skills.is_empty()
+        }) {
+            return Ok(Vec::new());
+        }
+        // 恢复标记不含库成员身份，备份也可能保存指向成员的链接。只在该位置没有恢复数据时清理。
+        let inventory = async {
+            let inventory = self.applications.enumerate(environment).await?;
+            let retention = if !inventory.complete {
+                Some(RetiredCleanupState::RetainedUnverified)
+            } else if self.recovery.has_recovery_data(environment).await? {
+                Some(RetiredCleanupState::RetainedForRecovery)
+            } else {
+                None
+            };
+            Ok::<_, AppError>((inventory, retention))
+        }
+        .await;
+        let (inventory, retention) = match inventory {
+            Ok(result) => result,
             Err(error) => {
                 return Ok(catalog
                     .libraries
@@ -772,12 +803,15 @@ impl RetiredMemberCollector {
                 let referenced = inventory.records.iter().any(|application| {
                     references_member(&application.record, &library.id, &retired.member.name)
                 });
-                if !inventory.complete || referenced {
+                if let Some(state) = referenced
+                    .then_some(RetiredCleanupState::Retained)
+                    .or(retention)
+                {
                     results.push(RetiredCleanupResult {
                         library_id: library.id.clone(),
                         member_name: retired.member.name.clone(),
                         retirement_id: retired.retirement_id.as_str().to_string(),
-                        state: RetiredCleanupState::Retained,
+                        state,
                         error: None,
                     });
                     continue;
@@ -1117,6 +1151,144 @@ mod tests {
 
         assert!(matches!(result, Err(AppError::StaleContext)));
         assert!(!committed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn retired_content_survives_pending_applications_and_unreadable_recovery_after_restart(
+    ) -> Result<(), AppError> {
+        use crate::application::library_application::{
+            LibraryMemberIdentity, PendingReconciliation, ReconciliationReason,
+        };
+        use crate::core::projects::{ProjectMigrationRegistry, ProjectMigrationState};
+        use crate::environment::wsl::WslRuntime;
+        use crate::runtime::skill_libraries::RuntimeSkillLibraryRepository;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("storage");
+        let recovery = temp.path().join("recovery");
+        let wsl = Arc::new(WslRuntime::new_with_support(false, false));
+        let open = || {
+            Arc::new(RuntimeSkillLibraryRepository::new(
+                root.clone(),
+                wsl.clone(),
+                Arc::new(ProjectMigrationRegistry::new(
+                    ProjectMigrationState::NotNeeded,
+                )),
+            ))
+        };
+        let repository = open();
+        let environment = EnvironmentRef::Native;
+        let id = LibraryId::parse("library-1");
+        let member = root
+            .join("libraries")
+            .join(id.as_str())
+            .join("skills")
+            .join("demo");
+        std::fs::create_dir_all(&member)?;
+        std::fs::write(
+            member.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo\n---\n",
+        )?;
+        // 单独验证清理资格，确保目录内容本身足以通过最后的校验。
+        let mut skill = record("demo", "v1");
+        skill.content_manifest_hash =
+            crate::environment::native::content_manifest::read_directory(&member)?
+                .hash()
+                .as_str()
+                .into();
+        let mut state = catalog();
+        state.libraries[0].skills.push(skill);
+        apply_membership_change(
+            &mut state,
+            &id,
+            "demo",
+            MembershipChange::Retire {
+                retirement_id: RetirementId::parse("retired-1"),
+                retired_at: "2026-09-06T00:00:00Z".into(),
+            },
+        )?;
+        repository.save(&environment, &state).await?;
+        let identity = LibraryMemberIdentity {
+            library_id: id.clone(),
+            member_name: "demo".into(),
+        };
+        let mut scopes = Vec::new();
+        for project_id in ["one", "two"] {
+            let context = SkillLocationRef {
+                environment: environment.clone(),
+                scope: SkillLocation::Project {
+                    project_id: project_id.into(),
+                },
+            };
+            let observed = repository.load_application(&context).await?;
+            let mut record = observed.record.clone();
+            record.current.ordered_library_ids.push(id.clone());
+            record.checkpoint.members.push(identity.clone());
+            scopes.push(repository.save_application_if(&observed, &record).await?);
+        }
+        let resume = || async {
+            let repository = open();
+            let graph =
+                crate::runtime::recovery::RuntimeRecoveryGraph::new(wsl.clone(), recovery.clone())?;
+            let module = MembershipReconciliationModule::new(
+                repository.clone(),
+                Arc::new(SuccessfulReconciler),
+                repository,
+                Arc::new(graph.service()),
+            );
+            let response = module
+                .resume(
+                    environment.clone(),
+                    Some(id.clone()),
+                    CancellationSignal::default(),
+                )
+                .await?;
+            Ok::<_, AppError>(response.cleanup[0].state)
+        };
+        let empty = LibraryApplicationRecord::empty();
+        repository.save_application_if(&scopes[0], &empty).await?;
+        assert_eq!(resume().await?, RetiredCleanupState::Retained);
+        let mut pending = scopes[1].record.clone();
+        pending.checkpoint.members.clear();
+        pending.pending = Some(PendingReconciliation {
+            reconciliation_id: "pending-1".into(),
+            attention: ReconciliationAttention::Pending,
+            reasons: vec![ReconciliationReason::MembershipChanged],
+            before_application: pending.current.clone(),
+            target_application: pending.current.clone(),
+            recognized_members: vec![identity],
+            affected_members: vec![],
+            target_members: vec![],
+        });
+        let observed = repository.save_application_if(&scopes[1], &pending).await?;
+        assert_eq!(resume().await?, RetiredCleanupState::Retained);
+        repository.save_application_if(&observed, &empty).await?;
+        let broken = root.join("applications/projects/broken.json");
+        std::fs::write(&broken, "{")?;
+        assert_eq!(serde_json::to_value(resume().await?)?, "retainedUnverified");
+        std::fs::remove_file(broken)?;
+        let unresolved = recovery.join("operation-unknown");
+        std::fs::create_dir_all(&unresolved)?;
+        std::fs::write(unresolved.join("recovery.json"), "{")?;
+        assert_eq!(
+            serde_json::to_value(resume().await?)?,
+            "retainedForRecovery",
+            "无法识别恢复记录时仍要保留目录"
+        );
+        assert!(member.join("SKILL.md").is_file());
+        assert_eq!(
+            open().load(&environment).await?.libraries[0]
+                .retired_skills
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(unresolved)?;
+        assert_eq!(resume().await?, RetiredCleanupState::Purged);
+        assert!(!member.exists());
+        assert!(open().load(&environment).await?.libraries[0]
+            .retired_skills
+            .is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1513,7 +1685,12 @@ mod tests {
         reconciler: Arc<dyn LibraryApplicationMembership>,
         libraries: Arc<MemoryLibraries>,
     ) -> MembershipReconciliationModule {
-        MembershipReconciliationModule::new(applications, reconciler, libraries)
+        MembershipReconciliationModule::new(
+            applications,
+            reconciler,
+            libraries,
+            Arc::new(crate::application::library_application::ClearRecoveryStatus),
+        )
     }
 
     impl SkillLibraryRepository for MemoryLibraries {

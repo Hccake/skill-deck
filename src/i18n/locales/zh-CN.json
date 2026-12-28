@@ -56,7 +56,9 @@
       },
       "cleanupState": {
         "purged": "已清理 {{count}} 个退役项",
-        "retained": "保留 {{count}} 个退役项",
+        "retained": "{{count}} 个退役项仍被引用，已保留",
+        "retainedUnverified": "部分库应用记录无法核实，暂时保留 {{count}} 个退役项",
+        "retainedForRecovery": "当前环境还有待处理的恢复数据，暂时保留 {{count}} 个退役项",
         "failed": "{{count}} 个退役项清理失败"
       }
     },

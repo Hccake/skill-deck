@@ -386,6 +386,11 @@ pub(crate) enum ScopeRecoveryState {
 }
 
 pub(crate) trait LibraryApplicationRecoveryStatus: Send + Sync {
+    fn has_recovery_data<'a>(
+        &'a self,
+        environment: &'a crate::environment::types::EnvironmentRef,
+    ) -> LibraryApplicationFuture<'a, Result<bool, AppError>>;
+
     fn status<'a>(
         &'a self,
         context: &'a SkillLocationRef,
@@ -393,10 +398,17 @@ pub(crate) trait LibraryApplicationRecoveryStatus: Send + Sync {
 }
 
 #[cfg(test)]
-struct ClearRecoveryStatus;
+pub(crate) struct ClearRecoveryStatus;
 
 #[cfg(test)]
 impl LibraryApplicationRecoveryStatus for ClearRecoveryStatus {
+    fn has_recovery_data<'a>(
+        &'a self,
+        _environment: &'a crate::environment::types::EnvironmentRef,
+    ) -> LibraryApplicationFuture<'a, Result<bool, AppError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn status<'a>(
         &'a self,
         _context: &'a SkillLocationRef,
@@ -616,6 +628,10 @@ where
             executor,
             recovery,
         }
+    }
+
+    pub(crate) fn recovery_status(&self) -> Arc<dyn LibraryApplicationRecoveryStatus> {
+        self.recovery.clone()
     }
 
     pub async fn read(
@@ -2006,6 +2022,13 @@ mod tests {
     struct FixedRecoveryStatus(ScopeRecoveryState);
 
     impl LibraryApplicationRecoveryStatus for FixedRecoveryStatus {
+        fn has_recovery_data<'a>(
+            &'a self,
+            _environment: &'a crate::environment::types::EnvironmentRef,
+        ) -> LibraryApplicationFuture<'a, Result<bool, AppError>> {
+            Box::pin(async move { Ok(self.0 != ScopeRecoveryState::Clear) })
+        }
+
         fn status<'a>(
             &'a self,
             _context: &'a SkillLocationRef,

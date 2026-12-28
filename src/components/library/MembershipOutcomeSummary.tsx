@@ -13,7 +13,13 @@ const SCOPE_STATES: MembershipScopeState[] = [
   'recoveryRequired',
   'cancelled',
 ];
-const CLEANUP_STATES: RetiredCleanupState[] = ['purged', 'retained', 'failed'];
+const CLEANUP_STATES: RetiredCleanupState[] = [
+  'purged',
+  'retained',
+  'retainedUnverified',
+  'retainedForRecovery',
+  'failed',
+];
 
 export function MembershipOutcomeSummary({
   outcome,

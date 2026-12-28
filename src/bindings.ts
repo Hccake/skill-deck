@@ -1177,7 +1177,7 @@ export type ResolvedAgentScope = { enabled: boolean; readsStandard: boolean; sta
 export type ResolvedPathPresence = { path: string | null; presence: DirectoryPresenceState }
 export type ResourceLocator = { environment: EnvironmentRef; nativePath: string }
 export type RetiredCleanupResult = { libraryId: LibraryId; memberName: string; retirementId: string; state: RetiredCleanupState; error: AppError | null }
-export type RetiredCleanupState = "purged" | "retained" | "failed"
+export type RetiredCleanupState = "purged" | "retained" | "retainedUnverified" | "retainedForRecovery" | "failed"
 /**
  * 安装范围
  */

@@ -234,7 +234,8 @@ impl RecoveryMarkerStore for NativeRecoveryMarkerStore {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut roots = fs::read_dir(&store.root)?
-                    .filter_map(Result::ok)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
                     .filter(|entry| {
                         entry
                             .file_name()

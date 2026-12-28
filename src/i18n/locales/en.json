@@ -56,7 +56,9 @@
       },
       "cleanupState": {
         "purged": "{{count}} retired items cleaned up",
-        "retained": "{{count}} retired items retained",
+        "retained": "{{count}} retired items still in use",
+        "retainedUnverified": "Kept {{count}} retired items because some library applications could not be verified",
+        "retainedForRecovery": "Kept {{count}} retired items while recovery data remains in this environment",
         "failed": "{{count}} cleanup failures"
       }
     },

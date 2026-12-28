@@ -152,6 +152,13 @@ impl<C> LibraryApplicationRecoveryStatus for RecoveryService<C>
 where
     C: RecoveryConsistencyChecker,
 {
+    fn has_recovery_data<'a>(
+        &'a self,
+        environment: &'a EnvironmentRef,
+    ) -> LibraryApplicationFuture<'a, Result<bool, AppError>> {
+        Box::pin(self.repository.has_recovery_data(environment))
+    }
+
     fn status<'a>(
         &'a self,
         context: &'a crate::environment::types::SkillLocationRef,

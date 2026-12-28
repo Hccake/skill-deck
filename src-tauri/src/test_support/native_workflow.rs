@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 #[path = "download_workflow.rs"]
 pub(crate) mod download_maintenance;
+#[path = "library_recovery.rs"]
+mod library_recovery;
 
 use crate::application::agent_registry_source::AgentRegistrySnapshotSource;
 use crate::application::agent_selection::{

@@ -161,6 +161,14 @@ where
         Ok(records)
     }
 
+    /// 直接盘点目标存储，避免把尚未建立或已失效的索引当作空目录。
+    pub(crate) async fn has_recovery_data(
+        &self,
+        environment: &EnvironmentRef,
+    ) -> Result<bool, AppError> {
+        Ok(!self.store_for(environment)?.enumerate().await?.is_empty())
+    }
+
     pub async fn reindex_environment(
         &self,
         environment: &EnvironmentRef,
