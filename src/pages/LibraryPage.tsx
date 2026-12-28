@@ -32,12 +32,11 @@ import { OverflowTooltip } from '@/components/ui/overflow-tooltip';
 import { SkillsWorkspace } from '@/components/skills/SkillsWorkspace';
 import { useLayoutStore } from '@/stores/layout';
 import { useSkillListKeyboard } from '@/hooks/useSkillListKeyboard';
+import { LibraryMemberList } from '@/components/library/LibraryMemberList';
 import {
-  LibraryCompactItem,
   LibraryAddDialog,
   DeleteLibraryDialog,
   LibrarySidebar,
-  LibrarySkillCard,
   LibrarySkillDetailPanel,
   LibraryUsageLine,
   MembershipImpactSummary,
@@ -141,13 +140,12 @@ function useLibraryContent(
 
   const openSkillContent = useCallback((skillName: string, reload = false) => {
     setDetailOpen(true);
-    if (selectedSkillName !== skillName) {
-      setDocument(null);
-      setSelectedSkillName(skillName);
-    } else if (reload || contentError) {
-      setDocument(previous => previous && { ...previous, hash: null });
-    }
-  }, [selectedSkillName, contentError, setDocument, setSelectedSkillName, setDetailOpen]);
+    setSelectedSkillName(skillName);
+    setDocument(previous => {
+      if (previous?.name !== skillName) return null;
+      return reload || previous.error ? { ...previous, hash: null } : previous;
+    });
+  }, [setDocument, setSelectedSkillName, setDetailOpen]);
 
   const closeDetail = () => {
     setSelectedSkillName(null);
@@ -164,6 +162,7 @@ function useLibraryContent(
 function useLibraryUpdateSummary(detail: SkillLibraryDetail | null, viewKey: string) {
   const { t } = useTranslation();
   const rawChecks = useLibraryUpdateWorkflow((state) => state.checks);
+  const skipped = useLibraryUpdateWorkflow((state) => state.skipped);
   const checkSources = useLibraryUpdateWorkflow((state) => state.sources);
   const updateError = useLibraryUpdateWorkflow((state) => state.hasError);
   const checkUpdates = useLibraryUpdateWorkflow((state) => state.check);
@@ -181,7 +180,7 @@ function useLibraryUpdateSummary(detail: SkillLibraryDetail | null, viewKey: str
     const timer = setTimeout(() => refreshCheckCoverage(version => version + 1), Math.min(...deadlines) - now + 1);
     return () => clearTimeout(timer);
   }, [checkSources, coverageRevision]);
-  const summary = summarizeLibraryUpdates(checks, updateError, detail?.skills ?? [], checkSources);
+  const summary = summarizeLibraryUpdates(checks, updateError, detail?.skills ?? [], checkSources, skipped);
   const updateSummaryItems = formatLibraryUpdateSummaryItems(summary, t);
   const updateSummary = updateSummaryItems.map((item) => item.text).join(' · ');
   const firstWarningSummaryIndex = updateSummaryItems.findIndex((item) => item.tone === 'warning');
@@ -221,12 +220,13 @@ export function LibraryPage() {
   const environment = useWorkspaceContextStore((state) => state.selectedContext.environment);
   const environments = useEnvironmentStore((state) => state.environments);
   const workspace = useLibraryWorkspace(environment);
+  const { execute, selectedLibraryId } = workspace;
   const localViewKey = `${environmentKey(environment)}:${workspace.selectedLibraryId ?? ''}`;
 
   // 选择先提交到 Workspace，下面的路由协调 effect 再同步实际选中项。
   const selectLibrary = useCallback((libraryId: LibraryId) => {
-    return workspace.execute({ kind: 'select', libraryId });
-  }, [workspace]);
+    return execute({ kind: 'select', libraryId });
+  }, [execute]);
   const writeBlocked = useBusinessWriteBlocked();
   const { checks, updateSummaryItems, updateSummary, firstWarningSummaryIndex, checkDone, handleCheckUpdates } =
     useLibraryUpdateSummary(workspace.detail, localViewKey);
@@ -434,20 +434,23 @@ export function LibraryPage() {
     }
   };
 
-  const openSkillRemoval = async (skillName: string) => {
-    const libraryId = workspace.selectedLibraryId;
-    if (!libraryId || busy) return;
+  const updateFromCard = useCallback((name: string) => {
+    void startUpdates([name], `card:${name}`);
+  }, [startUpdates]);
+
+  const openSkillRemoval = useCallback(async (skillName: string) => {
+    if (!selectedLibraryId || busy) return;
     setRemoveSkillName(skillName);
     setPageError(null);
-    const result = await workspace.execute({
+    const result = await execute({
       kind: 'prepareRetire',
-      libraryId,
+      libraryId: selectedLibraryId,
       skillName,
     });
     if (result.status === 'failed') {
       setPageError({ scope: 'remove', error: result.error });
     }
-  };
+  }, [busy, execute, selectedLibraryId, setPageError, setRemoveSkillName]);
 
   const retryMembership = async (libraryId: string | null) => {
     if (!libraryId || libraryId !== workspace.selectedLibraryId || busy) return;
@@ -467,11 +470,12 @@ export function LibraryPage() {
       .some((value) => value.toLocaleLowerCase().includes(normalized))) ?? [];
   }, [workspace.detail?.skills, query]);
 
-  const availableUpdates = useMemo(() => (
-    Object.values(checks)
-      .filter((check) => check.status === 'updateAvailable' && visibleSkills.some((skill) => skill.name === check.name))
-      .map((check) => check.name)
-  ), [checks, visibleSkills]);
+  const availableUpdates = useMemo(() => {
+    const visibleNames = new Set(visibleSkills.map(skill => skill.name));
+    return Object.values(checks)
+      .filter(check => check.status === 'updateAvailable' && visibleNames.has(check.name))
+      .map(check => check.name);
+  }, [checks, visibleSkills]);
 
   // 批次内的成员共享当前阶段，卡片据此显示进度条；与 Skills 页同一模型。
   const memberUpdateStatuses = useMemo(
@@ -810,34 +814,19 @@ export function LibraryPage() {
                         <p className="py-12 text-center text-sm text-muted-foreground">
                           {t('libraries.noSearchResults')}
                         </p>
-                      ) : compact ? (
-                        // 选中成员后列表退居为导航：操作与完整信息都归详情面板。
-                        <div>
-                          {visibleSkills.map((skill) => (
-                            <LibraryCompactItem
-                              key={skill.name}
-                              skill={skill}
-                              isSelected={selectedSkillName === skill.name}
-                              onClick={(name) => openSkillContent(name)}
-                            />
-                          ))}
-                        </div>
                       ) : (
-                        <div className="space-y-2">
-                          {visibleSkills.map((skill) => (
-                            <LibrarySkillCard
-                              key={skill.name}
-                              skill={skill}
-                              check={checks[skill.name]}
-                              result={lastResults[skill.name]}
-                              updateStatus={memberUpdateStatuses[skill.name]}
-                              busy={busy}
-                              onClick={(name) => openSkillContent(name)}
-                              onUpdate={(name) => void startUpdates([name], `card:${name}`)}
-                              onRemove={(name) => void openSkillRemoval(name)}
-                            />
-                          ))}
-                        </div>
+                        <LibraryMemberList
+                          skills={visibleSkills}
+                          compact={compact}
+                          selectedName={selectedSkillName}
+                          checks={checks}
+                          results={lastResults}
+                          statuses={memberUpdateStatuses}
+                          busy={busy}
+                          onOpen={openSkillContent}
+                          onUpdate={updateFromCard}
+                          onRemove={openSkillRemoval}
+                        />
                       )}
                     </div>
                   </ScrollArea>

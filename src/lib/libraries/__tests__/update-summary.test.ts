@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SkillUpdateCheckStatus, SkillUpdateInfo } from '@/bindings';
 import {
   formatLibraryUpdateSummary,
@@ -75,6 +75,36 @@ describe('library update summary', () => {
     expect(summarizeLibraryUpdates(result, false, membersFor(result), [{ ...sources[0], expiresAtEpochMs: Date.now() - 1 }]).coverageComplete).toBe(false);
     delete result['skill-0'].sourceKey;
     expect(summarizeLibraryUpdates(result, false, membersFor(result), [{ ...sources[0], sourceKey: undefined }]).coverageComplete).toBe(false);
+  });
+
+  it('uses the manual check exclusions only for the same download and baseline', () => {
+    const result = checks('upToDate');
+    const download = {
+      name: 'legacy', sourceType: 'download', comparisonFingerprint: 'legacy-1',
+      updateCapability: { canRunUpdate: false, canCheckForUpdates: false, canCheckAutomatically: false, reason: 'missingSource' as const },
+    };
+    const members = [...membersFor(result), download];
+    const excluded = { name: download.name, comparisonFingerprint: 'legacy-1', reason: 'notMaintainable' as const };
+    expect(summarizeLibraryUpdates(result, false, members, sources, [excluded]).coverageComplete).toBe(true);
+    expect(summarizeLibraryUpdates(result, false, members, sources, [{ ...excluded, reason: 'manualOnly' }]).coverageComplete).toBe(false);
+    expect(summarizeLibraryUpdates(result, false, members, sources, [{ ...excluded, comparisonFingerprint: 'old' }]).coverageComplete).toBe(false);
+    expect(summarizeLibraryUpdates({}, false, [download], [], [excluded]).coverageComplete).toBe(false);
+  });
+
+  it('expires at the exact evidence deadline and ignores removed or replaced members', () => {
+    const result = checks('upToDate', 'deletedUpstream');
+    const members = membersFor(result).slice(0, 1);
+    const evidence = [{ sourceKey: 'source-1', expiresAtEpochMs: 500 }];
+    const now = vi.spyOn(Date, 'now').mockReturnValue(499);
+    try {
+      expect(summarizeLibraryUpdates(result, false, members, evidence)).toMatchObject({coverageComplete: true, deletedUpstream: 0});
+      expect(summarizeLibraryUpdates(result, false, [{...members[0], comparisonFingerprint: 'replacement'}], evidence).coverageComplete).toBe(false);
+      now.mockReturnValue(500);
+      expect(summarizeLibraryUpdates(result, false, members, evidence).coverageComplete).toBe(false);
+      expect(summarizeLibraryUpdates({}, false, [{ ...members[0], sourceType: 'local' }], []).coverageComplete).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('says nothing has been checked yet before the first result', () => {

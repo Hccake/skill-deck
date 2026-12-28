@@ -12,7 +12,7 @@ import {
   readLibrarySkillContent,
   updateLibrarySkills,
 } from '@/hooks/useTauriApi';
-import type { EnvironmentRef, LibraryMembershipOutcome } from '@/bindings';
+import type { EnvironmentRef, LibraryMembershipOutcome, UpdateCheckResponse } from '@/bindings';
 import { toast } from 'sonner';
 import i18n from '@/i18n';
 import { useLayoutStore } from '@/stores/layout';
@@ -125,6 +125,26 @@ vi.mock('@/hooks/useTauriApi', () => ({
   cancelUpdatePreparation: vi.fn(async () => {}),
   updateLibrarySkills: vi.fn(),
 }));
+
+function availableUpdates(...names: string[]): UpdateCheckResponse {
+  return {
+    skipped: [],
+    outcome: 'completed',
+    sources: [],
+    skills: names.map(name => ({
+      name,
+      source: 'https://example.com/repo',
+      hasUpdate: true,
+      status: 'updateAvailable',
+      capability: { canRunUpdate: true, canCheckForUpdates: true, canCheckAutomatically: true, reason: null },
+      reason: null,
+      gitRef: null,
+      sourceUrl: 'https://example.com/repo',
+      skillPath: `skills/${name}`,
+      freshness: 'fresh',
+    })),
+  };
+}
 
 describe('LibraryPage maintenance', () => {
   it('retains the document during a member revision reload and exposes retry after failure', async () => {
@@ -282,22 +302,7 @@ describe('LibraryPage maintenance', () => {
     (contextState.selectedContext as { environment: EnvironmentRef }).environment = { kind: 'native' };
     execute.mockResolvedValue({ status: 'succeeded', snapshot: {} });
     vi.mocked(readLibrarySkillContent).mockReset().mockResolvedValue('# API design');
-    vi.mocked(checkLibrarySkillUpdates).mockResolvedValue({ skipped: [],
-      outcome: 'completed',
-      sources: [],
-      skills: [{
-        name: 'api-design',
-        source: 'https://example.com/repo',
-        hasUpdate: true,
-        status: 'updateAvailable',
-        capability: { canRunUpdate: true, canCheckForUpdates: true, canCheckAutomatically: true, reason: null },
-        reason: null,
-        gitRef: null,
-        sourceUrl: 'https://example.com/repo',
-        skillPath: 'skills/api-design',
-        freshness: 'fresh',
-      }],
-    });
+    vi.mocked(checkLibrarySkillUpdates).mockResolvedValue(availableUpdates('api-design'));
     vi.mocked(prepareLibrarySkillUpdates).mockResolvedValue({
       blocked: [], redirectedDownloadHosts: [],
       skillNames: ['api-design'],
@@ -321,6 +326,20 @@ describe('LibraryPage maintenance', () => {
         },
         membership: { scopes: [], cleanup: [], snapshotError: null },
     });
+  });
+
+  it('搜索库成员后，批量更新只包含当前可见的待更新成员', async () => {
+    const [first] = workspaceView.detail!.skills;
+    workspaceView.detail!.skills = [first, { ...first, name: 'other' }];
+    vi.mocked(checkLibrarySkillUpdates).mockResolvedValueOnce(availableUpdates('api-design', 'other'));
+    render(<MemoryRouter><LibraryPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'libraries.checkUpdates' }));
+    await screen.findByRole('button', { name: 'libraries.updateCount:{"count":2}' });
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'api-design' } });
+    fireEvent.click(screen.getByRole('button', { name: 'libraries.updateCount:{"count":1}' }));
+    await screen.findByText(/libraries.confirmUpdateDescription/);
+    expect(prepareLibrarySkillUpdates).toHaveBeenCalledWith(expect.any(String),
+      expect.objectContaining({ skillNames: ['api-design'] }));
   });
 
   it('checks metadata first and submits one Library update after confirmation', async () => {

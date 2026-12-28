@@ -313,6 +313,13 @@ async fn verify_library_download(
                 .unwrap()
                 .can_run_update
         );
+        stored.libraries[0].skills[0].source_record["skillPath"] = serde_json::Value::Null;
+        repository.save(&environment, &stored).await?;
+        let legacy = libraries.detail(environment.clone(), id.clone()).await?;
+        assert_eq!(
+            legacy.skills[0].update_capability.as_ref().unwrap().reason,
+            Some(crate::application::update::UpdateCapabilityReasonCode::MissingSource)
+        );
         let requests = remote.requests.load(Ordering::SeqCst);
         let result = checks
             .check(
@@ -323,6 +330,16 @@ async fn verify_library_download(
             )
             .await?;
         assert!(result.skills.is_empty());
+        assert_eq!(result.skipped.len(), 1);
+        assert!(matches!(
+            result.skipped[0].reason,
+            crate::application::update::UpdateCheckSkipReason::NotMaintainable
+        ));
+        assert_eq!(
+            result.skipped[0].comparison_fingerprint,
+            legacy.skills[0].comparison_fingerprint
+        );
+        assert!(result.skipped[0].comparison_fingerprint.is_some());
         assert_eq!(remote.requests.load(Ordering::SeqCst), requests);
         return Ok(());
     }

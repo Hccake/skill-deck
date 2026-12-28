@@ -1,4 +1,4 @@
-import type { LibrarySkillSummary, SkillUpdateCheckStatus, SkillUpdateInfo, SourceUpdateCheckInfo } from '@/bindings';
+import type { LibrarySkillSummary, SkillUpdateCheckStatus, SkillUpdateInfo, SkippedUpdateCheck, SourceUpdateCheckInfo } from '@/bindings';
 
 /**
  * 整库检查的结论。
@@ -38,9 +38,16 @@ export function summarizeLibraryUpdates(
   hasError: boolean,
   members: readonly Pick<LibrarySkillSummary, 'name' | 'sourceType' | 'comparisonFingerprint' | 'updateCapability'>[],
   sources: readonly Pick<SourceUpdateCheckInfo, 'sourceKey' | 'expiresAtEpochMs'>[],
+  skipped: readonly SkippedUpdateCheck[] = [],
 ): LibraryUpdateSummary {
+  const excluded = new Map(skipped
+    .filter(item => item.reason === 'notMaintainable' && item.comparisonFingerprint)
+    .map(item => [item.name, item.comparisonFingerprint]));
   const relevant = members.filter(member => {
     if (['local', 'node_modules'].includes(member.sourceType)) return false;
+    // 历史下载记录可能同时缺少地址与成员路径。仅沿用后端对同一基线的排除结论。
+    if (member.sourceType === 'download' && member.comparisonFingerprint
+      && excluded.get(member.name) === member.comparisonFingerprint) return false;
     return member.sourceType !== 'download'
       || member.updateCapability?.canRunUpdate === true
       || member.updateCapability?.reason === 'missingSource';

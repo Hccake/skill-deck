@@ -47,6 +47,16 @@ const completed = () => ({
 });
 
 describe('library update workflow', () => {
+  it('cancels a library preparation when a mutation is already running', async () => {
+    mocks.prepareLibrarySkillUpdates.mockResolvedValue(preview);
+    mocks.updateLibrarySkills.mockRejectedValue({ kind: 'mutationBusy' });
+    await useLibraryUpdateWorkflow.getState().prepare(['demo']);
+    const id = useLibraryUpdateWorkflow.getState().pending!.operationId;
+    await useLibraryUpdateWorkflow.getState().confirm();
+    expect(mocks.cancelUpdatePreparation).toHaveBeenCalledWith(id);
+    expect(useLibraryUpdateWorkflow.getState()).toMatchObject({ phase: 'idle', pending: null });
+  });
+
   it('drops the old update when a check confirms that the content hash is unavailable', async () => {
     const workflow = useLibraryUpdateWorkflow.getState();
     workflow.activate(environment, 'lib-1');
@@ -214,6 +224,15 @@ describe('library update workflow', () => {
     resolve(checkResponse(updateInfo('updateAvailable'), 'completed'));
     await checking;
     expect(useLibraryUpdateWorkflow.getState()).toMatchObject({ libraryId: 'library-2', checks: {}, hasError: true, error });
+  });
+
+  it('keeps the exclusions from the last completed check for the current library only', async () => {
+    const skipped = [{ name: 'demo', reason: 'notMaintainable', comparisonFingerprint: 'v1' }];
+    mocks.checkLibrarySkillUpdates.mockResolvedValue({ outcome: 'completed', skills: [], sources: [], skipped });
+    await useLibraryUpdateWorkflow.getState().check();
+    expect(useLibraryUpdateWorkflow.getState()).toMatchObject({ skipped, checks: {}, hasError: false });
+    useLibraryUpdateWorkflow.getState().activate({ kind: 'wsl', distro_name: 'Ubuntu' }, 'library-1');
+    expect(useLibraryUpdateWorkflow.getState()).toMatchObject({ skipped: [] });
   });
 
   it('does not report static library members as check failures', async () => {

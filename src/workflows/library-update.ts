@@ -10,6 +10,7 @@ import type {
   PreparedLibraryUpdatePreview,
   LibraryUpdateResponse,
   SkillUpdateInfo,
+  SkippedUpdateCheck,
   SourceUpdateCheckInfo,
   UpdateLibrarySkillsRequest,
 } from '@/bindings';
@@ -35,6 +36,7 @@ interface LibraryUpdateWorkflowState {
   libraryId: LibraryId | null;
   checks: Record<string, SkillUpdateInfo>;
   sources: SourceUpdateCheckInfo[];
+  skipped: SkippedUpdateCheck[];
   /** 每个成员最近一次操作的提交结果及操作类型。 */
   lastResults: Record<string, LibrarySkillMaintenanceResult>;
   hasError: boolean;
@@ -56,6 +58,7 @@ const initialState = {
   libraryId: null,
   checks: {},
   sources: [],
+  skipped: [],
   lastResults: {},
   hasError: false,
   error: null,
@@ -91,6 +94,7 @@ export const useLibraryUpdateWorkflow = create<LibraryUpdateWorkflowState>()((se
         phase: 'idle',
         error: null,
         sources: response.sources,
+        skipped: response.skipped,
         checks: Object.fromEntries(response.skills.map((check) => [
           check.name, mergeComparison(state.checks[check.name], check),
         ])),
