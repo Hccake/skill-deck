@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::application::collection_records::{
-    CollectionRecordReader, DocumentRevision, LibraryCatalogRecordReader, SourceRecordRevision,
+    CollectionRecordReader, CollectionRecordSnapshot, DocumentRevision, LibraryCatalogRecordReader,
+    SourceRecordRevision,
 };
 #[cfg(test)]
 use crate::application::installed_skill_resolver::InstalledSkillResolver;
@@ -782,14 +783,95 @@ impl SkillLibraryModule {
     where
         T: TargetFactResolver + ContentManifestReader + ?Sized,
     {
-        let built = self
-            .build_add_skills(payloads, targets, request, membership, true)
-            .await?;
-        let projected = projected_add_catalog(&built)?;
-        Ok((built.preview, projected))
+        let LibraryAddContext {
+            catalog,
+            collection,
+            records,
+            context_revision,
+        } = self.load_add_context(&request, &membership).await?;
+        let retired = catalog
+            .libraries
+            .iter()
+            .filter(|library| library.id == request.library_id)
+            .flat_map(|library| &library.retired_skills)
+            .map(|retired| (retired.member.name.as_str(), &retired.member))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut changes = Vec::with_capacity(request.skills.len());
+        for item in &request.skills {
+            changes.push(validate_library_add_item(payloads, &request, item).await?);
+        }
+        let prepared =
+            prepare_library_add_targets(targets, &collection, &records, changes, None).await?;
+        for change in &prepared {
+            let existing_record = records
+                .records
+                .iter()
+                .find(|record| record.skill_name == change.skill_name)
+                .is_some_and(|record| record.projection.metadata().is_some());
+            let member = retired.get(change.skill_name.as_str()).copied();
+            if existing_record || !self.can_add_at(&change.canonical_target, member).await? {
+                return Err(AppError::Validation {
+                    field: Some("skillName".to_string()),
+                    message: "Skill name already exists in this Library".to_string(),
+                });
+            }
+        }
+
+        let built = BuiltLibraryAdd {
+            request,
+            items: prepared
+                .into_iter()
+                .map(|change| BuiltLibraryAddItem::Prepared(Box::new(change)))
+                .collect(),
+        };
+        let redirected_download_host = built.redirected_host(payloads)?;
+        let skill_revisions = built
+            .prepared()
+            .map(|change| -> Result<LibraryAddSkillRevision, AppError> {
+                Ok(LibraryAddSkillRevision {
+                    skill_name: change.skill_name.clone(),
+                    target_revision: library_target_revision(&change.canonical_target)?,
+                    source_record_revision: change
+                        .expected_source_record_revision
+                        .as_str()
+                        .to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let generation = library_add_preview_generation(
+            &built.request,
+            &redirected_download_host,
+            &context_revision,
+            &skill_revisions,
+            &membership,
+        )?;
+        let preview = LibraryAddPreview {
+            token: LibraryAddPreviewToken {
+                generation,
+                context_revision,
+                skill_revisions,
+                redirected_download_host: redirected_download_host.clone(),
+            },
+            skills: built
+                .prepared()
+                .map(|change| LibraryAddSkillPreview {
+                    skill_name: change.skill_name.clone(),
+                    target_path: change
+                        .canonical_target
+                        .target
+                        .destination
+                        .native_path
+                        .clone(),
+                })
+                .collect(),
+            redirected_download_host,
+            membership,
+        };
+        Ok((preview, built.project(catalog)?))
     }
 
-    pub async fn execute_add_skills<T>(
+    #[cfg(test)]
+    async fn commit_test_members<T>(
         &self,
         payloads: &PayloadSessionManager,
         targets: &T,
@@ -798,41 +880,92 @@ impl SkillLibraryModule {
     where
         T: TargetFactResolver + ContentManifestReader + ?Sized,
     {
-        let built = self
-            .build_add_skills(
-                payloads,
-                targets,
-                execution.request,
-                execution.membership,
-                false,
-            )
+        let (built, _) = self
+            .prepare_add_confirmation(payloads, targets, &execution)
             .await?;
-        let expected_generation = library_add_preview_generation(
-            &built.request,
-            &execution.expected_token.redirected_download_host,
-            &execution.expected_token.context_revision,
-            &execution.expected_token.skill_revisions,
-            &built.preview.membership,
+        self.commit_prepared_add(targets, built, &execution.expected_token)
+            .await
+    }
+
+    pub(crate) async fn prepare_add_confirmation<T>(
+        &self,
+        payloads: &PayloadSessionManager,
+        targets: &T,
+        execution: &ExecuteAddLibrarySkillsRequest,
+    ) -> Result<(BuiltLibraryAdd, LibraryCatalog), AppError>
+    where
+        T: TargetFactResolver + ContentManifestReader + ?Sized,
+    {
+        let request = &execution.request;
+        let LibraryAddContext {
+            catalog,
+            collection,
+            records,
+            context_revision,
+        } = self
+            .load_add_context(request, &execution.membership)
+            .await?;
+        let expected = &execution.expected_token;
+        let generation = library_add_preview_generation(
+            request,
+            &expected.redirected_download_host,
+            &expected.context_revision,
+            &expected.skill_revisions,
+            &execution.membership,
         )?;
-        if expected_generation != execution.expected_token.generation {
+        if generation != expected.generation || context_revision != expected.context_revision {
             return Err(AppError::StaleContext);
         }
-        if built.preview.token.context_revision != execution.expected_token.context_revision {
+        // 预览整批检查重名和目录冲突。确认时保留每个成员自己的失败原因。
+        let mut items = Vec::with_capacity(request.skills.len());
+        for item in &request.skills {
+            let prepared = match validate_library_add_item(payloads, request, item).await {
+                Ok(change) => {
+                    prepare_library_add_targets(targets, &collection, &records, vec![change], None)
+                        .await
+                        .and_then(|mut prepared| prepared.pop().ok_or(AppError::StaleTarget))
+                }
+                Err(error) => Err(error),
+            };
+            items.push(match prepared {
+                Ok(change) => BuiltLibraryAddItem::Prepared(Box::new(change)),
+                Err(AppError::MutationCancelled) => {
+                    BuiltLibraryAddItem::Failed(cancelled_library_add(&item.skill_name))
+                }
+                Err(error) => {
+                    BuiltLibraryAddItem::Failed(failed_library_add(&item.skill_name, error))
+                }
+            });
+        }
+
+        let built = BuiltLibraryAdd {
+            request: request.clone(),
+            items,
+        };
+        let redirected = built.redirected_host(payloads)?;
+        if redirected.is_some() && redirected != expected.redirected_download_host {
             return Err(AppError::StaleContext);
         }
-        if built.preview.redirected_download_host.is_some()
-            && built.preview.redirected_download_host
-                != execution.expected_token.redirected_download_host
-        {
-            return Err(AppError::StaleContext);
-        }
-        if let Some(host) = &execution.expected_token.redirected_download_host {
+        if let Some(host) = &expected.redirected_download_host {
             if !execution.acknowledge_redirect {
                 return Err(AppError::DirectDownloadRedirectConfirmationRequired {
                     host: host.clone(),
                 });
             }
         }
+        let projected = built.project(catalog)?;
+        Ok((built, projected))
+    }
+
+    pub(crate) async fn commit_prepared_add<T>(
+        &self,
+        targets: &T,
+        built: BuiltLibraryAdd,
+        expected: &LibraryAddPreviewToken,
+    ) -> Result<LibraryAddCommitResponse, AppError>
+    where
+        T: TargetFactResolver + ContentManifestReader + ?Sized,
+    {
         let mut results = Vec::with_capacity(built.items.len());
         let mut items = built.items.into_iter();
         while let Some(item) = items.next() {
@@ -849,8 +982,7 @@ impl SkillLibraryModule {
                 }
             };
             let skill_name = change.skill_name.clone();
-            let expected_revision = execution
-                .expected_token
+            let expected_revision = expected
                 .skill_revisions
                 .iter()
                 .find(|revision| revision.skill_name == skill_name)
@@ -866,7 +998,7 @@ impl SkillLibraryModule {
                 .await;
             let observed = match observed {
                 Ok(observed)
-                    if observed.context_revision == execution.expected_token.context_revision
+                    if observed.context_revision == expected.context_revision
                         && observed.target_revision == expected_revision.target_revision
                         && observed.source_record_revision
                             == expected_revision.source_record_revision =>
@@ -929,18 +1061,12 @@ impl SkillLibraryModule {
         })
     }
 
-    async fn build_add_skills<T>(
+    async fn load_add_context(
         &self,
-        payloads: &PayloadSessionManager,
-        targets: &T,
-        request: PreviewAddLibrarySkillsRequest,
-        membership: LibraryMembershipPreview,
-        reject_conflicts: bool,
-    ) -> Result<BuiltLibraryAdd, AppError>
-    where
-        T: TargetFactResolver + ContentManifestReader + ?Sized,
-    {
-        validate_membership_target(&membership, &request.environment, &request.library_id)?;
+        request: &PreviewAddLibrarySkillsRequest,
+        membership: &LibraryMembershipPreview,
+    ) -> Result<LibraryAddContext, AppError> {
+        validate_membership_target(membership, &request.environment, &request.library_id)?;
         if request.skills.is_empty() || request.discovery_session.environment != request.environment
         {
             return Err(AppError::StalePayload);
@@ -957,22 +1083,11 @@ impl SkillLibraryModule {
             .ok_or_else(|| AppError::PathNotFound {
                 path: request.library_id.as_str().to_string(),
             })?;
-        let retired = library
-            .retired_skills
-            .iter()
-            .map(|retired| (retired.member.name.as_str(), &retired.member))
-            .collect::<std::collections::BTreeMap<_, _>>();
         let collection = self
             .repository
             .resolve_collection(&request.environment, &request.library_id)
             .await?;
-        let mut record_names = catalog
-            .libraries
-            .iter()
-            .find(|library| library.id == request.library_id)
-            .ok_or_else(|| AppError::PathNotFound {
-                path: request.library_id.as_str().to_string(),
-            })?
+        let mut record_names = library
             .skills
             .iter()
             .map(|record| record.name.clone())
@@ -980,127 +1095,16 @@ impl SkillLibraryModule {
         record_names.extend(request.skills.iter().map(|item| item.skill_name.clone()));
         let records = LibraryCatalogRecordReader::new(&catalog, &request.library_id)
             .load_snapshot(record_names)?;
-        let mut items = Vec::with_capacity(request.skills.len());
-        if reject_conflicts {
-            let mut changes = Vec::with_capacity(request.skills.len());
-            for item in &request.skills {
-                changes.push(validate_library_add_item(payloads, &request, item).await?);
-            }
-            let prepared =
-                prepare_library_add_targets(targets, &collection, &records, changes, None).await?;
-            items.extend(
-                prepared
-                    .into_iter()
-                    .map(|change| BuiltLibraryAddItem::Prepared(Box::new(change))),
-            );
-        } else {
-            for item in &request.skills {
-                let prepared = match validate_library_add_item(payloads, &request, item).await {
-                    Ok(change) => prepare_library_add_targets(
-                        targets,
-                        &collection,
-                        &records,
-                        vec![change],
-                        None,
-                    )
-                    .await
-                    .and_then(|mut prepared| prepared.pop().ok_or(AppError::StaleTarget)),
-                    Err(error) => Err(error),
-                };
-                items.push(match prepared {
-                    Ok(change) => BuiltLibraryAddItem::Prepared(Box::new(change)),
-                    Err(AppError::MutationCancelled) => {
-                        BuiltLibraryAddItem::Failed(cancelled_library_add(&item.skill_name))
-                    }
-                    Err(error) => {
-                        BuiltLibraryAddItem::Failed(failed_library_add(&item.skill_name, error))
-                    }
-                });
-            }
-        }
-        let prepared = items.iter().filter_map(|item| match item {
-            BuiltLibraryAddItem::Prepared(change) => Some(change),
-            BuiltLibraryAddItem::Failed(_) => None,
-        });
-        if reject_conflicts {
-            for change in prepared.clone() {
-                let existing_record = records
-                    .records
-                    .iter()
-                    .find(|record| record.skill_name == change.skill_name)
-                    .is_some_and(|record| record.projection.metadata().is_some());
-                let member = retired.get(change.skill_name.as_str()).copied();
-                if existing_record || !self.can_add_at(&change.canonical_target, member).await? {
-                    return Err(AppError::Validation {
-                        field: Some("skillName".to_string()),
-                        message: "Skill name already exists in this Library".to_string(),
-                    });
-                }
-            }
-        }
-        let redirected_download_host = if prepared
-            .clone()
-            .any(|change| change.lease.planning_metadata().source_type == "download")
-        {
-            payloads
-                .source_snapshot(&request.discovery_session)?
-                .descriptor()
-                .redirected_download_host
-                .clone()
-        } else {
-            None
-        };
         let context_revision = stable_digest(&(
             "library-add-context-v1",
             collection.resolution_revision.as_str(),
             usage_revision,
         ))?;
-        let skill_revisions = prepared
-            .clone()
-            .map(|change| -> Result<LibraryAddSkillRevision, AppError> {
-                Ok(LibraryAddSkillRevision {
-                    skill_name: change.skill_name.clone(),
-                    target_revision: library_target_revision(&change.canonical_target)?,
-                    source_record_revision: change
-                        .expected_source_record_revision
-                        .as_str()
-                        .to_string(),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let generation = library_add_preview_generation(
-            &request,
-            &redirected_download_host,
-            &context_revision,
-            &skill_revisions,
-            &membership,
-        )?;
-        let preview = LibraryAddPreview {
-            token: LibraryAddPreviewToken {
-                generation,
-                context_revision,
-                skill_revisions,
-                redirected_download_host: redirected_download_host.clone(),
-            },
-            skills: prepared
-                .map(|change| LibraryAddSkillPreview {
-                    skill_name: change.skill_name.clone(),
-                    target_path: change
-                        .canonical_target
-                        .target
-                        .destination
-                        .native_path
-                        .clone(),
-                })
-                .collect(),
-            redirected_download_host,
-            membership,
-        };
-        Ok(BuiltLibraryAdd {
-            request,
-            items,
-            preview,
+        Ok(LibraryAddContext {
             catalog,
+            collection,
+            records,
+            context_revision,
         })
     }
 
@@ -1559,29 +1563,58 @@ fn detail_from_record(
     }
 }
 
-struct BuiltLibraryAdd {
-    request: PreviewAddLibrarySkillsRequest,
-    items: Vec<BuiltLibraryAddItem>,
-    preview: LibraryAddPreview,
+struct LibraryAddContext {
     catalog: LibraryCatalog,
+    collection: ResolvedSkillRoot,
+    records: CollectionRecordSnapshot,
+    context_revision: String,
 }
 
-fn projected_add_catalog(built: &BuiltLibraryAdd) -> Result<LibraryCatalog, AppError> {
-    let mut catalog = built.catalog.clone();
-    for change in built.items.iter().filter_map(|item| match item {
-        BuiltLibraryAddItem::Prepared(change) => Some(change.as_ref()),
-        BuiltLibraryAddItem::Failed(_) => None,
-    }) {
-        crate::application::library_membership::apply_membership_change(
-            &mut catalog,
-            &built.request.library_id,
-            &change.skill_name,
-            crate::application::library_membership::MembershipChange::Upsert(
-                change.write.record.clone(),
-            ),
-        )?;
+pub(crate) struct BuiltLibraryAdd {
+    request: PreviewAddLibrarySkillsRequest,
+    items: Vec<BuiltLibraryAddItem>,
+}
+
+impl BuiltLibraryAdd {
+    fn prepared(&self) -> impl Iterator<Item = &PreparedLibraryAdd> {
+        self.items.iter().filter_map(|item| match item {
+            BuiltLibraryAddItem::Prepared(change) => Some(change.as_ref()),
+            BuiltLibraryAddItem::Failed(_) => None,
+        })
     }
-    Ok(catalog)
+
+    fn redirected_host(
+        &self,
+        payloads: &PayloadSessionManager,
+    ) -> Result<Option<String>, AppError> {
+        let redirected_download_host = if self
+            .prepared()
+            .any(|change| change.lease.planning_metadata().source_type == "download")
+        {
+            payloads
+                .source_snapshot(&self.request.discovery_session)?
+                .descriptor()
+                .redirected_download_host
+                .clone()
+        } else {
+            None
+        };
+        Ok(redirected_download_host)
+    }
+
+    fn project(&self, mut catalog: LibraryCatalog) -> Result<LibraryCatalog, AppError> {
+        for change in self.prepared() {
+            crate::application::library_membership::apply_membership_change(
+                &mut catalog,
+                &self.request.library_id,
+                &change.skill_name,
+                crate::application::library_membership::MembershipChange::Upsert(
+                    change.write.record.clone(),
+                ),
+            )?;
+        }
+        Ok(catalog)
+    }
 }
 
 enum BuiltLibraryAddItem {
@@ -2878,7 +2911,7 @@ mod tests {
         std::fs::create_dir_all(skills_root.join("stale")).unwrap();
 
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -2974,7 +3007,7 @@ mod tests {
             .await
             .unwrap();
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -3049,7 +3082,7 @@ mod tests {
             .unwrap();
 
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -3146,7 +3179,7 @@ mod tests {
             .unwrap();
 
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -3220,7 +3253,7 @@ mod tests {
             .unwrap();
 
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -3326,7 +3359,7 @@ mod tests {
             .expect("preview add skill");
         assert!(repository.payloads.lock().unwrap().is_empty());
         let response = module
-            .execute_add_skills(
+            .commit_test_members(
                 &manager,
                 &targets,
                 ExecuteAddLibrarySkillsRequest {

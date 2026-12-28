@@ -16,6 +16,7 @@ import type {
   LibraryWorkspaceInput,
   LibraryWorkspaceResult,
 } from '@/lib/libraries/workspace';
+import type { AddPreviewId, LibraryAddSession } from '@/lib/libraries/add';
 import type { SearchSkill } from '@/components/skills/skill-search/SkillSearch';
 import type { SourceSkillCandidate } from '@/components/source-discovery/SourceSkillSelectionPanel';
 
@@ -38,9 +39,15 @@ type ExecuteLibraryCommand = (
   command: LibraryWorkspaceInput,
 ) => Promise<LibraryWorkspaceResult>;
 
-interface PreparedAdd {
-  preview: LibraryAddPreview;
-  hasRetryPreviewError: boolean;
+type PreparedAdd =
+  | { id: AddPreviewId; preview: Omit<LibraryAddPreview, 'token'>; status: 'ready' }
+  | { id: AddPreviewId; preview: null; status: 'retry' | 'expired' };
+
+function review(add: LibraryAddSession | null): PreparedAdd | null {
+  if (add?.status === 'retry' || add?.status === 'expired') return { id: add.id, preview: null, status: add.status };
+  if (add?.status !== 'ready') return null;
+  const { skills, membership, redirectedDownloadHost } = add.preview;
+  return { id: add.id, preview: { skills, membership, redirectedDownloadHost }, status: 'ready' };
 }
 
 interface UseLibraryAddFlowOptions {
@@ -84,7 +91,7 @@ export function useLibraryAddFlow({
   const [results, setResults] = useState<LibraryAddSkillResult[]>([]);
   const [membershipOutcome, setMembershipOutcome] = useState<LibraryMembershipOutcome | null>(null);
   const [flowError, setFlowError] = useState<AppError | null>(null);
-  const [flowIssue, setFlowIssue] = useState<'writeBlocked' | 'previewMissing' | null>(null);
+  const [flowIssue, setFlowIssue] = useState<'writeBlocked' | 'previewMissing' | 'unconfirmed' | null>(null);
 
   const candidates = useMemo<SourceSkillCandidate[]>(() => (
     discoveryResult?.skills.map((skill) => {
@@ -173,137 +180,136 @@ export function useLibraryAddFlow({
     });
     if (outcome.status === 'failed') {
       setFlowError(outcome.error);
-      setPhase('selection');
+      setPhase(outcome.error.kind === 'stalePayload' ? 'source' : 'selection');
       return;
     }
     if (outcome.status === 'notRun') {
-      setFlowIssue('writeBlocked');
+      setFlowIssue(outcome.reason === 'superseded' ? 'previewMissing' : 'writeBlocked');
       setPhase('selection');
       return;
     }
-    if (!outcome.snapshot.pendingAdd) {
+    const current = review(outcome.snapshot.add);
+    if (!current?.preview) {
       setFlowIssue('previewMissing');
       setPhase('selection');
       return;
     }
-    setPrepared({
-      preview: outcome.snapshot.pendingAdd.preview,
-      hasRetryPreviewError: false,
-    });
+    setPrepared(current);
     setRedirectAcknowledged(false);
     setPhase('review');
   }, [discoveryResult, execute, selectedCandidateIds, target.libraryId]);
 
+  const refresh = useCallback(async (id: AddPreviewId) => {
+    setPhase('preparing');
+    setRedirectAcknowledged(false);
+    setFlowIssue(null);
+    setFlowError(null);
+    const refreshed = await execute({ kind: 'retryAddPreview', id });
+    if (refreshed.status === 'notRun') {
+      setPrepared(null);
+      setFlowIssue(refreshed.reason === 'superseded' ? 'previewMissing' : 'writeBlocked');
+      setPhase('selection');
+      return;
+    }
+    setPrepared(review(refreshed.snapshot.add));
+    if (refreshed.status === 'failed') {
+      setFlowError(refreshed.error);
+      if (refreshed.error.kind === 'stalePayload') {
+        setPrepared(null);
+        setPhase('source');
+        return;
+      }
+    }
+    setPhase('review');
+  }, [execute]);
+
   const executePrepared = useCallback(async () => {
-    if (!prepared) return;
+    if (!prepared?.preview) return;
     setPhase('executing');
     setFlowError(null);
     setFlowIssue(null);
     const outcome = await execute({
       kind: 'confirmAddSkills',
+      id: prepared.id,
       acknowledgeRedirect: redirectAcknowledged,
     });
-    if (outcome.status === 'failed') {
-      if (outcome.error.kind === 'staleContext') {
-        const refreshed = await execute({ kind: 'retryAddPreview' });
-        if (refreshed.status === 'succeeded' && refreshed.snapshot.pendingAdd) {
-          setPrepared({
-            preview: refreshed.snapshot.pendingAdd.preview,
-            hasRetryPreviewError: false,
-          });
-          setRedirectAcknowledged(false);
-          setPhase('review');
-          return;
-        }
-        if (refreshed.status === 'failed') setFlowError(refreshed.error);
-      }
-      setFlowError((current) => current ?? outcome.error);
-      setPhase('review');
-      return;
-    }
     if (outcome.status === 'notRun') {
-      setFlowIssue('writeBlocked');
+      setFlowIssue(outcome.reason === 'superseded' ? 'previewMissing' : 'writeBlocked');
+      if (outcome.reason === 'superseded') setPrepared(null);
+      setPhase(outcome.reason === 'superseded' ? 'selection' : 'review');
+      return;
+    }
+    setRedirectAcknowledged(false);
+    setPrepared(review(outcome.snapshot.add));
+    if (outcome.status === 'failed') {
+      if (outcome.snapshot.add?.status === 'retry') {
+        if (outcome.error.kind === 'staleContext') {
+          await refresh(outcome.snapshot.add.id);
+        } else {
+          setFlowError(outcome.error);
+          setPhase('review');
+        }
+        return;
+      }
+      setFlowError(outcome.error);
+      if (outcome.error.kind === 'stalePayload') {
+        setPhase('source');
+        return;
+      }
+      // 没有拿到提交回执时，先读取原目标，不自动重发写入。
+      await execute({ kind: 'load', preferredLibraryId: target.libraryId });
+      setFlowIssue('unconfirmed');
       setPhase('review');
       return;
     }
-    const added = outcome.snapshot.lastAddResults.filter(item => item.status === 'succeeded');
-    if (added.length) setAddedNames(current => [...current, ...added.map(item => item.skillName)]);
-    setResults((current) => {
-      const merged = new Map(current.map((result) => [result.skillName, result]));
-      for (const result of outcome.snapshot.lastAddResults) {
-        merged.set(result.skillName, result);
-      }
-      return [...merged.values()];
-    });
-    setMembershipOutcome(outcome.snapshot.membershipOutcomes[target.libraryId] ?? null);
-    setPrepared(outcome.snapshot.pendingAdd ? {
-      preview: outcome.snapshot.pendingAdd.preview,
-      hasRetryPreviewError: false,
-    } : outcome.snapshot.retryAdd ? {
-      preview: prepared.preview,
-      hasRetryPreviewError: true,
-    } : null);
-    setFlowError(outcome.snapshot.retryAdd?.error ?? null);
+    const { lastAddResults, membershipOutcomes, add, catalogError } = outcome.snapshot;
+    const added = lastAddResults.filter(item => item.status === 'succeeded');
+    if (added.length) setAddedNames(current => [...new Set([...current, ...added.map(item => item.skillName)])]);
+    setResults(lastAddResults);
+    setMembershipOutcome(membershipOutcomes[target.libraryId] ?? null);
+    setFlowError(add?.status === 'retry' || add?.status === 'expired' ? add.error : catalogError);
     setPhase('result');
-  }, [execute, prepared, redirectAcknowledged, target.libraryId]);
+  }, [execute, prepared, redirectAcknowledged, refresh, target.libraryId]);
 
   const retryFailed = useCallback(async () => {
     if (!prepared) return;
-    if (!prepared.hasRetryPreviewError) {
-      await executePrepared();
+    if (prepared.status === 'expired') {
+      setPhase('source');
       return;
     }
-    setPhase('preparing');
-    setFlowError(null);
-    setFlowIssue(null);
-    const outcome = await execute({ kind: 'retryAddPreview' });
-    if (outcome.status === 'failed') {
-      setFlowError(outcome.error);
-      setPhase('result');
+    if (prepared.status === 'retry') {
+      await refresh(prepared.id);
       return;
     }
-    if (outcome.status === 'notRun') {
-      setFlowIssue('writeBlocked');
-      setPhase('result');
-      return;
-    }
-    if (!outcome.snapshot.pendingAdd) {
-      setFlowIssue('previewMissing');
-      setPhase('result');
-      return;
-    }
-    const nextPrepared = {
-      preview: outcome.snapshot.pendingAdd.preview,
-      hasRetryPreviewError: false,
-    };
-    setPrepared(nextPrepared);
     setRedirectAcknowledged(false);
     setPhase('review');
-  }, [execute, executePrepared, prepared]);
+  }, [prepared, refresh]);
+
+  const discard = useCallback(async () => {
+    if (prepared) await execute({ kind: 'discardAddSkills', id: prepared.id });
+    setPrepared(null);
+  }, [execute, prepared]);
 
   const back = useCallback(async () => {
     if (phase === 'review') {
-      await execute({ kind: 'discardAddSkills' });
-      setPrepared(null);
+      await discard();
       setRedirectAcknowledged(false);
       setFlowError(null);
       setFlowIssue(null);
       setPhase('selection');
-      return;
-    }
-    if (phase === 'selection') {
+    } else if (phase === 'selection') {
       setFlowError(null);
       setFlowIssue(null);
       setPhase('source');
     }
-  }, [execute, phase]);
+  }, [discard, phase]);
 
   const close = useCallback(async () => {
     if (phase === 'preparing' || phase === 'executing') return;
     resetDiscovery();
-    await execute({ kind: 'discardAddSkills' });
+    await discard();
     onClose();
-  }, [execute, onClose, phase, resetDiscovery]);
+  }, [discard, onClose, phase, resetDiscovery]);
 
   return {
     phase,

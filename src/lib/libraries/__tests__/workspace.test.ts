@@ -378,9 +378,9 @@ describe('LibraryWorkspace', () => {
       discovery: fetched,
     }));
 
-    expect(prepared.pendingAdd?.preview).toEqual(preview);
+    expect(prepared.add).toMatchObject({ status: 'ready', preview });
     const snapshot = succeeded(await workspace.execute({
-      kind: 'confirmAddSkills',
+      kind: 'confirmAddSkills', id: workspace.getSnapshot(environment).add!.id,
       environment,
       acknowledgeRedirect: false,
     }));
@@ -440,7 +440,7 @@ describe('LibraryWorkspace', () => {
       kind: 'addSkills', environment, libraryId: 'lib-1', discovery: fetched,
     }));
     const result = succeeded(await workspace.execute({
-      kind: 'confirmAddSkills', environment, acknowledgeRedirect: false,
+      kind: 'confirmAddSkills', id: workspace.getSnapshot(environment).add!.id, environment, acknowledgeRedirect: false,
     }));
 
     expect(result.lastAddResults[0].status).toBe('succeeded');
@@ -698,19 +698,36 @@ describe('LibraryWorkspace', () => {
       discovery: fetched,
     });
     const snapshot = succeeded(await workspace.execute({
-      kind: 'confirmAddSkills',
+      kind: 'confirmAddSkills', id: workspace.getSnapshot(environment).add!.id,
       environment,
       acknowledgeRedirect: false,
     }));
 
     expect(snapshot.lastAddResults).toHaveLength(2);
-    expect(snapshot.pendingAdd?.request.skills).toEqual([{ skillName: 'ui', payload: handles[1] }]);
+    expect(snapshot.add).toMatchObject({ status: 'ready', request: { skills: [{ skillName: 'ui', payload: handles[1] }] } });
     expect(api.previewAddLibrarySkills).toHaveBeenLastCalledWith({
       environment,
       libraryId: 'lib-1',
       discoverySession: fetched.discoverySession,
       skills: [{ skillName: 'ui', payload: handles[1] }],
     });
+
+    api.addSkillsToLibrary.mockResolvedValueOnce({
+      results: [{ skillName: 'ui', status: 'succeeded', error: null }],
+      library: emptyDetail,
+      membership: membershipOutcome(),
+    });
+    const completed = succeeded(await workspace.execute({
+      kind: 'confirmAddSkills', environment, id: snapshot.add!.id, acknowledgeRedirect: false,
+    }));
+    expect(api.addSkillsToLibrary).toHaveBeenLastCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ skills: [{ skillName: 'ui', payload: handles[1] }] }),
+      expectedToken: previewToken('preview-retry'),
+    }));
+    expect(completed.lastAddResults.map(item => [item.skillName, item.status])).toEqual([
+      ['api', 'succeeded'], ['ui', 'succeeded'],
+    ]);
+    expect(completed.add).toBeNull();
   });
 
   it('keeps a failed retry preview visible and lets the user prepare it again', async () => {
@@ -742,7 +759,7 @@ describe('LibraryWorkspace', () => {
       .mockResolvedValueOnce(libraryPreview('preview-1', [
         { skillName: 'ui', targetPath: '/libraries/lib-1/skills/ui' },
       ]))
-      .mockRejectedValueOnce({ kind: 'stalePayload' });
+      .mockRejectedValueOnce({ kind: 'staleTarget' });
     api.addSkillsToLibrary.mockResolvedValue({
       results: [{ skillName: 'ui', status: 'failed', error: { kind: 'staleTarget' } }],
       library: emptyDetail,
@@ -758,22 +775,21 @@ describe('LibraryWorkspace', () => {
       discovery: fetched,
     });
     const failed = succeeded(await workspace.execute({
-      kind: 'confirmAddSkills',
+      kind: 'confirmAddSkills', id: workspace.getSnapshot(environment).add!.id,
       environment,
       acknowledgeRedirect: false,
     }));
 
-    expect(failed.retryAdd?.error).toEqual({ kind: 'stalePayload' });
+    expect(failed.add).toMatchObject({ status: 'retry', error: { kind: 'staleTarget' } });
     expect(failed.lastAddResults).toHaveLength(1);
 
     api.previewAddLibrarySkills.mockResolvedValueOnce(libraryPreview('preview-2', [
       { skillName: 'ui', targetPath: '/libraries/lib-1/skills/ui' },
     ]));
-    const retried = succeeded(await workspace.execute({ kind: 'retryAddPreview', environment }));
+    const retried = succeeded(await workspace.execute({ kind: 'retryAddPreview', id: failed.add!.id, environment }));
 
-    expect(retried.pendingAdd?.preview.token.generation).toBe('preview-2');
-    expect(retried.retryAdd).toBeNull();
-    expect(retried.lastAddResults).toEqual([]);
+    expect(retried.add).toMatchObject({ status: 'ready', preview: { token: { generation: 'preview-2' } } });
+    expect(retried.lastAddResults).toEqual(failed.lastAddResults);
   });
 
   it('ignores an add preview that resolves after a newer command in the same Environment', async () => {
@@ -817,9 +833,101 @@ describe('LibraryWorkspace', () => {
     resolvePreview(libraryPreview('stale-preview', [
       { skillName: 'ui', targetPath: '/libraries/lib-1/skills/ui' },
     ]));
-    await stale;
+    expect(await stale).toEqual({ status: 'notRun', reason: 'superseded' });
 
-    expect(workspace.getSnapshot(environment).pendingAdd).toBeNull();
+    expect(workspace.getSnapshot(environment).add).toBeNull();
+  });
+
+  const discovery = {
+    discoverySession: { sessionId: 'source', environment, sourceFingerprint: 's', expiresAtEpochMs: 10_000 },
+    sourceType: 'git',
+    sourceUrl: 'https://example.com/repo',
+    redirectedDownloadHost: null,
+    gitRef: null,
+    skillFilter: null,
+    skills: [{ name: 'ui', installDirName: 'ui', description: 'UI', relativePath: 'skills/ui' }],
+  } satisfies FetchResult;
+
+  it.each([
+    { kind: 'staleTarget' },
+    { kind: 'validation', data: { field: 'skillName', message: 'Already exists' } },
+    { kind: 'directDownloadRedirectConfirmationRequired', data: { host: 'cdn.example.com' } },
+  ])('offers a new preview when confirmation fails before writing ($kind)', async error => {
+    const workspace = createLibraryWorkspace();
+    api.acquireSelectedPayloads.mockResolvedValue([{ skillPath: 'skills/ui' }]);
+    api.previewAddLibrarySkills.mockResolvedValue(libraryPreview('v1', []));
+    api.addSkillsToLibrary.mockRejectedValueOnce(error);
+    const prepared = succeeded(await workspace.execute({ kind: 'addSkills', environment, libraryId: 'lib-1', discovery }));
+    const confirm = { kind: 'confirmAddSkills', environment, id: prepared.add!.id, acknowledgeRedirect: false } as const;
+    expect(await workspace.execute(confirm)).toMatchObject({ status: 'failed', snapshot: { add: { status: 'retry', error } } });
+    expect(await workspace.execute(confirm)).toMatchObject({ reason: 'superseded' });
+  });
+
+  it('does not replay a write after losing its receipt or after changing libraries', async () => {
+    const workspace = createLibraryWorkspace();
+    api.acquireSelectedPayloads.mockResolvedValue([{ skillPath: 'skills/ui' }]);
+    api.previewAddLibrarySkills.mockResolvedValue(libraryPreview('v1', []));
+    api.addSkillsToLibrary.mockRejectedValueOnce({ kind: 'io', data: { message: 'disconnected' } });
+    const prepared = succeeded(await workspace.execute({ kind: 'addSkills', environment, libraryId: 'lib-1', discovery }));
+    const confirm = { kind: 'confirmAddSkills', environment, id: prepared.add!.id, acknowledgeRedirect: false } as const;
+    expect(await workspace.execute(confirm)).toMatchObject({ status: 'failed', snapshot: { add: { status: 'unknown' } } });
+    expect(await workspace.execute(confirm)).toMatchObject({ reason: 'superseded' });
+    const next = succeeded(await workspace.execute({ kind: 'addSkills', environment, libraryId: 'lib-1', discovery }));
+    await workspace.execute({ kind: 'select', environment, libraryId: 'other' });
+    expect(await workspace.execute({ ...confirm, id: next.add!.id })).toMatchObject({ reason: 'superseded' });
+    expect(api.addSkillsToLibrary).toHaveBeenCalledOnce();
+  });
+
+  it('invalidates a consumed preview before notifying subscribers and drops expired handles', async () => {
+    const workspace = createLibraryWorkspace();
+    api.acquireSelectedPayloads.mockResolvedValue([{ skillPath: 'skills/ui' }]);
+    api.previewAddLibrarySkills.mockResolvedValueOnce(libraryPreview('v1', []))
+      .mockRejectedValueOnce({ kind: 'stalePayload' });
+    api.addSkillsToLibrary.mockRejectedValueOnce({ kind: 'staleContext' });
+    const prepared = succeeded(await workspace.execute({ kind: 'addSkills', environment, libraryId: 'lib-1', discovery }));
+    const id = prepared.add!.id;
+    const published: string[] = [];
+    const unsubscribe = workspace.subscribe(() => {
+      const session = workspace.getSnapshot(environment).add;
+      if (session) published.push(session.status);
+    });
+    await workspace.execute({ kind: 'confirmAddSkills', environment, id, acknowledgeRedirect: false });
+    unsubscribe();
+    expect(published).toEqual(['executing', 'retry']);
+    const refresh = await workspace.execute({ kind: 'retryAddPreview', environment, id });
+    expect(refresh).toMatchObject({ status: 'failed', error: { kind: 'stalePayload' } });
+    const expired = workspace.getSnapshot(environment).add!;
+    expect(expired).not.toHaveProperty('request');
+    expect(await workspace.execute({ kind: 'retryAddPreview', environment, id: expired.id })).toMatchObject({ status: 'notRun' });
+    expect(api.previewAddLibrarySkills).toHaveBeenCalledTimes(2);
+  });
+
+  it('only submits the displayed preview once, even after a new session has opened', async () => {
+    const workspace = createLibraryWorkspace();
+    const prepare = async (libraryId: string) => {
+      api.previewAddLibrarySkills.mockResolvedValueOnce(libraryPreview(libraryId, []));
+      const snapshot = succeeded(await workspace.execute({ kind: 'addSkills', environment, libraryId, discovery }));
+      return { kind: 'confirmAddSkills', environment, acknowledgeRedirect: false, id: snapshot.add!.id } as const;
+    };
+    api.acquireSelectedPayloads.mockResolvedValue([{ skillPath: 'skills/ui' }]);
+    const first = await prepare('lib-1');
+    await workspace.execute({ kind: 'discardAddSkills', environment, id: first.id });
+    const next = await prepare('lib-2');
+    expect(await workspace.execute(first)).toMatchObject({ reason: 'superseded' });
+    expect(await workspace.execute({ ...next, environment: { kind: 'wsl', distro_name: 'Ubuntu' } }))
+      .toMatchObject({ reason: 'superseded' });
+    expect(api.addSkillsToLibrary).not.toHaveBeenCalled();
+    api.addSkillsToLibrary.mockResolvedValueOnce({
+      results: [{ skillName: 'ui', status: 'succeeded', error: null }],
+      library: detailFor('lib-2'), membership: membershipOutcome(),
+    });
+    const submitted = workspace.execute(next);
+    expect(await workspace.execute(next)).toMatchObject({ status: 'notRun' });
+    expect(succeeded(await submitted).lastAddResults[0].status).toBe('succeeded');
+    expect(api.addSkillsToLibrary).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request: expect.objectContaining({ libraryId: 'lib-2' }),
+      expectedToken: previewToken('lib-2'),
+    }));
   });
 
   it('keeps Native and WSL Library add state isolated', async () => {
@@ -865,8 +973,7 @@ describe('LibraryWorkspace', () => {
     });
     await workspace.execute({ kind: 'load', environment: wsl });
 
-    expect(workspace.getSnapshot(environment).pendingAdd?.preview.token.generation)
-      .toBe('native-preview');
-    expect(workspace.getSnapshot(wsl).pendingAdd).toBeNull();
+    expect(workspace.getSnapshot(environment).add).toMatchObject({ status: 'ready', preview: { token: { generation: 'native-preview' } } });
+    expect(workspace.getSnapshot(wsl).add).toBeNull();
   });
 });

@@ -1,24 +1,19 @@
 import type {
   AppError,
   EnvironmentRef,
-  FetchResult,
-  LibraryAddPreview,
   LibraryAddSkillResult,
   LibraryMembershipOutcome,
   LibraryId,
   LibraryRetirePreview,
   LibraryWorkspaceSnapshot,
-  PreviewAddLibrarySkillsRequest,
   SkillLibraryDetail,
 } from '@/bindings';
 import {
-  acquireSelectedPayloads,
   addSkillsToLibrary,
   createSkillLibrary,
   deleteSkillLibrary,
   getSkillLibrary,
   listSkillLibraries,
-  previewAddLibrarySkills,
   previewRemoveLibrarySkill,
   renameSkillLibrary,
   removeLibrarySkill,
@@ -27,6 +22,10 @@ import {
 import { environmentKey } from '@/lib/context';
 import { toAppError } from '@/utils/to-app-error';
 import { runBusinessWrite } from '@/workflows/install-session-feedback';
+import {
+  acquireAddRequest, afterAddFailure, matchesAddPreview, mergeAddResults, refreshAddPreview,
+  type LibraryAddCommand, type LibraryAddSession,
+} from './add';
 import { membershipNeedsAttention } from './membership';
 
 export type LibraryWorkspacePhase = 'idle' | 'loading' | 'ready' | 'writing' | 'error';
@@ -41,8 +40,7 @@ export interface LibraryWorkspaceState {
   detailPhase: LibraryDetailPhase;
   detailError: AppError | null;
   catalogError: AppError | null;
-  pendingAdd: { request: PreviewAddLibrarySkillsRequest; preview: LibraryAddPreview } | null;
-  retryAdd: { request: PreviewAddLibrarySkillsRequest; error: AppError } | null;
+  add: LibraryAddSession | null;
   pendingRetire: {
     libraryId: LibraryId;
     skillName: string;
@@ -61,7 +59,7 @@ export type LibraryWorkspaceResult =
       error: AppError;
       snapshot: LibraryWorkspaceState;
     }
-  | { status: 'notRun'; reason: 'writeBlocked' };
+  | { status: 'notRun'; reason: 'writeBlocked' | 'superseded' };
 
 export type LibraryWorkspaceCommand =
   | { kind: 'load'; environment: EnvironmentRef; preferredLibraryId?: LibraryId | null }
@@ -69,20 +67,11 @@ export type LibraryWorkspaceCommand =
   | { kind: 'create'; environment: EnvironmentRef; name: string }
   | { kind: 'rename'; environment: EnvironmentRef; libraryId: LibraryId; name: string }
   | { kind: 'delete'; environment: EnvironmentRef; libraryId: LibraryId }
-  | {
-    kind: 'addSkills';
-    environment: EnvironmentRef;
-    libraryId: LibraryId;
-    discovery: FetchResult;
-    skillPaths?: readonly string[];
-  }
-  | { kind: 'confirmAddSkills'; environment: EnvironmentRef; acknowledgeRedirect: boolean }
-  | { kind: 'retryAddPreview'; environment: EnvironmentRef }
+  | LibraryAddCommand
   | { kind: 'prepareRetire'; environment: EnvironmentRef; libraryId: LibraryId; skillName: string }
   | { kind: 'confirmRetire'; environment: EnvironmentRef }
   | { kind: 'discardRetire'; environment: EnvironmentRef }
-  | { kind: 'resumeMembership'; environment: EnvironmentRef; libraryId: LibraryId }
-  | { kind: 'discardAddSkills'; environment: EnvironmentRef };
+  | { kind: 'resumeMembership'; environment: EnvironmentRef; libraryId: LibraryId };
 
 export type LibraryWorkspaceInput = LibraryWorkspaceCommand extends infer Command
   ? Command extends { environment: EnvironmentRef }
@@ -106,8 +95,7 @@ function emptyState(environment: EnvironmentRef): LibraryWorkspaceState {
     detailPhase: 'idle',
     detailError: null,
     catalogError: null,
-    pendingAdd: null,
-    retryAdd: null,
+    add: null,
     pendingRetire: null,
     lastAddResults: [],
     membershipOutcomes: {},
@@ -116,6 +104,7 @@ function emptyState(environment: EnvironmentRef): LibraryWorkspaceState {
 }
 
 export function createLibraryWorkspace(): LibraryWorkspace {
+  let nextAddOperation = 0;
   const states = new Map<string, LibraryWorkspaceState>();
   const generations = new Map<string, number>();
   const listeners = new Set<() => void>();
@@ -141,11 +130,10 @@ export function createLibraryWorkspace(): LibraryWorkspace {
     return next;
   };
 
-  const start = (environment: EnvironmentRef, phase: LibraryWorkspacePhase) => {
+  const nextGeneration = (environment: EnvironmentRef) => {
     const key = environmentKey(environment);
     const generation = (generations.get(key) ?? 0) + 1;
     generations.set(key, generation);
-    commit(environment, (current) => ({ ...current, phase, catalogError: null }));
     return generation;
   };
 
@@ -180,6 +168,7 @@ export function createLibraryWorkspace(): LibraryWorkspace {
       phase: 'ready',
       catalog,
       selectedLibraryId: selected,
+      add: current.add?.id.libraryId === selected ? current.add : null,
       detail,
       detailPhase,
       detailError,
@@ -218,6 +207,102 @@ export function createLibraryWorkspace(): LibraryWorkspace {
     return { status: 'failed', failureSource: 'command', error: appError, snapshot };
   };
 
+  const executeAdd = async (command: LibraryAddCommand): Promise<LibraryWorkspaceResult> => {
+    const { environment } = command;
+    const before = getSnapshot(environment);
+    const previous = before.add;
+    const superseded = { status: 'notRun', reason: 'superseded' } as const;
+    // 弹窗只能操作自己看到的那一版。先领取凭据，防止连续点击或旧窗口确认新请求。
+    if (command.kind !== 'addSkills' && !matchesAddPreview(previous, command.id)) return superseded;
+    if (previous?.status === 'executing') return { status: 'notRun', reason: 'writeBlocked' };
+    if (command.kind === 'discardAddSkills') {
+      const snapshot = commit(environment, current => ({ ...current, add: null, lastAddResults: [] }));
+      return { status: 'succeeded', snapshot };
+    }
+    if (command.kind === 'confirmAddSkills' && previous?.status !== 'ready') return superseded;
+    if (command.kind === 'retryAddPreview' && previous?.status !== 'retry') return superseded;
+    const id = command.kind === 'addSkills'
+      ? { libraryId: command.libraryId, operation: ++nextAddOperation, revision: 1 }
+      : command.kind === 'retryAddPreview'
+        ? { ...command.id, revision: command.id.revision + 1 }
+        : command.id;
+    const executing = command.kind === 'confirmAddSkills';
+    const active: LibraryAddSession = { status: executing ? 'executing' : 'preparing', id };
+    const generation = nextGeneration(environment);
+    commit(environment, current => ({
+      ...current,
+      phase: 'writing',
+      catalogError: null,
+      add: active,
+      lastAddResults: command.kind === 'addSkills' ? [] : current.lastAddResults,
+    }));
+    const isActive = () => getSnapshot(environment).add === active;
+    const finish = (add: LibraryAddSession | null, patch: Partial<LibraryWorkspaceState> = {}) => (
+      commit(environment, current => ({
+        ...current,
+        phase: currentGeneration(environment, generation) ? 'ready' : current.phase,
+        add,
+        ...patch,
+      }))
+    );
+    try {
+      if (command.kind === 'confirmAddSkills' && previous?.status === 'ready') {
+        const { preview, request } = previous;
+        const response = await addSkillsToLibrary({
+          request,
+          expectedToken: preview.token,
+          membership: preview.membership,
+          acknowledgeRedirect: command.acknowledgeRedirect,
+        });
+        if (!isActive()) return superseded;
+        const results = mergeAddResults(before.lastAddResults, response.results);
+        const failed = new Set(response.results.filter(item => item.status !== 'succeeded').map(item => item.skillName));
+        const skills = request.skills.filter(item => failed.has(item.skillName));
+        // 成员已提交。后续预览或页面读取失败只影响下一步，不回滚提交结果。
+        commit(environment, current => ({
+          ...current,
+          lastAddResults: results,
+          membershipOutcomes: { ...current.membershipOutcomes, [id.libraryId]: response.membership },
+          detail: response.library ?? current.detail,
+          detailPhase: response.library ? 'ready' : current.detailPhase,
+          detailError: response.membership.snapshotError,
+        }));
+        const retry = skills.length
+          ? await refreshAddPreview({ ...id, revision: id.revision + 1 }, { ...request, skills })
+          : null;
+        let catalog = null;
+        let catalogError = null;
+        try {
+          catalog = await listSkillLibraries(environment);
+        } catch (error) {
+          catalogError = toAppError(error);
+        }
+        if (!isActive()) return superseded;
+        const snapshot = finish(retry, currentGeneration(environment, generation)
+          ? { catalog: catalog ?? before.catalog, catalogError, selectedLibraryId: id.libraryId }
+          : {});
+        return { status: 'succeeded', snapshot };
+      }
+      const request = command.kind === 'addSkills'
+        ? await acquireAddRequest(command)
+        : previous?.status === 'retry' ? previous.request : null;
+      if (!request || !isActive()) return superseded;
+      const add = await refreshAddPreview(id, request);
+      if (!isActive()) return superseded;
+      const snapshot = add.status === 'ready'
+        ? finish(add, { selectedLibraryId: id.libraryId })
+        : finish(command.kind === 'addSkills' ? null : add);
+      return add.status === 'ready'
+        ? { status: 'succeeded', snapshot }
+        : { status: 'failed', failureSource: 'command', error: add.error, snapshot };
+    } catch (cause) {
+      if (!isActive()) return superseded;
+      const error = toAppError(cause);
+      const add = previous?.status === 'ready' && executing ? afterAddFailure(previous, error) : null;
+      return { status: 'failed', failureSource: 'command', error, snapshot: finish(add) };
+    }
+  };
+
   const selectedAfterDelete = (
     before: LibraryWorkspaceState,
     catalog: LibraryWorkspaceSnapshot,
@@ -252,12 +337,19 @@ export function createLibraryWorkspace(): LibraryWorkspace {
       return () => listeners.delete(listener);
     },
     async execute(command) {
+      if (command.kind === 'addSkills' || command.kind === 'confirmAddSkills'
+        || command.kind === 'discardAddSkills' || command.kind === 'retryAddPreview') {
+        return executeAdd(command);
+      }
       const { environment } = command;
       const before = getSnapshot(environment);
-      const generation = start(
-        environment,
-        command.kind === 'load' || command.kind === 'select' ? 'loading' : 'writing',
-      );
+      const generation = nextGeneration(environment);
+      commit(environment, current => ({
+        ...current,
+        phase: command.kind === 'load' || command.kind === 'select' ? 'loading' : 'writing',
+        add: command.kind === 'select' && current.add?.id.libraryId !== command.libraryId ? null : current.add,
+        catalogError: null,
+      }));
       try {
         if (command.kind === 'load') {
           const catalog = await listSkillLibraries(environment);
@@ -333,6 +425,7 @@ export function createLibraryWorkspace(): LibraryWorkspace {
             phase: 'ready',
             catalog,
             selectedLibraryId,
+            add: current.add?.id.libraryId === selectedLibraryId ? current.add : null,
             membershipOutcomes: Object.fromEntries(Object.entries(current.membershipOutcomes).filter(
               ([libraryId]) => catalog.libraries.some((library) => library.id === libraryId),
             )),
@@ -364,35 +457,6 @@ export function createLibraryWorkspace(): LibraryWorkspace {
             command.libraryId,
             generation,
           );
-          return { status: 'succeeded', snapshot };
-        }
-        if (command.kind === 'discardAddSkills') {
-          const snapshot = commit(environment, (current) => ({
-            ...current,
-            phase: 'ready',
-            pendingAdd: null,
-            retryAdd: null,
-            lastAddResults: [],
-            catalogError: null,
-          }));
-          return { status: 'succeeded', snapshot };
-        }
-        if (command.kind === 'retryAddPreview') {
-          const current = getSnapshot(environment);
-          const request = current.retryAdd?.request ?? current.pendingAdd?.request;
-          if (!request) throw new Error('Library add retry request is missing');
-          const preview = await previewAddLibrarySkills(request);
-          if (!currentGeneration(environment, generation)) {
-            return { status: 'succeeded', snapshot: getSnapshot(environment) };
-          }
-          const snapshot = commit(environment, (current) => ({
-            ...current,
-            phase: 'ready',
-            pendingAdd: { request, preview },
-            retryAdd: null,
-            lastAddResults: [],
-            catalogError: null,
-          }));
           return { status: 'succeeded', snapshot };
         }
         if (command.kind === 'prepareRetire') {
@@ -461,132 +525,37 @@ export function createLibraryWorkspace(): LibraryWorkspace {
           }));
           return { status: 'succeeded', snapshot };
         }
-        if (command.kind === 'resumeMembership') {
-          let membershipOutcome = await resumeLibraryMembership(
-            environment,
-            command.libraryId,
-          );
-          let detail = before.detail;
-          let detailPhase = before.detailPhase;
-          let detailError = before.detailError;
-          if (before.selectedLibraryId === command.libraryId) {
-            try {
-              detail = await getSkillLibrary(environment, command.libraryId);
-              detailPhase = 'ready';
-              detailError = null;
-            } catch (error) {
-              detailError = toAppError(error);
-              detailPhase = detail ? 'ready' : 'error';
-              membershipOutcome = {
-                ...membershipOutcome,
-                snapshotError: membershipOutcome.snapshotError ?? detailError,
-              };
-            }
-          }
-          if (!currentGeneration(environment, generation)) {
-            return { status: 'succeeded', snapshot: getSnapshot(environment) };
-          }
-          const snapshot = commit(environment, (current) => ({
-            ...current,
-            phase: 'ready',
-            membershipOutcomes: { ...current.membershipOutcomes, [command.libraryId]: membershipOutcome },
-            detail,
-            detailPhase,
-            detailError,
-            catalogError: null,
-          }));
-          return { status: 'succeeded', snapshot };
-        }
-        if (command.kind === 'confirmAddSkills') {
-          const pending = getSnapshot(environment).pendingAdd;
-          if (!pending) throw new Error('Library add preview is missing');
-          const response = await addSkillsToLibrary({
-            request: pending.request,
-            expectedToken: pending.preview.token,
-            membership: pending.preview.membership,
-            acknowledgeRedirect: command.acknowledgeRedirect,
-          });
-          const retryableNames = new Set(
-            response.results
-              .filter((result) => result.status !== 'succeeded')
-              .map((result) => result.skillName),
-          );
-          const retryRequest: PreviewAddLibrarySkillsRequest | null = retryableNames.size > 0
-            ? {
-              ...pending.request,
-              skills: pending.request.skills.filter((item) => retryableNames.has(item.skillName)),
-            }
-            : null;
-          let retryPreview: LibraryAddPreview | null = null;
-          let retryError: AppError | null = null;
-          if (retryRequest) {
-            try {
-              retryPreview = await previewAddLibrarySkills(retryRequest);
-            } catch (error) {
-              retryError = toAppError(error);
-            }
-          }
-          let catalog: LibraryWorkspaceSnapshot | null = null;
-          let refreshError: AppError | null = null;
-          try {
-            catalog = await listSkillLibraries(environment);
-          } catch (error) {
-            refreshError = toAppError(error);
-          }
-          if (!currentGeneration(environment, generation)) {
-            return { status: 'succeeded', snapshot: getSnapshot(environment) };
-          }
-          const snapshot = commit(environment, (current) => ({
-            ...current,
-            phase: 'ready',
-            catalog: catalog ?? current.catalog,
-            selectedLibraryId: pending.request.libraryId,
-            detail: response.library ?? current.detail,
-            detailPhase: response.library ? 'ready' : current.detailPhase,
-            detailError: response.membership.snapshotError ?? current.detailError,
-            pendingAdd: retryRequest && retryPreview
-              ? { request: retryRequest, preview: retryPreview }
-              : null,
-            retryAdd: retryRequest && retryError
-              ? { request: retryRequest, error: retryError }
-              : null,
-            lastAddResults: response.results,
-            membershipOutcomes: { ...current.membershipOutcomes, [pending.request.libraryId]: response.membership },
-            catalogError: refreshError,
-          }));
-          return { status: 'succeeded', snapshot };
-        }
-        const fetched = command.discovery;
-        const selectedPaths = command.skillPaths?.length
-          ? fetched.skills
-            .filter((skill) => command.skillPaths?.includes(skill.relativePath))
-            .map((skill) => skill.relativePath)
-          : fetched.skills.map((skill) => skill.relativePath);
-        const payloads = await acquireSelectedPayloads({
-          discoverySession: fetched.discoverySession,
-          skillPaths: selectedPaths,
-        });
-        const selectedSkills = fetched.skills.filter((skill) => selectedPaths.includes(skill.relativePath));
-        const request: PreviewAddLibrarySkillsRequest = {
+        let membershipOutcome = await resumeLibraryMembership(
           environment,
-          libraryId: command.libraryId,
-          discoverySession: fetched.discoverySession,
-          skills: selectedSkills.map((skill, index) => ({
-            skillName: skill.name,
-            payload: payloads[index],
-          })),
-        };
-        const preview = await previewAddLibrarySkills(request);
+          command.libraryId,
+        );
+        let detail = before.detail;
+        let detailPhase = before.detailPhase;
+        let detailError = before.detailError;
+        if (before.selectedLibraryId === command.libraryId) {
+          try {
+            detail = await getSkillLibrary(environment, command.libraryId);
+            detailPhase = 'ready';
+            detailError = null;
+          } catch (error) {
+            detailError = toAppError(error);
+            detailPhase = detail ? 'ready' : 'error';
+            membershipOutcome = {
+              ...membershipOutcome,
+              snapshotError: membershipOutcome.snapshotError ?? detailError,
+            };
+          }
+        }
         if (!currentGeneration(environment, generation)) {
           return { status: 'succeeded', snapshot: getSnapshot(environment) };
         }
         const snapshot = commit(environment, (current) => ({
           ...current,
           phase: 'ready',
-          selectedLibraryId: command.libraryId,
-          pendingAdd: { request, preview },
-          retryAdd: null,
-          lastAddResults: [],
+          membershipOutcomes: { ...current.membershipOutcomes, [command.libraryId]: membershipOutcome },
+          detail,
+          detailPhase,
+          detailError,
           catalogError: null,
         }));
         return { status: 'succeeded', snapshot };

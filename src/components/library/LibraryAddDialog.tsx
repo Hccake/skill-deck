@@ -251,6 +251,9 @@ function LibrarySourceStep({ flow }: { flow: LibraryAddFlow }) {
         </>
       )}
 
+      {flow.flowError && flow.discovery.status !== 'error' ? (
+        <p role="alert" className="shrink-0 text-sm text-destructive">{formatAppError(flow.flowError, t)}</p>
+      ) : null}
       {flow.discovery.status === 'error' && flow.discovery.error ? (
         <div role="alert" className="mt-3 flex shrink-0 items-start justify-between gap-3 border-t pt-3 text-sm text-destructive">
           <span className="min-w-0 break-words">{formatAppError(flow.discovery.error, t)}</span>
@@ -320,7 +323,15 @@ function LibrarySkillSelectionStep({ flow }: { flow: LibraryAddFlow }) {
 function LibraryAddReviewStep({ flow, environment }: { flow: LibraryAddFlow; environment: EnvironmentRef }) {
   const { t } = useTranslation();
   const preview = flow.prepared?.preview;
-  const unverifiedCount = preview?.membership.impacts.reduce(
+  if (!preview) {
+    return (
+      <div role="alert" className="flex h-full flex-col items-center justify-center gap-2 text-sm">
+        {flow.flowIssue && <p>{t(`libraries.addFlow.error.${flow.flowIssue}`)}</p>}
+        {flow.flowError && <p className="text-destructive">{formatAppError(flow.flowError, t)}</p>}
+      </div>
+    );
+  }
+  const unverifiedCount = preview.membership.impacts.reduce(
     (count, impact) => count + impact.skills.filter((skill) => skill.kind === 'unverified').length,
     0,
   ) ?? 0;
@@ -493,7 +504,7 @@ function LibraryAddResultStep({ flow }: { flow: LibraryAddFlow }) {
 
 function LibraryAddFooter({ flow }: { flow: LibraryAddFlow }) {
   const { t } = useTranslation();
-  const canBack = flow.phase === 'selection' || flow.phase === 'review';
+  const canBack = flow.phase === 'selection' || (flow.phase === 'review' && flow.flowIssue !== 'unconfirmed');
   const locked = flow.phase === 'preparing' || flow.phase === 'executing';
   const hasRetry = flow.phase === 'result' && flow.prepared !== null;
   const completed = flow.phase === 'result' && !hasRetry
@@ -521,13 +532,18 @@ function LibraryAddFooter({ flow }: { flow: LibraryAddFlow }) {
           {t('libraries.addFlow.selection.review')}
         </Button>
       ) : null}
-      {flow.phase === 'review' ? (
+      {flow.phase === 'review' && flow.prepared?.status === 'retry' ? (
+        <Button type="button" onClick={() => void flow.retryFailed()}>
+          {t('libraries.addFlow.review.refresh')}
+        </Button>
+      ) : null}
+      {flow.phase === 'review' && flow.prepared?.preview ? (
         <Button
           type="button"
           className="min-w-28"
           onClick={() => void flow.executePrepared()}
           disabled={Boolean(
-            flow.prepared?.preview.redirectedDownloadHost
+            flow.prepared.preview.redirectedDownloadHost
             && !flow.redirectAcknowledged
           )}
         >

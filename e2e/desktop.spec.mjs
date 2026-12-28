@@ -1037,4 +1037,50 @@ describe('Skill Deck desktop', () => {
     assert.match(await readFile(path.join(project, '.kilocode', 'skills', 'legacy-review', 'SKILL.md'), 'utf8'), /# legacy-review/);
   });
 
+  it('confirms a new library member through the desktop dialog', async () => {
+    const environment = { kind: 'native' };
+    const source = path.join(process.env.SKILL_DECK_E2E_HOME, 'fixtures', 'code-review');
+    await mkdir(source, { recursive: true });
+    await writeFile(path.join(source, 'SKILL.md'), '---\nname: code-review\ndescription: Dialog test.\n---\n# Code review\n');
+    const catalog = await invoke('create_skill_library', { environment, name: 'Dialog test' });
+    const libraryId = catalog.libraries.find(library => library.name === 'Dialog test').id;
+    await browser.refresh();
+    await $('header nav a[href="/libraries"]').waitForDisplayed();
+    await viewport(1280, 800);
+    await $('header nav a[href="/libraries"]').click();
+    await $('#library-context-navigation').$('button*=Dialog test').click();
+    const add = $('.library-header-actions button[aria-label="Add Skill"], .library-header-actions button[aria-label="添加 Skill"]');
+    await add.waitForClickable();
+    const zh = (await add.getAttribute('aria-label')) === '添加 Skill';
+    await add.click();
+    const input = $('input[name="library-add-source"]');
+    await input.waitForDisplayed();
+    await input.setValue(source);
+    const dialog = $('.library-add-dialog');
+    await dialog.$(zh ? 'button=读取来源' : 'button=Read Source').click();
+    const candidate = dialog.$('[role="checkbox"][aria-label="code-review"]');
+    await candidate.waitForDisplayed();
+    if (await candidate.getAttribute('aria-checked') !== 'true') await candidate.click();
+    await dialog.$(zh ? 'button=下一步' : 'button=Next').click();
+    const confirm = dialog.$(zh ? 'button=确认添加' : 'button=Confirm Add');
+    await confirm.waitForDisplayed();
+    for (const [width, height] of [[1000, 760], [800, 600], [720, 520]]) {
+      await viewport(width, height);
+      assert.ok(await browser.execute(button => {
+        const bounds = button.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.left >= 0 && bounds.bottom <= innerHeight && bounds.right <= innerWidth;
+      }, await confirm.getElement()));
+      assert.ok(await browser.execute(() => {
+        const dialog = document.querySelector('.library-add-dialog');
+        return dialog.scrollWidth <= dialog.clientWidth && dialog.scrollHeight <= dialog.clientHeight;
+      }));
+      await browser.saveScreenshot(path.join(process.env.SKILL_DECK_E2E_OUTPUT, `library-add-review-${width}.png`));
+    }
+    await confirm.click();
+    const done = dialog.$(zh ? 'button=完成' : 'button=Done');
+    await done.waitForDisplayed();
+    await done.click();
+    const detail = await invoke('get_skill_library', { environment, libraryId });
+    assert.equal(detail.skills.filter(skill => skill.name === 'code-review').length, 1);
+  });
 });

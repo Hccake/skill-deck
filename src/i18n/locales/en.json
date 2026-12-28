@@ -118,9 +118,11 @@
       "executing": "Adding Skills…",
       "error": {
         "writeBlocked": "Another write is in progress. Try again after it finishes.",
+        "unconfirmed": "The write could not be confirmed. Close this dialog and check the original library and recovery records.",
         "previewMissing": "The prepared additions expired. Go back and choose the Skills again."
       },
       "review": {
+        "refresh": "Refresh preview",
         "summary": "To add · {{count}} Skills",
         "syncCount": "Sync {{count}} locations",
         "confirm": "Confirm Add",

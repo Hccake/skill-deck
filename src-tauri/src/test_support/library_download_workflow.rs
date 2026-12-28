@@ -46,7 +46,7 @@ async fn library_download_add_check_and_update_keep_existing_links_and_member_id
 ) -> Result<(), AppError> {
     for archive in [false, true] {
         for redirected in [false, true] {
-            verify_library_download(archive, redirected, false).await?;
+            verify_library_download(archive, redirected, ImportCase::Standard).await?;
         }
     }
     Ok(())
@@ -56,16 +56,28 @@ async fn library_download_add_check_and_update_keep_existing_links_and_member_id
 async fn library_download_one_time_import_requires_consent_and_stores_only_origin(
 ) -> Result<(), AppError> {
     for redirected in [false, true] {
-        verify_library_download(false, redirected, true).await?;
+        verify_library_download(false, redirected, ImportCase::OneTime).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn library_add_keeps_independent_members_when_one_target_changes() -> Result<(), AppError> {
+    verify_library_download(true, false, ImportCase::TargetConflict).await
+}
+
+enum ImportCase {
+    Standard,
+    OneTime,
+    TargetConflict,
 }
 
 async fn verify_library_download(
     archive: bool,
     redirected: bool,
-    one_time: bool,
+    case: ImportCase,
 ) -> Result<(), AppError> {
+    let one_time = matches!(case, ImportCase::OneTime);
     let temp = tempfile::tempdir()?;
     let runtime = Arc::new(WslRuntime::default());
     let repository = Arc::new(RuntimeSkillLibraryRepository::new(
@@ -204,6 +216,40 @@ async fn verify_library_download(
         membership: preview.membership,
         acknowledge_redirect: false,
     };
+    if matches!(case, ImportCase::TargetConflict) {
+        let helper = std::path::Path::new(
+            &preview
+                .skills
+                .iter()
+                .find(|entry| entry.skill_name == "helper")
+                .unwrap()
+                .target_path,
+        );
+        std::fs::create_dir_all(helper)?;
+        std::fs::write(helper.join("notes.txt"), b"edited")?;
+        let added = membership
+            .execute_add_skills(execution, CancellationSignal::default())
+            .await?;
+        let status = |name: &str| {
+            &added
+                .results
+                .iter()
+                .find(|entry| entry.skill_name == name)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status("demo"), &LibraryAddSkillStatus::Succeeded);
+        assert_eq!(status("helper"), &LibraryAddSkillStatus::Failed);
+        assert_eq!(std::fs::read(helper.join("notes.txt"))?, b"edited");
+        assert!(home.join(".agents/skills/demo/SKILL.md").is_file());
+        assert_eq!(
+            repository.load(&environment).await?.libraries[0]
+                .skills
+                .len(),
+            1
+        );
+        return Ok(());
+    }
     if redirected {
         assert!(matches!(
             membership

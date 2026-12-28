@@ -91,7 +91,7 @@ impl NativeMember {
         let preview = self.preview().await?;
         let response = self
             .module
-            .execute_add_skills(
+            .commit_test_members(
                 &self.manager,
                 &self.targets,
                 ExecuteAddLibrarySkillsRequest {
@@ -367,7 +367,7 @@ async fn reactivation_cannot_claim_a_replacement_retirement() -> Result<(), AppE
     member.repository.save(&env, &catalog).await?;
     let response = member
         .module
-        .execute_add_skills(
+        .commit_test_members(
             &member.manager,
             &member.targets,
             ExecuteAddLibrarySkillsRequest {

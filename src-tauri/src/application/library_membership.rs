@@ -509,21 +509,38 @@ impl LibraryMembershipModule {
             request.request.environment.clone(),
             request.request.library_id.as_str().to_string(),
         )?;
-        let current = self.preview_add_skills(request.request.clone()).await?;
-        if current.token != request.expected_token
-            || current.membership.token != request.membership.token
-        {
+        // 只重建一次待写入内容。应用范围和影响必须与确认时一致，目录冲突逐项处理。
+        let (built, projected) = self
+            .libraries
+            .prepare_add_confirmation(self.payloads.as_ref(), self.targets.as_ref(), &request)
+            .await?;
+        let membership = self
+            .reconciliation
+            .preview(
+                request.request.environment.clone(),
+                request.request.library_id.clone(),
+            )
+            .await?;
+        let preview = self
+            .preview_impacts(
+                membership,
+                projected,
+                request
+                    .request
+                    .skills
+                    .iter()
+                    .map(|item| item.skill_name.clone())
+                    .collect(),
+                false,
+            )
+            .await?;
+        if preview != request.membership {
             return Err(AppError::StaleContext);
         }
-        let preview = current.membership.clone();
-        let request = ExecuteAddLibrarySkillsRequest {
-            membership: current.membership,
-            ..request
-        };
-        let commit = self.libraries.execute_add_skills(
-            self.payloads.as_ref(),
+        let commit = self.libraries.commit_prepared_add(
             self.targets.as_ref(),
-            request,
+            built,
+            &request.expected_token,
         );
         let execution = self
             .reconciliation

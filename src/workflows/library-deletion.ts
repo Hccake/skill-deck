@@ -68,7 +68,7 @@ export async function confirmLibraryDeletion(
     return { status: 'failed', request, error: result.error };
   }
   if (result.status === 'notRun') {
-    return { status: 'notRun', request, reason: result.reason };
+    return { status: 'notRun', request, reason: 'writeBlocked' };
   }
   return { status: 'deleted', request, snapshot: result.snapshot };
 }

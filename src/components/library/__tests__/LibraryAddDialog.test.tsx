@@ -4,11 +4,16 @@ import '@/test-utils';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createLibraryWorkspace, type LibraryWorkspaceInput } from '@/lib/libraries/workspace';
 import { LibraryAddDialog } from '../LibraryAddDialog';
 import type { FetchResult } from '@/bindings';
 
 const api = vi.hoisted(() => ({
   discoverSkillSource: vi.fn(),
+  previewAddLibrarySkills: vi.fn(),
+  acquireSelectedPayloads: vi.fn(),
+  addSkillsToLibrary: vi.fn(),
+  listSkillLibraries: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -17,7 +22,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 vi.mock('@/hooks/useTauriApi', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/hooks/useTauriApi')>(),
-  discoverSkillSource: api.discoverSkillSource,
+  ...api,
 }));
 
 vi.mock('@/components/skills/skill-search/SkillSearch', () => ({
@@ -34,6 +39,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const environment = { kind: 'native' } as const;
+const previewId = { libraryId: 'lib-1', operation: 1, revision: 1 };
 const target = {
   environment,
   environmentName: 'Windows',
@@ -253,7 +259,8 @@ describe('LibraryAddDialog', () => {
       .mockResolvedValueOnce({
         status: 'succeeded',
         snapshot: {
-          pendingAdd: {
+          add: {
+            status: 'ready', id: previewId,
             request: { environment, libraryId: 'lib-1', discoverySession: discovery.discoverySession, skills: [] },
             preview: {
               token: {
@@ -267,15 +274,13 @@ describe('LibraryAddDialog', () => {
               membership: membershipPreview,
             },
           },
-          retryAdd: null,
           lastAddResults: [],
         },
       })
       .mockResolvedValueOnce({
         status: 'succeeded',
         snapshot: {
-          pendingAdd: null,
-          retryAdd: null,
+          add: null,
           lastAddResults: [{ skillName: 'ui-review', status: 'succeeded', error: null }],
           membershipOutcomes: {},
         },
@@ -313,7 +318,7 @@ describe('LibraryAddDialog', () => {
 
     await user.click(screen.getByRole('button', { name: 'libraries.addFlow.review.confirm' }));
     await waitFor(() => expect(execute).toHaveBeenNthCalledWith(2, {
-      kind: 'confirmAddSkills',
+      kind: 'confirmAddSkills', id: previewId,
       acknowledgeRedirect: false,
     }));
     expect(await screen.findByText('libraries.addFlow.result.succeeded:{"count":1}')).toBeTruthy();
@@ -326,7 +331,7 @@ describe('LibraryAddDialog', () => {
     const user = userEvent.setup();
     const rawPath = '\\\\?\\C:\\Users\\cheng\\libraries\\ui-review';
     const execute = vi.fn().mockResolvedValue({ status: 'succeeded', snapshot: {
-      pendingAdd: { request: {}, preview: {
+      add: { status: 'ready', id: previewId, request: {}, preview: {
         token: {},
         skills: [{ skillName: 'ui-review', targetPath: rawPath }],
         redirectedDownloadHost: null,
@@ -371,19 +376,19 @@ describe('LibraryAddDialog', () => {
     const execute = vi.fn()
       .mockResolvedValueOnce({
         status: 'succeeded',
-        snapshot: { pendingAdd: { request: {}, preview }, retryAdd: null, lastAddResults: [] },
+        snapshot: { add: { status: 'ready', id: previewId, request: {}, preview }, lastAddResults: [] },
       })
       .mockResolvedValueOnce({
         status: 'succeeded',
         snapshot: {
-          pendingAdd: {
+          add: {
+            status: 'ready', id: previewId,
             request: {},
             preview: {
               ...preview,
               skills: [preview.skills[1]],
             },
           },
-          retryAdd: null,
           lastAddResults: [
             { skillName: 'api-design', status: 'succeeded', error: null },
             { skillName: 'ui-review', status: 'failed', error: { kind: 'staleTarget' } },
@@ -394,9 +399,8 @@ describe('LibraryAddDialog', () => {
       .mockResolvedValueOnce({
         status: 'succeeded',
         snapshot: {
-          pendingAdd: null,
-          retryAdd: null,
-          lastAddResults: [{ skillName: 'ui-review', status: 'succeeded', error: null }],
+          add: null,
+          lastAddResults: [{ skillName: 'api-design', status: 'succeeded', error: null }, { skillName: 'ui-review', status: 'succeeded', error: null }],
           membershipOutcomes: {},
         },
       });
@@ -425,6 +429,7 @@ describe('LibraryAddDialog', () => {
     expect(within(resultFooter).getByRole('button', { name: 'common.close' })).toBeTruthy();
     expect(within(resultFooter).queryByRole('button', { name: 'common.cancel' })).toBeNull();
     await user.click(screen.getByRole('button', { name: 'libraries.addFlow.result.retry' }));
+    await user.click(await screen.findByRole('button', { name: 'libraries.addFlow.review.confirm' }));
 
     expect(await screen.findByText('libraries.addFlow.result.succeeded:{"count":2}')).toBeTruthy();
     expect(screen.getAllByText('libraries.addResult.succeeded')).toHaveLength(2);
@@ -436,10 +441,10 @@ describe('LibraryAddDialog', () => {
       skills: discovery.skills.map(skill => ({ skillName: skill.name, targetPath: skill.relativePath })),
       membership: membershipPreview, redirectedDownloadHost: null,
     };
-    const reviewed = { status: 'succeeded', snapshot: { pendingAdd: { preview } } };
+    const reviewed = { status: 'succeeded', snapshot: { add: { status: 'ready', id: previewId, preview } } };
     const execute = vi.fn().mockResolvedValueOnce(reviewed).mockResolvedValueOnce({
       status: 'succeeded', snapshot: {
-        pendingAdd: null, retryAdd: { error: { kind: 'staleTarget' } },
+        add: { status: 'retry', id: previewId, error: { kind: 'staleTarget' } },
         lastAddResults: [
           { skillName: 'api-design', status: 'succeeded' },
           { skillName: 'ui-review', status: 'failed', error: { kind: 'staleTarget' } },
@@ -447,7 +452,7 @@ describe('LibraryAddDialog', () => {
         membershipOutcomes: {},
       },
     }).mockResolvedValueOnce({ status: 'succeeded', snapshot: {
-      pendingAdd: { preview: { ...preview, skills: [preview.skills[1]] } },
+      add: { status: 'ready', id: previewId, preview: { ...preview, skills: [preview.skills[1]] } },
     } }).mockResolvedValue({ status: 'notRun' });
     render(<LibraryAddDialog open target={target} existingSkillNames={new Set()} execute={execute} onClose={vi.fn()} />);
     const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
@@ -470,7 +475,8 @@ describe('LibraryAddDialog', () => {
     const execute = vi.fn().mockResolvedValueOnce({
       status: 'succeeded',
       snapshot: {
-        pendingAdd: {
+        add: {
+          status: 'ready', id: previewId,
           request: {},
           preview: {
             token: {
@@ -484,14 +490,12 @@ describe('LibraryAddDialog', () => {
             membership: membershipPreview,
           },
         },
-        retryAdd: null,
         lastAddResults: [],
       },
     }).mockResolvedValueOnce({
       status: 'succeeded',
       snapshot: {
-        pendingAdd: null,
-        retryAdd: null,
+        add: null,
         lastAddResults: [{ skillName: 'ui-review', status: 'succeeded', error: null }],
         membershipOutcomes: {},
       },
@@ -521,9 +525,74 @@ describe('LibraryAddDialog', () => {
     await user.click(confirm);
 
     await waitFor(() => expect(execute).toHaveBeenLastCalledWith({
-      kind: 'confirmAddSkills',
+      kind: 'confirmAddSkills', id: previewId,
       acknowledgeRedirect: true,
     }));
+  });
+
+  it('requires a fresh confirmation after a stale preview and failed refresh', async () => {
+    const user = userEvent.setup();
+    const preview = {
+      token: {
+        generation: 'preview-1',
+        contextRevision: 'context-1',
+        skillRevisions: [],
+        redirectedDownloadHost: null,
+      },
+      skills: [{ skillName: 'ui-review', targetPath: '/libraries/lib-1/skills/ui-review' }],
+      redirectedDownloadHost: null,
+      membership: membershipPreview,
+    };
+    const workspace = createLibraryWorkspace();
+    const execute = (command: LibraryWorkspaceInput) => workspace.execute({ ...command, environment });
+    api.acquireSelectedPayloads.mockResolvedValue([{
+      sessionId: 'session-1',
+      skillPath: discovery.skills[1].relativePath,
+      environment,
+      payloadId: 'payload-ui',
+      manifestHash: 'manifest-ui',
+      sourceFingerprint: 'source-1',
+      expiresAtEpochMs: 10_000,
+    }]);
+    api.previewAddLibrarySkills.mockResolvedValueOnce(preview)
+      .mockRejectedValue({ kind: 'io', data: { message: 'refresh unavailable' } });
+    api.listSkillLibraries.mockResolvedValue({ environment, libraries: [target] });
+    api.addSkillsToLibrary.mockRejectedValue({ kind: 'staleContext' });
+    render(
+      <LibraryAddDialog
+        open
+        target={target}
+        existingSkillNames={new Set(['api-design'])}
+        execute={execute}
+        onClose={vi.fn()}
+      />,
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: 'libraries.addFlow.source.label' }),
+      'https://example.com/repo',
+    );
+    await user.click(screen.getByRole('button', { name: 'libraries.addFlow.source.read' }));
+    await user.click(await screen.findByRole('checkbox', { name: /ui-review/ }));
+    await user.click(screen.getByRole('button', { name: 'libraries.addFlow.selection.review' }));
+    await user.click(await screen.findByRole('button', { name: 'libraries.addFlow.review.confirm' }));
+
+    await waitFor(() => expect(api.previewAddLibrarySkills).toHaveBeenCalledTimes(2));
+    const confirm = screen.queryByRole('button', { name: 'libraries.addFlow.review.confirm' });
+    expect(confirm).toBeNull();
+    expect(api.addSkillsToLibrary.mock.calls.map(([args]) => args.expectedToken.generation))
+      .toEqual(['preview-1']);
+    expect(workspace.getSnapshot(environment).add?.status).toBe('retry');
+    api.previewAddLibrarySkills.mockResolvedValueOnce({ ...preview, token: { ...preview.token, generation: 'preview-2' } });
+    await user.click(await screen.findByRole('button', { name: 'libraries.addFlow.review.refresh' }));
+    expect(api.addSkillsToLibrary).toHaveBeenCalledOnce();
+    api.addSkillsToLibrary.mockResolvedValueOnce({
+      results: [{ skillName: 'ui-review', status: 'succeeded', error: null }],
+      membership: { scopes: [], cleanup: [], snapshotError: null },
+      library: null,
+    });
+    await user.click(await screen.findByRole('button', { name: 'libraries.addFlow.review.confirm' }));
+    expect(api.addSkillsToLibrary.mock.calls.map(([args]) => args.expectedToken.generation))
+      .toEqual(['preview-1', 'preview-2']);
   });
 
   it('refreshes a stale preview in the same Review step', async () => {
@@ -542,25 +611,25 @@ describe('LibraryAddDialog', () => {
     const execute = vi.fn()
       .mockResolvedValueOnce({
         status: 'succeeded',
-        snapshot: { pendingAdd: { request: {}, preview }, retryAdd: null, lastAddResults: [] },
+        snapshot: { add: { status: 'ready', id: previewId, request: {}, preview }, lastAddResults: [] },
       })
       .mockResolvedValueOnce({
         status: 'failed',
         error: { kind: 'staleContext' },
         failureSource: 'command',
-        snapshot: { pendingAdd: { request: {}, preview } },
+        snapshot: { add: { status: 'retry', id: previewId, request: {}, error: { kind: 'staleContext' } } },
       })
       .mockResolvedValueOnce({
         status: 'succeeded',
         snapshot: {
-          pendingAdd: {
+          add: {
+            status: 'ready', id: previewId,
             request: {},
             preview: {
               ...preview,
               token: { ...preview.token, generation: 'preview-2' },
             },
           },
-          retryAdd: null,
           lastAddResults: [],
         },
       });
@@ -582,7 +651,7 @@ describe('LibraryAddDialog', () => {
     await user.click(screen.getByRole('button', { name: 'libraries.addFlow.selection.review' }));
     await user.click(await screen.findByRole('button', { name: 'libraries.addFlow.review.confirm' }));
 
-    await waitFor(() => expect(execute).toHaveBeenLastCalledWith({ kind: 'retryAddPreview' }));
+    await waitFor(() => expect(execute).toHaveBeenLastCalledWith({ kind: 'retryAddPreview', id: previewId }));
     expect(screen.getByRole('button', { name: 'libraries.addFlow.review.confirm' })).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });

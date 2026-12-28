@@ -118,9 +118,11 @@
       "executing": "正在添加 Skill…",
       "error": {
         "writeBlocked": "当前有其他写操作正在进行，请稍后重试。",
+        "unconfirmed": "暂时无法确认写入结果。请关闭弹窗，核对原库的成员和恢复记录。",
         "previewMissing": "添加内容已失效，请返回重新选择。"
       },
       "review": {
+        "refresh": "重新预览",
         "summary": "待添加 · {{count}} 个 Skill",
         "syncCount": "同步 {{count}} 个位置",
         "confirm": "确认添加",
