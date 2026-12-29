@@ -12,8 +12,15 @@ const config = mergeConfig(base, {
         return code.replace('createInitialState(wizardParams)', 'window.__downloadFixture.wizardState')
           .replace('<div className="flex-shrink-0 h-[72px] border-t', '<div data-e2e-wizard-footer className="flex-shrink-0 h-[72px] border-t');
       }
-      if (process.env.SKILL_DECK_E2E_SPEC === 'translation' && id.replaceAll('\\', '/').endsWith('/src/lib/discover/api.ts')) {
-        return { code: readFileSync(new URL('./fixtures/translation-discovery.mjs', import.meta.url), 'utf8'), map: null };
+      if (id.replaceAll('\\', '/').endsWith('/src/lib/discover/api.ts')) {
+        if (process.env.SKILL_DECK_E2E_SPEC === 'translation') {
+          return { code: readFileSync(new URL('./fixtures/translation-discovery.mjs', import.meta.url), 'utf8'), map: null };
+        }
+        if (!process.env.SKILL_DECK_E2E_SPEC) {
+          const transport = '@/hooks/useTauriApi';
+          if (!code.includes(transport)) throw new Error('Discover transport import not found');
+          return code.replace(transport, '/e2e/fixtures/discover-transport.mjs');
+        }
       }
       return null;
     },

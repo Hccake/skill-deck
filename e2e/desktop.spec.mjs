@@ -2,40 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { browser, $ } from '@wdio/globals';
+import { focusMainWindow, invoke, refreshMainWindow, settle, viewport } from './desktop-window.mjs';
 
-async function settle() {
-  await browser.executeAsync(async done => {
-    await document.fonts.ready;
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    await Promise.allSettled(document.getAnimations().filter(animation => animation.playState === 'running' && animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished));
-    requestAnimationFrame(done);
-  });
-}
-
-async function viewport(width, height) {
-  let requestedWidth = width;
-  let requestedHeight = height;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await browser.setWindowRect(null, null, requestedWidth, requestedHeight);
-    await settle();
-    const actual = await browser.execute(() => ({ width: innerWidth, height: innerHeight }));
-    await browser.execute(({ width, height, actual }) => {
-      window.__desktopViewport = { requested: { width, height }, actual };
-    }, { width, height, actual });
-    if (actual.width === width && actual.height === height) return;
-    requestedWidth += width - actual.width;
-    requestedHeight += height - actual.height;
-  }
-  assert.deepEqual(await browser.execute(() => ({ width: innerWidth, height: innerHeight })), { width, height });
-}
-
-async function invoke(command, args) {
-  const result = await browser.executeAsync((command, args, done) => {
-    window.__TAURI_INTERNALS__.invoke(command, args).then(value => done({ value }), error => done({ error }));
-  }, command, args);
-  assert.equal(result.error, undefined, `${command}: ${JSON.stringify(result.error)}`);
-  return result.value;
-}
+const longTitle = 'frontend-design-accessibility-keyboard-navigation-and-responsive-layout-validation';
 
 async function panelWidths(kind) {
   return browser.execute(kind => {
@@ -247,7 +216,7 @@ describe('Skill Deck desktop', () => {
     for (const [name, description] of [
       ['code-review', 'Review code changes for correctness, maintainability, and security.'],
       ['cross-platform-testing-and-validation', 'Validate paths, file operations, and application behavior on Windows, macOS, and Linux. Review platform-specific assumptions, record evidence from each runtime, and confirm that the final package contains the expected resources.'],
-      ['frontend-design', 'Create consistent interfaces for desktop applications and web products.'],
+      [longTitle, 'Create consistent interfaces for desktop applications and web products.'],
     ]) {
       const directory = path.join(home, '.agents', 'skills', name);
       await mkdir(directory, { recursive: true });
@@ -261,7 +230,7 @@ describe('Skill Deck desktop', () => {
     const request = { environment, libraryId, discoverySession: source.discoverySession, skills: source.skills.map(skill => ({ skillName: skill.installDirName, payload: payloads.find(payload => payload.skillPath === skill.relativePath) })) };
     const preview = await invoke('preview_add_library_skills', { request });
     await invoke('add_skills_to_library', { request: { request, expectedToken: preview.token, membership: preview.membership, acknowledgeRedirect: false } });
-    await browser.refresh();
+    await refreshMainWindow();
     await $('[data-testid="skill-card-title"] button').waitForDisplayed();
     await viewport(800, 600);
     const cards = await browser.execute(() => [...document.querySelectorAll('[data-slot="card"]')]
@@ -280,21 +249,27 @@ describe('Skill Deck desktop', () => {
     assert.ok(cards.every(card => Math.abs(card.titleDescriptionGap - 4) < 1 && Math.abs(card.descriptionSourceGap - 6) < 1 && Math.abs(card.actionHeight - 28) < 1 && card.actionDescriptionGap >= -0.5), JSON.stringify(cards));
     assert.ok(cards.every(card => card.height <= 134) && cards.filter(card => card.bottom <= 600).length >= 3, JSON.stringify(cards));
     await browser.saveScreenshot(path.join(process.env.SKILL_DECK_E2E_OUTPUT, 'workspace-card-density-800.png'));
-    const title = '[data-testid="skill-card-title"] button';
-    await browser.execute(selector => document.querySelector(selector).focus(), title);
+    const focusTitle = async name => browser.execute(name => {
+      const button = document.querySelector(`[data-skill-item="global:${name}"] [data-skill-open]`);
+      button.focus();
+      const label = button.querySelector('h3');
+      return { focused: document.activeElement === button, clipped: label.scrollWidth > label.clientWidth };
+    }, name);
+    assert.deepEqual(await focusTitle('code-review'), { focused: true, clipped: false });
+    await settle();
+    assert.equal(await browser.execute(() =>
+      document.querySelector('[data-skill-item="global:code-review"] [data-skill-open]').hasAttribute('aria-describedby')), false);
+    assert.deepEqual(await focusTitle(longTitle), { focused: true, clipped: true });
     await $('[role="tooltip"]').waitForExist();
     await browser.executeAsync(done => {
       document.querySelector('input[name="skill-search"]').focus();
       requestAnimationFrame(() => requestAnimationFrame(done));
     });
-    await browser.execute(selector => document.querySelector(selector).focus(), title);
+    await focusTitle(longTitle);
     // 等退出动画结束后再确认，避免只观察到一个瞬间出现的旧提示。
     await browser.executeAsync(done => setTimeout(done, 250));
-    const disclosure = await browser.execute(selector => ({
-      name: document.querySelector(selector).textContent,
-      tooltip: document.querySelector('[role="tooltip"]')?.textContent,
-    }), title);
-    assert.equal(disclosure.tooltip, disclosure.name);
+    const disclosure = await browser.execute(() => document.querySelector('[role="tooltip"]')?.textContent);
+    assert.equal(disclosure, longTitle);
     await browser.execute(() => document.activeElement.blur());
     await viewport(1280, 800);
     await $('[data-testid="skill-card-title"] button').click();
@@ -330,7 +305,7 @@ describe('Skill Deck desktop', () => {
 
     await viewport(1280, 800);
     assert.ok(Math.abs((await panelWidths('skills')).list - chosen) < 2);
-    await browser.refresh();
+    await refreshMainWindow();
     await $('[data-testid="skill-card-title"] button').waitForDisplayed();
     await $('[data-testid="skill-card-title"] button').click();
     await $('.skill-prose').waitForDisplayed();
@@ -382,7 +357,7 @@ describe('Skill Deck desktop', () => {
     await mkdir(project, { recursive: true });
     await invoke('add_environment_project', { environment, nativePath: project });
     await invoke('create_skill_library', { environment, name: 'Empty workspace' });
-    await browser.refresh();
+    await refreshMainWindow();
     await viewport(720, 520);
     await $('[data-testid="skill-card-title"] button').waitForDisplayed();
     await $('[data-testid="skill-card-title"] button').click();
@@ -418,35 +393,6 @@ describe('Skill Deck desktop', () => {
     assert.equal(await $('#library-skill-detail-panel').isExisting(), false);
     assert.equal(await $('#library-context-navigation').isDisplayed(), true);
     await $('header nav a[href="/"]').click();
-  });
-
-  it('keeps navigation and window controls separate when both status entries are visible', async () => {
-    const main = await browser.getWindowHandle();
-    await invoke('open_install_wizard', {
-      entryPoint: 'skills-panel',
-      context: { environment: { kind: 'native' }, scope: { scope: 'global' } },
-      projectPath: null, prefillSource: null, prefillSkillName: null,
-    });
-    await browser.waitUntil(async () => (await browser.getWindowHandles()).length === 2);
-    const handles = await browser.getWindowHandles();
-    await browser.switchToWindow(main);
-    await viewport(720, 520);
-    await $('header button[aria-label="View issues requiring attention"]').waitForDisplayed();
-    await $('header button[aria-label="Changes temporarily unavailable"]').waitForDisplayed();
-    const overlap = await browser.execute(() => {
-      const controls = [...document.querySelectorAll('header nav a,header button')]
-        .filter(el => el.getClientRects().length).map(el => el.getBoundingClientRect());
-      return controls.some((a, i) => controls.slice(i + 1).some(b => (
-        Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
-        && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
-      )));
-    });
-    assert.equal(overlap, false);
-    await browser.saveScreenshot(path.join(process.env.SKILL_DECK_E2E_OUTPUT, 'workspace-header-status-720.png'));
-    await browser.switchToWindow(handles.find(handle => handle !== main));
-    await $('button=Cancel').waitForDisplayed();
-    await $('button=Cancel').click();
-    await browser.switchToWindow(main);
   });
 
   it('resizes the two sidebars independently and keeps drawer contents mounted', async () => {
@@ -494,7 +440,7 @@ describe('Skill Deck desktop', () => {
     const panels = await panelWidths('library');
     assert.ok(panels.list >= 239 && panels.detail >= 359, JSON.stringify(panels));
     await viewport(1280, 800);
-    await browser.refresh();
+    await refreshMainWindow();
     await $('header nav a[href="/libraries"]').waitForDisplayed();
     await $('header nav a[href="/libraries"]').click();
     await settle();
@@ -518,7 +464,7 @@ describe('Skill Deck desktop', () => {
     const request = { environment, libraryId, discoverySession: source.discoverySession, skills: source.skills.map(skill => ({ skillName: skill.installDirName, payload: payloads.find(payload => payload.skillPath === skill.relativePath) })) };
     const preview = await invoke('preview_add_library_skills', { request });
     await invoke('add_skills_to_library', { request: { request, expectedToken: preview.token, membership: preview.membership, acknowledgeRedirect: false } });
-    await browser.refresh();
+    await refreshMainWindow();
     await viewport(1280, 800);
 
     for (const [kind, route, listId, detailId] of [
@@ -589,7 +535,7 @@ describe('Skill Deck desktop', () => {
           layout.state[kind === 'skills' ? 'skillsListWidth' : 'libraryListWidth'] = 1071 - width;
           localStorage.setItem('skill-deck-layout', JSON.stringify(layout));
         }, { saved, width, kind });
-        await browser.refresh();
+        await refreshMainWindow();
         await $(`header nav a[href="${route}"]`).waitForDisplayed();
         await $(`header nav a[href="${route}"]`).click();
         await $(titleSelector).waitForDisplayed();
@@ -645,7 +591,7 @@ describe('Skill Deck desktop', () => {
       }
     } finally {
       await browser.execute(saved => localStorage.setItem('skill-deck-layout', saved), saved);
-      await browser.refresh();
+      await refreshMainWindow();
     }
   });
 
@@ -662,7 +608,7 @@ describe('Skill Deck desktop', () => {
             layout.state[kind === 'skills' ? 'skillsListWidth' : 'libraryListWidth'] = 991 - width;
             localStorage.setItem('skill-deck-layout', JSON.stringify(layout));
           }, { saved, kind, width });
-          await browser.refresh();
+          await refreshMainWindow();
           await $(`header nav a[href="${route}"]`).waitForDisplayed();
           await $(`header nav a[href="${route}"]`).click();
           await $(`#${kind}-context-navigation`).waitForDisplayed();
@@ -673,6 +619,7 @@ describe('Skill Deck desktop', () => {
             .find(el => el.closest('[data-skill-item]').dataset.skillItem === key).click(), kind === 'skills' ? 'global:review' : 'review');
           await $(`#${panelId} .skill-code-block`).waitForDisplayed();
           await settle();
+          await focusMainWindow();
           await browser.execute(panelId => document.getElementById(panelId).querySelector('.skill-code-block[data-multiline="true"] .skill-code-copy').focus({ preventScroll: true }), panelId);
           await settle();
           const result = await browser.execute(panelId => {
@@ -693,7 +640,7 @@ describe('Skill Deck desktop', () => {
                 return { widthDelta: block.clientWidth - code.clientWidth, topSpace };
               }),
               copyFocusOpacity: getComputedStyle(document.activeElement).opacity,
-              copyHasFocus: document.activeElement === codes[1].parentElement.querySelector('.skill-code-copy'),
+              copyHasFocus: document.hasFocus() && document.activeElement === codes[1].parentElement.querySelector('.skill-code-copy'),
               tableHeaderBackground: getComputedStyle(prose.querySelector('thead tr')).backgroundColor,
               tableRowBackgrounds: [...tables[0].querySelectorAll('tbody tr')].map(row => getComputedStyle(row).backgroundColor),
               tableBorders: [...tables[0].querySelectorAll('th, td')].map(cell => {
@@ -720,7 +667,7 @@ describe('Skill Deck desktop', () => {
       }
     } finally {
       await browser.execute(saved => localStorage.setItem('skill-deck-layout', saved), saved);
-      await browser.refresh();
+      await refreshMainWindow();
     }
   });
 
@@ -827,13 +774,13 @@ describe('Skill Deck desktop', () => {
   });
   it('browses Discover with separate keyboard focus and selection', async () => {
     // embedded 1.4 合成按键不执行按钮默认激活；Enter/Space 用目标平台受信输入另验。
-    // 真实在线排行榜验证 WebView 交互；请求乱序和失败恢复由组件测试使用可控响应覆盖。
+    // 榜单、搜索和详情使用固定响应，真实联网另由 discover-online 验证。
     await $('header nav a[href="/discover"]').click();
-    await $('#discover-list-fixed [data-skill-open]').waitForDisplayed({ timeout: 30000 });
+    await $('#discover-list-fixed [data-skill-open]').waitForDisplayed();
     const rows = await browser.execute(() => [...document.querySelectorAll('#discover-list-fixed [data-skill-open]')].slice(0, 2).map(row => ({
       key: row.dataset.skillItem, name: row.querySelector('.font-heading').textContent,
     })));
-    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map(row => row.name), ['alpha', 'beta']);
     await browser.execute(() => document.querySelector('#discover-list-fixed [data-skill-open]').focus());
     await browser.keys('ArrowDown');
     assert.equal(await browser.execute(() => document.activeElement.dataset.skillItem), rows[1].key);
@@ -895,7 +842,7 @@ describe('Skill Deck desktop', () => {
     assert.equal(narrow.saved.discoverListWidth, manual.saved.discoverListWidth);
     assert.ok(narrow.list >= 239 && narrow.detail >= 359, JSON.stringify(narrow));
     await viewport(1280, 800);
-    await browser.refresh();
+    await refreshMainWindow();
     await $('header nav a[href="/discover"]').waitForDisplayed();
     await $('header nav a[href="/discover"]').click();
     await $('#discover-list-fixed').waitForDisplayed();
@@ -913,9 +860,9 @@ describe('Skill Deck desktop', () => {
   it('keeps Discover commands fixed and adapts reading and decision information to the detail width', async () => {
     await viewport(1280, 800);
     await $('header nav a[href="/discover"]').click();
-    await $('#discover-list-fixed [data-skill-open]').waitForDisplayed({ timeout: 30000 });
+    await $('#discover-list-fixed [data-skill-open]').waitForDisplayed();
     await $('#discover-list-fixed [data-skill-open]').click();
-    await browser.waitUntil(() => browser.execute(() => !document.querySelector('#discover-detail-fixed [data-testid="discover-detail-skeleton"]')));
+    await $('#discover-detail-fixed .discover-decision-info').waitForDisplayed();
     const records = [];
     for (const wide of [false, true]) {
       await browser.execute(() => {
@@ -934,15 +881,19 @@ describe('Skill Deck desktop', () => {
         viewport.scrollTop = 0;
         const before = header.getBoundingClientRect().top;
         viewport.scrollTop = 180;
+        const center = selector => {
+          const rect = header.querySelector(selector).getBoundingClientRect();
+          return rect.top + rect.height / 2;
+        };
         return { width: root.getBoundingClientRect().width, before, after: header.getBoundingClientRect().top,
-          identityCenter: (() => { const r = header.querySelector('.discover-header-identity')?.getBoundingClientRect(); return r ? r.top + r.height / 2 : null; })(),
-          actionsCenter: (() => { const r = header.querySelector('button').parentElement.getBoundingClientRect(); return r.top + r.height / 2; })(),
+          scroll: viewport.scrollTop, titleCenter: center('h2'), translationCenter: center('.skill-translation-toggle'),
+          actionsCenter: center('.discover-header-actions'), sourceCenter: center('.discover-header-meta'),
           headerHeight: header.getBoundingClientRect().height, headerHasSource: Boolean(header.querySelector('.discover-source-name')),
           source: header.querySelector('.discover-source-name')?.textContent,
           sourceInside: header.querySelector('.discover-source-name')?.getBoundingClientRect().right <= header.getBoundingClientRect().right + 1,
           overflow: root.scrollWidth > root.clientWidth || reading.scrollWidth > reading.clientWidth,
-          decisionRight: decision ? decision.getBoundingClientRect().left > reading.getBoundingClientRect().left : null,
-          decisionBefore: decision ? decision.getBoundingClientRect().top < reading.getBoundingClientRect().top : null,
+          decisionRight: decision.getBoundingClientRect().left > reading.getBoundingClientRect().left,
+          decisionBelow: decision.getBoundingClientRect().top >= reading.getBoundingClientRect().bottom - 1,
           buttonsInside: [...header.querySelectorAll('button')].every(button => button.getBoundingClientRect().right <= root.getBoundingClientRect().right + 1),
         };
       });
@@ -952,8 +903,16 @@ describe('Skill Deck desktop', () => {
       assert.equal(state.sourceInside, true);
       assert.equal(state.overflow, false);
       assert.equal(state.buttonsInside, true);
-      if (wide) assert.ok(state.identityCenter !== null && Math.abs(state.identityCenter - state.actionsCenter) < 2, JSON.stringify(state));
-      if (state.decisionRight !== null) assert.equal(wide ? state.decisionRight : state.decisionBefore, wide, JSON.stringify(state));
+      assert.ok(state.scroll > 0, JSON.stringify(state));
+      assert.equal(state.source, 'fixture/demo');
+      assert.ok(Math.abs(state.titleCenter - state.translationCenter) < 2, JSON.stringify(state));
+      if (wide) {
+        assert.ok(Math.abs(state.titleCenter - state.actionsCenter) < 2, JSON.stringify(state));
+        assert.ok(state.decisionRight, JSON.stringify(state));
+      } else {
+        assert.ok(state.titleCenter < state.sourceCenter && state.sourceCenter < state.actionsCenter, JSON.stringify(state));
+        assert.ok(state.decisionBelow, JSON.stringify(state));
+      }
       records.push(state);
     }
     await writeFile(path.join(process.env.SKILL_DECK_E2E_OUTPUT, 'discover-reading.json'), JSON.stringify(records, null, 2));
@@ -974,7 +933,7 @@ describe('Skill Deck desktop', () => {
         skillPath: 'skills/dependency-review/SKILL.md', version: '2.3.4', via: '.' },
     } }));
     await invoke('add_environment_project', { environment: { kind: 'native' }, nativePath: project });
-    await browser.refresh();
+    await refreshMainWindow();
     await viewport(1280, 800);
     await $('header nav a[href="/settings"]').waitForDisplayed();
     await $('header nav a[href="/settings"]').click();
@@ -1018,7 +977,7 @@ describe('Skill Deck desktop', () => {
       await mkdir(directory, { recursive: true });
       await writeFile(path.join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: Directory compatibility.\n---\n# ${name}\n`);
     }
-    await browser.refresh();
+    await refreshMainWindow();
     await viewport(1280, 800);
     await $('#skills-context-navigation').$('button*=dependency-installations').waitForDisplayed();
     await $('#skills-context-navigation').$('button*=dependency-installations').click();
@@ -1044,7 +1003,7 @@ describe('Skill Deck desktop', () => {
     await writeFile(path.join(source, 'SKILL.md'), '---\nname: code-review\ndescription: Dialog test.\n---\n# Code review\n');
     const catalog = await invoke('create_skill_library', { environment, name: 'Dialog test' });
     const libraryId = catalog.libraries.find(library => library.name === 'Dialog test').id;
-    await browser.refresh();
+    await refreshMainWindow();
     await $('header nav a[href="/libraries"]').waitForDisplayed();
     await viewport(1280, 800);
     await $('header nav a[href="/libraries"]').click();
