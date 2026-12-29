@@ -119,7 +119,7 @@ impl RuntimeNetworkServices {
 }
 
 pub struct RuntimeServiceGraph {
-    translation: crate::application::translation::TranslationModule,
+    translation: Arc<crate::application::translation::TranslationModule>,
     config: Arc<ConfigStore>,
     wsl: Arc<WslRuntime>,
     agents: ManagedAgentRegistry,
@@ -355,9 +355,10 @@ impl RuntimeServiceGraph {
             config.clone(),
             http.clone(),
             translation_cache_root,
+            admission.clone(),
         );
         Ok(Self {
-            translation,
+            translation: Arc::new(translation),
             config,
             wsl,
             agents,
@@ -390,7 +391,7 @@ impl RuntimeServiceGraph {
         })
     }
 
-    pub(crate) fn translation(&self) -> &crate::application::translation::TranslationModule {
+    pub(crate) fn translation(&self) -> &Arc<crate::application::translation::TranslationModule> {
         &self.translation
     }
 

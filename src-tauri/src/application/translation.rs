@@ -1,3 +1,4 @@
+use crate::application::runtime_admission::RuntimeAdmissionCoordinator;
 use crate::core::app_config::ConfigStore;
 use crate::core::mutation::CancellationSignal;
 use crate::models::translation::*;
@@ -28,11 +29,16 @@ pub(crate) struct TranslationModule {
     http: HttpTransport,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     permits: tokio::sync::Semaphore,
-    saving: tokio::sync::Mutex<()>,
+    admission: Arc<RuntimeAdmissionCoordinator>,
 }
 
 impl TranslationModule {
-    pub(crate) fn new(config: Arc<ConfigStore>, http: HttpTransport, cache_root: PathBuf) -> Self {
+    pub(crate) fn new(
+        config: Arc<ConfigStore>,
+        http: HttpTransport,
+        cache_root: PathBuf,
+        admission: Arc<RuntimeAdmissionCoordinator>,
+    ) -> Self {
         let settings = config.translation_settings().ok();
         Self {
             config,
@@ -42,7 +48,7 @@ impl TranslationModule {
             http: http.for_translation(),
             sessions: Mutex::new(HashMap::new()),
             permits: tokio::sync::Semaphore::new(2),
-            saving: tokio::sync::Mutex::new(()),
+            admission,
         }
     }
     fn stored(&self) -> Result<StoredTranslationSettings, TranslationError> {
@@ -52,7 +58,15 @@ impl TranslationModule {
             .clone()
             .ok_or(TranslationError::InvalidSettings)
     }
-    pub(crate) fn settings(&self) -> Result<TranslationSettings, TranslationError> {
+
+    pub(crate) async fn settings(
+        self: &Arc<Self>,
+    ) -> Result<TranslationSettings, TranslationError> {
+        self.run_blocking(TranslationError::InvalidSettings, Self::reload_settings)
+            .await
+    }
+
+    fn reload_settings(&self) -> Result<TranslationSettings, TranslationError> {
         let mut active = self.settings.lock().expect("translation settings lock");
         self.config.reload();
         let latest = self
@@ -71,10 +85,31 @@ impl TranslationModule {
     }
 
     pub(crate) async fn save(
+        self: &Arc<Self>,
+        draft: TranslationSettingsDraft,
+    ) -> Result<TranslationSettings, TranslationError> {
+        let permit = self
+            .admission
+            .begin_mutation(
+                crate::core::mutation::MutationKind::UpdateSettings,
+                crate::environment::types::SkillLocationRef {
+                    environment: crate::environment::types::EnvironmentRef::Native,
+                    scope: crate::environment::types::SkillLocation::Global,
+                },
+            )
+            .map_err(|_| TranslationError::InvalidSettings)?;
+        self.run_blocking(TranslationError::InvalidSettings, move |module| {
+            // 即使窗口不再等待，配置发布和旧凭据清理也要持有写入许可。
+            let _permit = permit;
+            module.persist_settings(draft)
+        })
+        .await
+    }
+
+    fn persist_settings(
         &self,
         draft: TranslationSettingsDraft,
     ) -> Result<TranslationSettings, TranslationError> {
-        let _save = self.saving.lock().await;
         let old = self.stored()?;
         if old.snapshot().revision != draft.expected_revision {
             return Err(TranslationError::StaleSettings);
@@ -181,7 +216,16 @@ impl TranslationModule {
         Ok(next.snapshot())
     }
 
-    pub(crate) fn begin(&self, revision: &str) -> Result<String, TranslationError> {
+    pub(crate) async fn begin(
+        self: &Arc<Self>,
+        revision: String,
+    ) -> Result<String, TranslationError> {
+        self.run_blocking(TranslationError::CredentialUnavailable, move |module| {
+            module.begin_session(&revision)
+        })
+        .await
+    }
+    fn begin_session(&self, revision: &str) -> Result<String, TranslationError> {
         let active = self.settings.lock().expect("translation settings lock");
         let settings = active.clone().ok_or(TranslationError::InvalidSettings)?;
         if settings.snapshot().revision != revision {
@@ -191,6 +235,7 @@ impl TranslationModule {
             return Err(TranslationError::InvalidSettings);
         }
         let key = self.key(&settings)?;
+        let cache_generation = self.cache.generation();
         let mut sessions = self.sessions.lock().expect("translation sessions lock");
         sessions.retain(|_, session| {
             let live = session.touched.lock().expect("session time lock").elapsed()
@@ -210,7 +255,7 @@ impl TranslationModule {
                 settings,
                 key,
                 cancellation: CancellationSignal::default(),
-                cache_generation: self.cache.generation(),
+                cache_generation,
                 touched: Mutex::new(Instant::now()),
             }),
         );
@@ -256,17 +301,39 @@ impl TranslationModule {
             session.cancellation.cancel();
         }
     }
-    pub(crate) fn cache_info(&self) -> TranslationCacheInfo {
-        self.cache.info()
+    async fn run_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        task_error: TranslationError,
+        operation: impl FnOnce(&Self) -> Result<T, TranslationError> + Send + 'static,
+    ) -> Result<T, TranslationError> {
+        let module = Arc::clone(self);
+        tokio::task::spawn_blocking(move || operation(&module))
+            .await
+            .map_err(|_| task_error)?
     }
-    pub(crate) fn clear_cache(&self) -> Result<TranslationCacheInfo, TranslationError> {
-        let _active = self.settings.lock().expect("translation settings lock");
-        self.cancel_all();
-        self.cache.clear()
+
+    pub(crate) async fn cache_info(
+        self: &Arc<Self>,
+    ) -> Result<TranslationCacheInfo, TranslationError> {
+        self.run_blocking(TranslationError::CacheUnavailable, |module| {
+            module.cache.info()
+        })
+        .await
+    }
+
+    pub(crate) async fn clear_cache(
+        self: &Arc<Self>,
+    ) -> Result<TranslationCacheInfo, TranslationError> {
+        self.run_blocking(TranslationError::CacheUnavailable, |module| {
+            let _active = module.settings.lock().expect("translation settings lock");
+            module.cancel_all();
+            module.cache.clear()
+        })
+        .await
     }
 
     pub(crate) async fn units(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         units: Vec<TranslationUnit>,
     ) -> Result<Vec<TranslationResult>, TranslationError> {
@@ -308,19 +375,28 @@ impl TranslationModule {
         if session.cancellation.is_cancelled() {
             return Err(TranslationError::Cancelled);
         }
-        let mut results = Vec::new();
-        let mut missing = Vec::new();
-        for unit in units {
-            let key = cache_key(&session.settings, &unit);
-            if let Some(text) = self
-                .cache
-                .get(&key)
-                .filter(|s| valid_segments(s, &unit.protected_tokens))
-            {
-                results.push(TranslationResult::Translated { id: unit.id, text });
-            } else {
-                missing.push(unit);
-            }
+        let reader = Arc::clone(&session);
+        let (mut results, missing) = self
+            .run_blocking(TranslationError::CacheUnavailable, move |module| {
+                let mut results = Vec::new();
+                let mut missing = Vec::new();
+                for unit in units {
+                    let key = cache_key(&reader.settings, &unit);
+                    if let Some(text) = module
+                        .cache
+                        .get(&key)
+                        .filter(|s| valid_segments(s, &unit.protected_tokens))
+                    {
+                        results.push(TranslationResult::Translated { id: unit.id, text });
+                    } else {
+                        missing.push(unit);
+                    }
+                }
+                Ok((results, missing))
+            })
+            .await?;
+        if session.cancellation.is_cancelled() {
+            return Err(TranslationError::Cancelled);
         }
         if !missing.is_empty() {
             let translated = crate::runtime::translation::translate(
@@ -334,6 +410,7 @@ impl TranslationModule {
             if session.cancellation.is_cancelled() {
                 return Err(TranslationError::Cancelled);
             }
+            let mut writes = Vec::new();
             for (index, unit) in missing.into_iter().enumerate() {
                 match &translated {
                     Ok(texts)
@@ -342,17 +419,7 @@ impl TranslationModule {
                             .is_some_and(|text| valid_segments(text, &unit.protected_tokens)) =>
                     {
                         let text = texts[index].clone();
-                        if self
-                            .cache
-                            .put(
-                                &cache_key(&session.settings, &unit),
-                                &text,
-                                session.cache_generation,
-                            )
-                            .is_err()
-                        {
-                            log::warn!("翻译缓存写入失败，当前译文继续可用");
-                        }
+                        writes.push((cache_key(&session.settings, &unit), text.clone()));
                         results.push(TranslationResult::Translated { id: unit.id, text });
                     }
                     Ok(_) => results.push(TranslationResult::Failed {
@@ -365,15 +432,29 @@ impl TranslationModule {
                     }),
                 }
             }
+            let generation = session.cache_generation;
+            if !writes.is_empty()
+                && self
+                    .run_blocking(TranslationError::CacheUnavailable, move |module| {
+                        module.cache.put_batch(&writes, generation)
+                    })
+                    .await
+                    .is_err()
+            {
+                log::warn!("翻译缓存写入失败，当前译文继续可用");
+            }
+            if session.cancellation.is_cancelled() {
+                return Err(TranslationError::Cancelled);
+            }
         }
         Ok(results)
     }
 
-    pub(crate) async fn test(
+    fn prepare_test(
         &self,
         service: TranslationServiceRef,
         profile: Option<TranslationProfileDraft>,
-    ) -> Result<String, TranslationError> {
+    ) -> Result<(StoredTranslationSettings, Option<String>), TranslationError> {
         let mut settings = StoredTranslationSettings {
             service,
             ..Default::default()
@@ -413,6 +494,19 @@ impl TranslationModule {
                 credential_ref: None,
             });
         }
+        Ok((settings, key))
+    }
+
+    pub(crate) async fn test(
+        self: &Arc<Self>,
+        service: TranslationServiceRef,
+        profile: Option<TranslationProfileDraft>,
+    ) -> Result<String, TranslationError> {
+        let (settings, key) = self
+            .run_blocking(TranslationError::CredentialUnavailable, move |module| {
+                module.prepare_test(service, profile)
+            })
+            .await?;
         let _permit = self
             .permits
             .acquire()
@@ -503,16 +597,61 @@ mod tests {
         let http = HttpTransport::new(Arc::new(
             crate::runtime::proxy_settings::ProxySettingsStore::from_config(config.clone()),
         ));
-        TranslationModule::new(config, http, dir.join("cache"))
+        TranslationModule::new(
+            config,
+            http,
+            dir.join("cache"),
+            Arc::new(RuntimeAdmissionCoordinator::default()),
+        )
     }
+    #[tokio::test(flavor = "current_thread")]
+    async fn translation_credentials_do_not_block_the_async_runtime() {
+        struct Credentials(std::thread::ThreadId);
+        impl TranslationCredentials for Credentials {
+            fn read(&self, _: &str) -> Result<Option<String>, TranslationError> {
+                assert_ne!(self.0, std::thread::current().id());
+                Err(TranslationError::CredentialUnavailable)
+            }
+            fn write(&self, _: &str, _: &str) -> Result<(), TranslationError> {
+                assert_ne!(self.0, std::thread::current().id());
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), TranslationError> {
+                assert_ne!(self.0, std::thread::current().id());
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut module = module(dir.path());
+        module.credentials = Arc::new(Credentials(std::thread::current().id()));
+        let module = Arc::new(module);
+        let mut next = draft(module.settings().await.unwrap().revision);
+        next.service = TranslationServiceRef::OpenAiCompatible {
+            profile_id: "local".into(),
+        };
+        let saved = module.save(next).await.unwrap();
+        let mut profile = draft(saved.revision.clone()).profiles.remove(0);
+        profile.key = TranslationKeyChange::Keep;
+        assert_eq!(
+            module.test(saved.service, Some(profile)).await.unwrap_err(),
+            TranslationError::CredentialUnavailable
+        );
+        assert_eq!(
+            module.begin(saved.revision.clone()).await.unwrap_err(),
+            TranslationError::CredentialUnavailable
+        );
+        module.save(draft(saved.revision)).await.unwrap();
+    }
+
     #[tokio::test]
     async fn translation_credentials_are_not_returned_and_failed_publication_keeps_old_key() {
         let dir = tempfile::tempdir().unwrap();
         let credentials = Arc::new(MemoryCredentials::default());
         let mut module = module(dir.path());
         module.credentials = credentials.clone();
+        let module = Arc::new(module);
         let first = module
-            .save(draft(module.settings().unwrap().revision))
+            .save(draft(module.settings().await.unwrap().revision))
             .await
             .unwrap();
         assert!(!serde_json::to_string(&first)
@@ -531,11 +670,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut module = module(dir.path());
         module.credentials = Arc::new(MemoryCredentials::default());
+        let module = Arc::new(module);
         let settings = module
-            .save(draft(module.settings().unwrap().revision))
+            .save(draft(module.settings().await.unwrap().revision))
             .await
             .unwrap();
-        let session = module.begin(&settings.revision).unwrap();
+        let session = module.begin(settings.revision).await.unwrap();
         module.cancel(&session);
         let units = vec![TranslationUnit {
             id: "one".into(),
@@ -549,11 +689,11 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn translation_settings_reload_detects_external_edits_without_a_revision_change() {
+    #[tokio::test]
+    async fn translation_settings_reload_detects_external_edits_without_a_revision_change() {
         let dir = tempfile::tempdir().unwrap();
-        let module = module(dir.path());
-        let before = module.settings().unwrap();
+        let module = Arc::new(module(dir.path()));
+        let before = module.settings().await.unwrap();
         let changed = StoredTranslationSettings {
             auto_translate: true,
             ..Default::default()
@@ -563,7 +703,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({ "translation": changed })).unwrap(),
         )
         .unwrap();
-        let after = module.settings().unwrap();
+        let after = module.settings().await.unwrap();
         assert!(after.auto_translate);
         assert_ne!(before.revision, after.revision);
     }
