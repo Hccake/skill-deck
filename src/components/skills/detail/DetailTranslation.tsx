@@ -32,7 +32,8 @@ export function DetailTranslationProvider({ documentKey, context, children, libr
   const restoreAfterLayout = useCallback(() => {
     if (root.current && pendingScroll.current) { restoreReading(root.current, pendingScroll.current); pendingScroll.current = null; }
   }, []);
-  const layout = useMemo(() => ({ documentKey, preserve,
+  const [bodyPending, setBodyPending] = useState(false);
+  const layout = useMemo(() => ({ documentKey, preserve, setBodyPending,
     expanded: getReadingReturn()?.documentKey === documentKey && Boolean(getReadingReturn()?.descriptionExpanded) }), [documentKey, preserve]);
   const settings = useTranslationSettings(s => s.settings);
   const settingsError = useTranslationSettings(s => s.error);
@@ -67,15 +68,21 @@ export function DetailTranslationProvider({ documentKey, context, children, libr
   const outdated = Boolean(previousService && previousService !== serviceKey);
   const results = current?.results ?? restoredResults;
   const notice = Boolean(enabled && settings && !settings.noticeAccepted);
+  const acceptedRevision = settings?.noticeAccepted ? settings.revision : null;
   const register = useCallback((id: string, value: PreparedElement) => {
     setUnits(previous => new Map(previous).set(id, value));
     return () => { setUnits(previous => { const next = new Map(previous); next.delete(id); return next; }); };
   }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    if (!enabled || !settings?.noticeAccepted || !units.size || outdated) return;
+    if (bodyPending || !enabled || acceptedRevision === null || !units.size || outdated) return;
     let cancelled = false;
     let session: string | null = null;
+    const releaseSession = () => {
+      if (session === null) return;
+      void cancelTranslation(session).catch(() => {});
+      session = null;
+    };
     const existing = retryFailed.current ? operationRef.current?.results ?? restoredResults : restoredResults;
     retryFailed.current = false;
     const selected = [...units].filter(([id, unit]) => {
@@ -84,8 +91,8 @@ export function DetailTranslationProvider({ documentKey, context, children, libr
     });
     if (!selected.length) return;
     void (async () => {
-      session = await beginTranslation(settings.revision);
-      if (cancelled) { await cancelTranslation(session); return; }
+      session = await beginTranslation(acceptedRevision);
+      if (cancelled) return;
       preserve();
       setOperation({ documentKey, serviceKey, results: new Map(existing), busy: true, error: null });
       for (let offset = 0; offset < selected.length; offset += 8) {
@@ -111,11 +118,14 @@ export function DetailTranslationProvider({ documentKey, context, children, libr
         results: previous?.documentKey === documentKey ? previous.results : new Map(), busy: false,
         error: typeof failure === 'string' ? failure : 'network' }));
     }).finally(() => {
-      if (session) void cancelTranslation(session).catch(() => {});
+      releaseSession();
       if (!cancelled) setOperation(previous => previous ? { ...previous, busy: false } : previous);
     });
-    return () => { cancelled = true; if (session) void cancelTranslation(session).catch(() => {}); };
-  }, [enabled, settings, units, attempt, context, documentKey, serviceKey, outdated, preserve, restoredResults]);
+    return () => {
+      cancelled = true;
+      releaseSession();
+    };
+  }, [bodyPending, enabled, acceptedRevision, units, attempt, context, documentKey, serviceKey, outdated, preserve, restoredResults]);
   useLayoutEffect(restoreAfterLayout, [operation, enabled, restoreAfterLayout]);
   useEffect(() => {
     const snapshot = getReadingReturn();
@@ -158,7 +168,8 @@ export function DetailTranslationProvider({ documentKey, context, children, libr
   }, [rememberReading]);
   const value: ReadingTranslation = { enabled, busy: Boolean(current?.busy && !outdated), outdated,
     error: current?.error ?? (settingsError ? 'invalidSettings' : null),
-    results, register, toggle, retry, total: units.size, completed: [...results.values()].filter(r => r.status === 'translated').length,
+    register: !bodyPending && enabled && (acceptedRevision !== null || returned?.results.length) ? register : undefined,
+    results, toggle, retry, total: units.size, completed: [...results.values()].filter(r => r.status === 'translated').length,
     rememberReading };
   const { t } = useTranslation();
   return <TranslationContext.Provider value={value}>

@@ -170,7 +170,7 @@ describe('SkillDetailPanel', () => {
     expect(screen.queryByRole('button', { name: 'skills.actions.update' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'skills.actions.reacquire' })).toBeNull();
   });
-  it('shows the same-name library version with its own maintenance entry', () => {
+  it('shows the same-name library version with its own maintenance entry', async () => {
     const version = { libraryId: 'team', libraryName: 'Team Skills', skillName: 'brainstorming' };
     const onOpenLibraryVersion = vi.fn();
     render(<TooltipProvider><SkillDetailPanel
@@ -180,7 +180,7 @@ describe('SkillDetailPanel', () => {
     /></TooltipProvider>);
     fireEvent.click(screen.getByRole('button', { name: /Team Skills/ }));
     expect(onOpenLibraryVersion).toHaveBeenCalledWith(version);
-    expect(screen.getByText('Direct content')).toBeTruthy();
+    expect(await screen.findByText('Direct content')).toBeTruthy();
   });
 
   it('explains an unsupported Eve file and disables maintenance writes', () => {

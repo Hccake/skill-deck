@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Link2, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -9,10 +9,11 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { toast } from 'sonner';
 import { isOpenableUrl } from '@/lib/skill-card-presentation';
 import { cn } from '@/lib/utils';
-import { DetailMarkdown } from './DetailMarkdown';
 import './SkillDetail.css';
 import { TranslatedBlock, TranslationActions } from './DetailTranslation';
 import { useTranslationLayout } from '@/hooks/useDetailTranslation';
+
+const DetailMarkdown = lazy(() => import('./DetailMarkdown').then(module => ({ default: module.DetailMarkdown })));
 
 export function DetailHeader({ name, contentState, children }: {
   name: string;
@@ -213,11 +214,25 @@ export const CopyablePath = memo(function CopyablePath({ value }: { value: strin
   );
 });
 
-/**
- * 详情正文的三种状态：读取中、读取失败或没有内容、以及渲染 `SKILL.md`。
- *
- * 失败与空内容都提供重试，因为两者的下一步是同一个动作。
- */
+// 读文件和首次加载 Markdown 渲染器共用此占位。正文就绪后再一起翻译标题和正文。
+function DocumentSkeleton() {
+  const setBodyPending = useTranslationLayout()?.setBodyPending;
+  useLayoutEffect(() => {
+    setBodyPending?.(true);
+    return () => setBodyPending?.(false);
+  }, [setBodyPending]);
+  return (
+    <div className="space-y-4">
+      <Skeleton className="h-6 w-1/3" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-5/6" />
+      <Skeleton className="h-4 w-11/12" />
+      <Skeleton className="mt-6 h-32 w-full" />
+    </div>
+  );
+}
+
+/** 刷新期间保留上次读到的正文。读取失败或内容为空时允许重试。 */
 export const DetailBody = memo(function DetailBody({
   loading,
   content,
@@ -244,24 +259,16 @@ export const DetailBody = memo(function DetailBody({
             {onRetry ? <Button variant="outline" size="sm" onClick={onRetry}><RefreshCw className="size-3.5" aria-hidden="true" />{t('skills.detail.retry')}</Button> : null}
           </div>
         ) : null}
-        <div className="skill-prose skill-prose-with-lists" aria-busy={loading}>
-          <DetailMarkdown content={content} />
-        </div>
+        <Suspense fallback={<DocumentSkeleton />}>
+          <div className="skill-prose skill-prose-with-lists" aria-busy={loading}>
+            <DetailMarkdown content={content} />
+          </div>
+        </Suspense>
       </div>
     );
   }
 
-  if (loading) {
-    return (
-      <div className="space-y-4">
-        <Skeleton className="h-6 w-1/3" />
-        <Skeleton className="h-4 w-full" />
-        <Skeleton className="h-4 w-5/6" />
-        <Skeleton className="h-4 w-11/12" />
-        <Skeleton className="mt-6 h-32 w-full" />
-      </div>
-    );
-  }
+  if (loading) return <DocumentSkeleton />;
 
   return (
     <div className="flex flex-col items-center justify-center py-8 text-muted-foreground">

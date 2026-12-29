@@ -1,10 +1,11 @@
 import '@/test-utils';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { DetailTranslationProvider, TranslatedBlock, TranslationActions, TranslationStatus } from '../DetailTranslation';
 import { clearReadingReturn } from '@/lib/translation/navigation';
 import { translationPreferences, useTranslationSettings } from '@/stores/translation';
+import { useDetailTranslation } from '@/hooks/useDetailTranslation';
 import type { TranslationResult, TranslationUnit } from '@/bindings';
 import { DetailBody } from '../DetailPrimitives';
 import { DetailHeader } from '../DetailPrimitives';
@@ -16,7 +17,7 @@ const api = vi.hoisted(() => ({
   translate: vi.fn(), cancel: vi.fn(async (_id: string) => {}),
 }));
 vi.mock('@/hooks/useTauriApi', () => ({
-  getTranslationSettings: async () => api.settings,
+  getTranslationSettings: async () => structuredClone(api.settings),
   saveTranslationSettings: async () => api.settings,
   beginTranslation: async () => 'session',
   cancelTranslation: (id: string) => api.cancel(id),
@@ -67,12 +68,52 @@ it('配置失败时在内容反馈中提供设置入口', async () => {
   expect(await screen.findByRole('button', { name: 'translation.settings' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'translation.more' })).toBeNull();
 });
+it('自动翻译等待首次加载的 Markdown，标题与正文各提交一次', async () => {
+  await useTranslationSettings.getState().load();
+  translationPreferences.set('first-open', true);
+  api.translate.mockImplementation(async (units: TranslationUnit[]) =>
+    units.map(unit => ({ id: unit.id, status: 'translated', text: `译文 ${unit.text}` })));
+  render(<TooltipProvider><DetailTranslationProvider documentKey="first-open" context="Example">
+    <TranslatedBlock>Skill title</TranslatedBlock>
+    <DetailBody loading={false} content="Skill body" />
+  </DetailTranslationProvider></TooltipProvider>);
+  await screen.findByText('译文 Skill body');
+  expect(screen.getByText('译文 Skill title')).toBeTruthy();
+  const sent = api.translate.mock.calls.flatMap(([units]) => (units as TranslationUnit[]).map(unit => unit.text));
+  expect(sent.sort()).toEqual(['Skill body', 'Skill title']);
+});
+
+function ParagraphCount() {
+  const translation = useDetailTranslation();
+  return <output aria-label="待翻译段落">{translation?.total}</output>;
+}
+
+it('阅读原文时不收集翻译段落，开启后再提取正文', async () => {
+  api.translate.mockImplementation(async (units: TranslationUnit[]) =>
+    units.map(unit => ({ id: unit.id, status: 'translated', text: '译文' })));
+  render(<TooltipProvider><DetailTranslationProvider documentKey="manual" context="Example">
+    <TranslationActions /><ParagraphCount />
+    <DetailBody loading={false} content={'First paragraph\n\nSecond paragraph'} />
+  </DetailTranslationProvider></TooltipProvider>);
+  await screen.findByText('Second paragraph');
+  const count = screen.getByLabelText('待翻译段落');
+  expect(count.textContent).toBe('0');
+  const toggle = screen.getByRole('button', { name: 'translation.action' });
+  fireEvent.click(toggle);
+  expect(await screen.findAllByText('译文')).toHaveLength(2);
+  expect(count.textContent).toBe('2');
+  fireEvent.click(toggle);
+  expect(screen.queryByText('译文')).toBeNull();
+  expect(screen.getByText('First paragraph')).toBeTruthy();
+});
+
 it('开启翻译后 text 围栏仍保留图表原文，不提交翻译请求', async () => {
   render(<TooltipProvider><DetailTranslationProvider documentKey="diagram" context="Example">
     <TranslationActions /><DetailBody loading={false} content={'```text\n┌──────┐\n│ Read │\n└──────┘\n```'} />
   </DetailTranslationProvider></TooltipProvider>);
   await waitFor(() => expect(useTranslationSettings.getState().settings).not.toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'translation.action' }));
+  await waitFor(() => expect(document.querySelector('pre')).toBeTruthy());
   expect(document.querySelector('pre')?.textContent).toBe('┌──────┐\n│ Read │\n└──────┘\n');
   expect(document.querySelector('[data-translation-output]')).toBeNull();
   expect(api.translate).not.toHaveBeenCalled();
@@ -109,6 +150,21 @@ it('从设置返回后保留旧译文，切换服务不会自动产生新请求'
   await screen.findByText('新译文');
   expect(api.translate).toHaveBeenCalledTimes(2);
 });
+it('刷新同一版本的设置不会取消或重发正在翻译的段落', async () => {
+  let finish!: (results: TranslationResult[]) => void;
+  api.translate.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  translationPreferences.set('skill-one', true);
+  mount();
+  await waitFor(() => expect(api.translate).toHaveBeenCalledOnce());
+
+  await act(() => useTranslationSettings.getState().load());
+  expect(api.translate).toHaveBeenCalledOnce();
+  expect(api.cancel).not.toHaveBeenCalled();
+  const [unit] = api.translate.mock.calls[0][0] as TranslationUnit[];
+  finish([{ id: unit.id, status: 'translated', text: '阅读指南' }]);
+  expect(await screen.findByText('阅读指南')).toBeTruthy();
+});
+
 it('关闭后拒绝晚到的成功结果', async () => {
   let resolve!: (values: TranslationResult[]) => void;
   let sent: TranslationUnit[] = [];
@@ -119,8 +175,10 @@ it('关闭后拒绝晚到的成功结果', async () => {
   fireEvent.click(toggle);
   await waitFor(() => expect(api.translate).toHaveBeenCalled());
   fireEvent.click(toggle);
-  resolve(sent.map(unit => ({ id: unit.id, status: 'translated', text: '旧译文' })));
-  await waitFor(() => expect(api.cancel).toHaveBeenCalled());
+  await act(async () => {
+    resolve(sent.map(unit => ({ id: unit.id, status: 'translated', text: '旧译文' })));
+  });
+  expect(api.cancel).toHaveBeenCalledOnce();
   expect(screen.queryByText('旧译文')).toBeNull();
 });
 

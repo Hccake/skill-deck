@@ -31,21 +31,21 @@ describe('DetailHeader', () => {
 });
 
 describe('DetailBody', () => {
-  it('preserves an authored heading and paragraph even when they match the overview', () => {
+  it('preserves an authored heading and paragraph even when they match the overview', async () => {
     render(<TooltipProvider>
       <DetailHeader name="review"><button>Close</button></DetailHeader>
       <DetailDescription>Review code changes.</DetailDescription>
       <DetailBody content={'# review\n\nReview code changes.\n\n## Workflow\n\nFollow the data flow.'} loading={false} />
     </TooltipProvider>);
-    expect(screen.getByRole('heading', { level: 1, name: 'review' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { level: 1, name: 'review' })).toBeTruthy();
     expect(screen.getAllByText('Review code changes.')).toHaveLength(2);
     expect(screen.getByRole('heading', { level: 2, name: 'Workflow' })).toBeTruthy();
   });
 
-  it('keeps the same document mounted while reloading and after a refresh failure', () => {
+  it('keeps the same document mounted while reloading and after a refresh failure', async () => {
     const retry = vi.fn();
     const view = render(<DetailBody content="Readable document" loading={false} onRetry={retry} />);
-    const paragraph = screen.getByText('Readable document');
+    const paragraph = await screen.findByText('Readable document');
     view.rerender(<DetailBody content="Readable document" loading onRetry={retry} />);
     expect(screen.getByText('Readable document')).toBe(paragraph);
     expect(screen.getByRole('status').textContent).toContain('skills.detail.refreshing');

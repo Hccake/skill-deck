@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   createBrowserRouter,
   Route,
@@ -11,7 +11,6 @@ import { toast } from 'sonner';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useUpdaterStore } from '@/stores/updater';
-import { UpdateDialog } from '@/components/update-dialog';
 import { WindowLifecycleProvider } from '@/lifecycle/WindowLifecycleProvider';
 import { UnsavedChangesProvider } from '@/lifecycle/UnsavedChangesProvider';
 
@@ -21,6 +20,15 @@ const LibraryPage = lazy(() => import('@/pages/LibraryPage').then((module) => ({
 const DiscoverPage = lazy(() => import('@/pages/DiscoverPage').then((module) => ({ default: module.DiscoverPage })));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })));
 const WizardPage = lazy(() => import('@/pages/WizardPage').then((module) => ({ default: module.WizardPage })));
+const UpdateDialog = lazy(() => import('@/components/update-dialog').then(module => ({ default: module.UpdateDialog })));
+
+function UpdateDialogHost({ open }: { open: boolean }) {
+  // 首次打开后保留弹窗根节点，让 Radix 完成关闭动画和焦点恢复。
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  if (!mounted) return null;
+  return <Suspense fallback={null}><UpdateDialog open={open} /></Suspense>;
+}
 
 // advanced-init-once: 防止 Strict Mode 双调用
 let didInit = false;
@@ -122,7 +130,7 @@ function ApplicationShell() {
               <Route path="/settings" element={<SettingsPage />} />
             </Route>
           </Routes>
-          <UpdateDialog open={showUpdateDialog} />
+          {!isInstallWizard ? <UpdateDialogHost open={showUpdateDialog} /> : null}
           <Toaster />
         </TooltipProvider>
       </WindowLifecycleProvider>

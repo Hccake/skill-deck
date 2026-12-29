@@ -36,9 +36,11 @@ export function DiscoverRichText({ html }: { html: string }) {
   const results = translation?.results;
   const enabled = translation?.enabled;
   useLayoutEffect(() => {
-    const slots = [...ref.current?.querySelectorAll<HTMLElement>('[data-translation-slot]') ?? []];
+    if (!prepared.units.length) return;
+    const slots = new Map(Array.from(ref.current?.querySelectorAll<HTMLElement>('[data-translation-slot]') ?? [],
+      slot => [slot.dataset.translationSlot, slot]));
     for (const unit of prepared.units) {
-      const slot = slots.find(slot => slot.dataset.translationSlot === unit.id);
+      const slot = slots.get(unit.id);
       if (!slot) continue;
       const result = results?.get(unit.id);
       const restored = enabled && result?.status === 'translated' && result.text.trim() !== unit.value.text.trim()

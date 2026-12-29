@@ -8,7 +8,7 @@ export interface ReadingTranslation {
   outdated: boolean;
   error: string | null;
   results: Map<string, TranslationResult>;
-  register: (id: string, value: PreparedElement) => () => void;
+  register?: (id: string, value: PreparedElement) => () => void;
   toggle: () => void;
   retry: () => void;
   total: number;
@@ -17,5 +17,10 @@ export interface ReadingTranslation {
 }
 export const TranslationContext = createContext<ReadingTranslation | null>(null);
 export function useDetailTranslation() { return useContext(TranslationContext); }
-export const TranslationLayoutContext = createContext<{ documentKey: string; expanded: boolean; preserve: () => void } | null>(null);
+export const TranslationLayoutContext = createContext<{
+  documentKey: string;
+  expanded: boolean;
+  preserve: () => void;
+  setBodyPending: (pending: boolean) => void;
+} | null>(null);
 export function useTranslationLayout() { return useContext(TranslationLayoutContext); }

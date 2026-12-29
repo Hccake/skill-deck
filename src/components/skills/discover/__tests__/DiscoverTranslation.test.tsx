@@ -27,6 +27,7 @@ it('发现页的受控 HTML 按段配对并保留代码和链接', async () => {
   </DetailTranslationProvider></TooltipProvider>;
   const rendered = render(view());
   await waitFor(() => expect(useTranslationSettings.getState().settings).not.toBeNull());
+  expect(document.querySelector('[data-translation-slot]')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'translation.action' }));
   await waitFor(() => expect(document.querySelector('[data-translation-output]:not([hidden])')?.textContent).toContain('阅读'));
   const output = document.querySelector('[data-translation-output]:not([hidden])')!;

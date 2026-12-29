@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { toast } from 'sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { DetailBody } from '../DetailPrimitives';
+import { DetailMarkdown } from '../DetailMarkdown';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn(async () => {}) }));
@@ -14,7 +14,7 @@ vi.mock('sonner', () => ({ toast: { error: vi.fn() } }));
 beforeEach(() => vi.clearAllMocks());
 afterEach(() => vi.restoreAllMocks());
 
-const documentView = (content: string) => <TooltipProvider><div data-radix-scroll-area-viewport=""><DetailBody content={content} loading={false} /></div></TooltipProvider>;
+const documentView = (content: string) => <TooltipProvider><div data-radix-scroll-area-viewport=""><DetailMarkdown content={content} /></div></TooltipProvider>;
 
 describe('detail document links', () => {
   it('names the copy action before explaining an unsupported reference', async () => {

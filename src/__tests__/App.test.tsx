@@ -79,7 +79,9 @@ vi.mock('sonner', () => ({
   },
 }));
 vi.mock('@/components/ui/tooltip', () => ({ TooltipProvider: ({ children }: { children: React.ReactNode }) => children }));
-vi.mock('@/components/update-dialog', () => ({ UpdateDialog: () => null }));
+vi.mock('@/components/update-dialog', () => ({
+  UpdateDialog: ({ open }: { open: boolean }) => open ? <div role="dialog">update</div> : null,
+}));
 vi.mock('@/stores/skills-data', () => ({
   useSkillsDataStore: (selector: (state: { refreshWorkspace: typeof mocks.refreshWorkspace }) => unknown) =>
     selector({ refreshWorkspace: mocks.refreshWorkspace }),
@@ -250,7 +252,8 @@ describe('App', () => {
     expect(mocks.checkForUpdate).not.toHaveBeenCalled();
   });
 
-  it('skips duplicate error toast when the update dialog is already visible', () => {
+  it('首次请求更新弹窗时保留主页面，并避免重复的错误通知', async () => {
+    window.dispatchEvent(new PopStateEvent('popstate'));
     mocks.updaterState = {
       status: 'error',
       newVersion: '2.0.0',
@@ -261,6 +264,8 @@ describe('App', () => {
     };
 
     render(<App />);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect(await screen.findByText('skills-page')).toBeTruthy();
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 

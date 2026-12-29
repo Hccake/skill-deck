@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { DetailBody } from '../DetailPrimitives';
+import { DetailMarkdown } from '../DetailMarkdown';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }));
@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 function documentView(content: string) {
-  return <TooltipProvider><DetailBody content={content} loading={false} /></TooltipProvider>;
+  return <TooltipProvider><DetailMarkdown content={content} /></TooltipProvider>;
 }
 
 describe('detail Markdown', () => {
