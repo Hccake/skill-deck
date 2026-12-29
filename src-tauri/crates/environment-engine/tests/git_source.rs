@@ -1,28 +1,44 @@
 use environment_engine::git_source::{validate_git_source, GitSourceInputError};
 
 #[test]
-fn submodule_status_requires_every_recorded_commit_to_be_present() {
-    use environment_engine::git_source::submodules_complete;
+fn submodule_status_scopes_uninitialized_paths_and_rejects_unknown_records() {
+    use environment_engine::git_source::IncompleteSubmodules;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let missing = root.join("vendor/lib/nested");
+    std::fs::create_dir_all(&missing).unwrap();
+    let other = root.join("vendor/library");
+    std::fs::create_dir_all(&other).unwrap();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     for output in [
         String::new(),
         format!(" {commit} vendor/lib (heads/main)\n"),
         format!(" {commit} vendor/lib\r\n {commit} vendor/lib/nested (v1)\r\n"),
     ] {
-        assert!(submodules_complete(&output), "{output:?}");
+        assert!(!IncompleteSubmodules::inspect(root, &output)
+            .unwrap()
+            .affects(root));
     }
+    let modules =
+        IncompleteSubmodules::inspect(root, &format!("-{commit} vendor/lib/nested\n")).unwrap();
+    assert!(modules.affects(root));
+    assert!(modules.affects(&missing));
+    assert!(!modules.affects(&other));
     for output in [
-        format!("-{commit} vendor/lib\n"),
+        format!("-{commit} ../outside\n"),
         format!("+{commit} vendor/lib\n"),
         format!("U{commit} vendor/lib\n"),
-        format!(" {commit} vendor/lib\n-{commit} vendor/lib/nested\n"),
+        format!("-{commit} missing\n"),
         "unexpected diagnostic\n".into(),
         " \n".into(),
         format!(" {commit}"),
         format!(" {commit} \n"),
         " 0123 vendor/lib\n".into(),
     ] {
-        assert!(!submodules_complete(&output), "{output:?}");
+        assert!(
+            IncompleteSubmodules::inspect(root, &output).is_none(),
+            "{output:?}"
+        );
     }
 }
 

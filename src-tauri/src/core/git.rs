@@ -14,7 +14,7 @@ use crate::background_process::{
 };
 use crate::core::mutation::CancellationSignal;
 use crate::core::skill_paths::normalize_skill_folder_path;
-use crate::error::AppError;
+use crate::error::{AppError, SkillBlockReason};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -59,6 +59,7 @@ pub struct CloneProgress {
 
 /// 克隆结果，包含临时目录和仓库路径
 pub struct CloneResult {
+    pub incomplete_submodules: environment_engine::git_source::IncompleteSubmodules,
     /// RAII guard：drop 时自动清理临时目录。前缀下划线表示外部不应直接访问，
     /// 仅用于延长生命周期至 `repo_path` 使用结束。
     pub _temp_dir: TempDir,
@@ -99,7 +100,7 @@ where
         timeout.saturating_sub(started_at.elapsed()),
         display_timeout_secs,
     )
-    .and_then(|cloned| {
+    .and_then(|mut cloned| {
         let mut command = source_git_command(proxy);
         command
             .arg("-C")
@@ -118,14 +119,13 @@ where
                 "inspect submodules",
             ));
         }
-        if output.stdout_truncated
-            || !environment_engine::git_source::submodules_complete(&output.stdout)
-        {
-            return Err(AppError::CapabilityUnavailable {
-                capability: "sourceSubmodulesIncomplete".into(),
-                path: None,
-            });
-        }
+        cloned.incomplete_submodules =
+            environment_engine::git_source::IncompleteSubmodules::inspect(
+                &cloned.repo_path,
+                &output.stdout,
+            )
+            .filter(|_| !output.stdout_truncated)
+            .ok_or_else(|| SkillBlockReason::IncompleteSubmodules.error())?;
         Ok(cloned)
     })
     .map_err(|error| match error {
@@ -219,7 +219,12 @@ fn acquire_repository<F: Fn(CloneProgress)>(
                         }
                     }
                 }
-                let ref_revision = compute_local_ref_revision(&repo_path);
+                let ref_revision = local_git_revision(
+                    &repo_path,
+                    "HEAD",
+                    timeout.saturating_sub(started_at.elapsed()),
+                    cancellation,
+                )?;
                 let resolved_ref = if let Some(reference) =
                     git_ref.filter(|reference| reference.starts_with("refs/"))
                 {
@@ -251,6 +256,7 @@ fn acquire_repository<F: Fn(CloneProgress)>(
                     None
                 };
                 Ok(CloneResult {
+                    incomplete_submodules: Default::default(),
                     _temp_dir: temp_dir,
                     repo_path,
                     ref_revision,
@@ -343,6 +349,7 @@ fn fetch_commit<F: Fn(CloneProgress)>(
     }
     Ok(CloneResult {
         repo_path: temp.path().to_path_buf(),
+        incomplete_submodules: Default::default(),
         _temp_dir: temp,
         ref_revision: Some(commit.clone()),
         resolved_ref: Some(format!("commit:{commit}")),
@@ -573,6 +580,8 @@ where
 
     // 等待进程完成或超时；读取线程在等待期间持续排空管道。
     let mut last_progress_secs = 0u64;
+    // 本地版本查询通常很快结束，长时间克隆再逐步降低轮询频率。
+    let mut interval = Duration::from_millis(2);
 
     let status = loop {
         match child.try_wait() {
@@ -608,11 +617,10 @@ where
                     });
                 }
 
-                // 短暂等待后重试
                 std::thread::sleep(
-                    Duration::from_millis(100)
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    interval.min(deadline.saturating_duration_since(std::time::Instant::now())),
                 );
+                interval = (interval * 2).min(Duration::from_millis(100));
             }
             Err(e) => {
                 terminate_std_process_tree(&mut child, &process_tree);
@@ -639,47 +647,54 @@ where
     })
 }
 
-/// 在已 clone 的仓库里计算指定子目录的 tree SHA。
-///
-/// 等价于 GitHub Trees API 返回的 `sha` 字段——它们指向同一个 git tree object。
-/// 让 update 流程可以直接复用 Git transport 已经下载的仓库，
-/// 省掉一次 Trees API 调用，同时避免 API 偶发失败导致 lock 写入空 hash。
-///
-/// 失败返回 `None`：不在 git 仓库中、git 不可用、ref 不存在、目录不存在等。
-pub fn compute_local_tree_sha(repo_path: &Path, folder_path: &str) -> Option<String> {
-    let normalized = normalize_skill_folder_path(folder_path);
-    let spec = if normalized.is_empty() {
-        "HEAD^{tree}".to_string()
-    } else {
-        format!("HEAD:{}", normalized)
-    };
-
-    let mut cmd = isolated_git_command();
-    cmd.arg("-C")
-        .arg(repo_path)
-        .arg("rev-parse")
-        .arg("--verify")
-        .arg(&spec);
-
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    normalize_git_object_id(String::from_utf8_lossy(&output.stdout).trim())
-}
-
-pub fn compute_local_ref_revision(repo_path: &Path) -> Option<String> {
-    let output = isolated_git_command()
+/// 本地版本查询沿用克隆的进程管理。找不到引用返回空值，超时和取消向上传递。
+pub(crate) fn local_git_revision(
+    repo_path: &Path,
+    spec: &str,
+    timeout: Duration,
+    cancellation: &CancellationSignal,
+) -> Result<Option<String>, AppError> {
+    let mut command = isolated_git_command();
+    command
         .arg("-C")
         .arg(repo_path)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    output.status.success().then(|| {
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_ascii_lowercase()
-    })
+        .args(["rev-parse", "--verify", spec]);
+    let output = execute_with_timeout_and_progress(&mut command, timeout, &|_| {}, cancellation)?;
+    if !output.success || output.stdout_truncated {
+        return Ok(None);
+    }
+    Ok(normalize_git_object_id(output.stdout.trim()))
+}
+
+pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn compute_local_tree_sha(
+    repo_path: &Path,
+    folder_path: &str,
+) -> Result<Option<String>, AppError> {
+    let normalized = normalize_skill_folder_path(folder_path);
+    let spec = if normalized.is_empty() {
+        "HEAD^{tree}".to_owned()
+    } else {
+        format!("HEAD:{normalized}")
+    };
+    local_git_revision(
+        repo_path,
+        &spec,
+        LOCAL_GIT_TIMEOUT,
+        &CancellationSignal::default(),
+    )
+}
+
+#[cfg(test)]
+pub fn compute_local_ref_revision(repo_path: &Path) -> Option<String> {
+    local_git_revision(
+        repo_path,
+        "HEAD",
+        LOCAL_GIT_TIMEOUT,
+        &CancellationSignal::default(),
+    )
+    .expect("local Git fixture query")
 }
 
 /// 校验实际采集没有因本机路径大小写或检出限制遗漏 Git 中的候选文档。
@@ -1389,6 +1404,57 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn local_head_lookup_respects_clone_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        const MARKER: &str = "SKILL_DECK_TEST_HEAD_MARKER";
+        if std::env::var_os(MARKER).is_some() {
+            let result = clone_repo_with_progress_options(
+                "https://example.invalid/owner/repo",
+                None,
+                |_| {},
+                CancellationSignal::default(),
+                None,
+                Duration::from_millis(500),
+                1,
+            );
+            assert!(matches!(result, Err(AppError::GitTimeout { .. })));
+            return;
+        }
+        // 只修改子进程的 PATH，避免影响同进程的真实 Git 夹具。
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            r#"#!/bin/sh
+case " $* " in
+  *" rev-parse "*) echo started > "$SKILL_DECK_TEST_HEAD_MARKER"
+    sleep 2
+    echo finished > "$SKILL_DECK_TEST_HEAD_MARKER" ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = dir.path().join("status");
+        let mut paths = vec![dir.path().to_owned()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("local_head_lookup_respects_clone_deadline")
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env(MARKER, &marker)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "started");
+    }
+
     #[test]
     fn test_normalize_clone_timeout_uses_default_when_zero() {
         assert_eq!(normalize_clone_timeout_secs(0), 120);
@@ -1457,7 +1523,7 @@ mod tests {
             eprintln!("git not available, skipping");
             return;
         };
-        let actual = compute_local_tree_sha(&repo, "skills/demo/SKILL.md");
+        let actual = compute_local_tree_sha(&repo, "skills/demo/SKILL.md").unwrap();
         assert_eq!(actual.as_deref(), Some(expected.as_str()));
     }
 
@@ -1467,8 +1533,8 @@ mod tests {
         let Some((_tmp, repo, expected)) = make_repo_with_skill("hello") else {
             return;
         };
-        let with_suffix = compute_local_tree_sha(&repo, "skills/demo/SKILL.md");
-        let without_suffix = compute_local_tree_sha(&repo, "skills/demo");
+        let with_suffix = compute_local_tree_sha(&repo, "skills/demo/SKILL.md").unwrap();
+        let without_suffix = compute_local_tree_sha(&repo, "skills/demo").unwrap();
         assert_eq!(with_suffix.as_deref(), Some(expected.as_str()));
         assert_eq!(without_suffix.as_deref(), Some(expected.as_str()));
     }
@@ -1478,7 +1544,7 @@ mod tests {
         let Some((_tmp, repo, expected)) = make_repo_with_skill("hello") else {
             return;
         };
-        let with_suffix = compute_local_tree_sha(&repo, "skills/demo/skill.md");
+        let with_suffix = compute_local_tree_sha(&repo, "skills/demo/skill.md").unwrap();
         assert_eq!(with_suffix.as_deref(), Some(expected.as_str()));
     }
 
@@ -1487,13 +1553,16 @@ mod tests {
         let Some((_tmp, repo, _)) = make_repo_with_skill("hello") else {
             return;
         };
-        assert_eq!(compute_local_tree_sha(&repo, "skills/nope"), None);
+        assert_eq!(compute_local_tree_sha(&repo, "skills/nope").unwrap(), None);
     }
 
     #[test]
     fn test_compute_local_tree_sha_returns_none_outside_git_repo() {
         let tmp = TempDir::new().unwrap();
-        assert_eq!(compute_local_tree_sha(tmp.path(), "skills/demo"), None);
+        assert_eq!(
+            compute_local_tree_sha(tmp.path(), "skills/demo").unwrap(),
+            None
+        );
     }
 
     #[test]

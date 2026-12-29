@@ -82,7 +82,7 @@ async fn invalid_git_arguments_fail_before_process_or_managed_source_creation() 
 }
 
 #[tokio::test]
-async fn incomplete_submodules_are_not_registered_or_downloaded_and_probes_still_work() {
+async fn incomplete_submodules_block_only_overlapping_skill_paths_and_allow_probes() {
     use wsl_environment_worker::source::{probe_git, SourceError};
 
     let temp = tempfile::tempdir().unwrap();
@@ -102,6 +102,9 @@ async fn incomplete_submodules_are_not_registered_or_downloaded_and_probes_still
         "[submodule \"dependency\"]\npath = vendor/dependency\nurl = ../unused.git\n",
     )
     .unwrap();
+    git(&repository, &["add", "."]);
+    std::fs::create_dir(repository.join("sibling")).unwrap();
+    std::fs::write(repository.join("sibling/SKILL.md"), "sibling").unwrap();
     git(&repository, &["add", "."]);
     git(&repository, &["commit", "-m", "without gitlink"]);
     let dependency = git(&repository, &["rev-parse", "HEAD"]);
@@ -152,14 +155,56 @@ async fn incomplete_submodules_are_not_registered_or_downloaded_and_probes_still
                     .unwrap(),
                 revision
             );
-            let error = manager
+            let opened = manager
                 .acquire_git(options(reference), Arc::new(AtomicBool::new(false)))
                 .await
-                .unwrap_err();
-            assert!(
-                matches!(error, SourceError::SubmodulesIncomplete),
-                "{url}: {error:?}"
-            );
+                .unwrap();
+            let scan = |roots| {
+                scan_source(
+                    &manager,
+                    SourceScanRequest {
+                        source_id: opened.id,
+                        roots,
+                        mode: SourceScanMode::Recursive,
+                        per_file_limit: 1024,
+                        aggregate_limit: 4096,
+                        deadline_millis: 30_000,
+                    },
+                    || false,
+                )
+            };
+            let whole = scan(vec![SourceScanRoot {
+                relative_path: vec![],
+                stat_only: false,
+            }])
+            .unwrap();
+            assert!(whole
+                .entries
+                .iter()
+                .any(|e| e.relative_path == b"sibling/SKILL.md"));
+            let sub = scan(vec![
+                SourceScanRoot {
+                    relative_path: b"sibling".to_vec(),
+                    stat_only: false,
+                },
+                SourceScanRoot {
+                    relative_path: b"skills-lock.json".to_vec(),
+                    stat_only: true,
+                },
+            ])
+            .unwrap();
+            assert!(sub.entries.iter().any(|e| e.relative_path == b"SKILL.md"));
+            assert!(manager
+                .fingerprint(opened.id, std::path::Path::new(""))
+                .is_ok());
+            assert!(matches!(
+                manager.payload_root(opened.id, std::path::Path::new("")),
+                Err(SourceError::SubmodulesIncomplete)
+            ));
+            assert!(manager
+                .payload_root(opened.id, std::path::Path::new("sibling"))
+                .is_ok());
+            manager.release(opened.id).unwrap();
             assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 0);
             assert_eq!(manager.root(local.id).unwrap(), repository);
         }

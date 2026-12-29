@@ -11,6 +11,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
 
+/// 子模块不完整时，主进程按受影响的 Skill 处理。
+pub const SOURCE_SUBMODULES_INCOMPLETE: &str = "sourceSubmodulesIncomplete";
+
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_PAYLOAD_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_TRANSFER_BYTES: usize = 36 * 1024 * 1024;

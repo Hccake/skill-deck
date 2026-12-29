@@ -8,6 +8,33 @@ use thiserror::Error;
 use crate::core::agent_definition::AgentId;
 use crate::environment::types::{EnvironmentRef, SkillLocationRef};
 
+/// 可以单独跳过的 Skill。对外保留已有的 capability 错误码。
+#[derive(Clone, Copy)]
+pub(crate) enum SkillBlockReason {
+    IncompleteSubmodules,
+    ProtectedInstallRecord,
+}
+
+impl SkillBlockReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::IncompleteSubmodules => environment_protocol::SOURCE_SUBMODULES_INCOMPLETE,
+            Self::ProtectedInstallRecord => "installedSkillContentWrite",
+        }
+    }
+
+    pub(crate) fn error(self) -> AppError {
+        AppError::CapabilityUnavailable {
+            capability: self.code().into(),
+            path: None,
+        }
+    }
+
+    pub(crate) fn matches(self, error: &AppError) -> bool {
+        matches!(error, AppError::CapabilityUnavailable { capability, .. } if capability == self.code())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 #[specta(rename_all = "camelCase")]

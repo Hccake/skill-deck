@@ -1727,7 +1727,7 @@
         "acquisitionReason": {
           "gitSourceUrlInvalid": "仓库地址无效。",
           "gitSourceRefInvalid": "分支、标签或提交信息无效。",
-          "sourceSubmodulesIncomplete": "仓库的子模块内容尚未完整获取，暂时无法读取此来源。可先在本地获取完整仓库，再从本地目录导入。",
+          "sourceSubmodulesIncomplete": "此 Skill 所需的 Git 子模块不完整或无法核实。请在本地获取完整仓库，再从本地目录导入。",
           "notFound": "未找到内容",
           "authenticationRequired": "需要认证",
           "timeout": "请求超时",

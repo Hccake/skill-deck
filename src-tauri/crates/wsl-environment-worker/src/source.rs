@@ -183,6 +183,7 @@ impl From<std::io::Error> for SourceError {
 }
 
 struct SourceRecord {
+    incomplete_submodules: environment_engine::git_source::IncompleteSubmodules,
     root: PathBuf,
     cleanup_root: Option<PathBuf>,
     revision: Option<String>,
@@ -270,11 +271,10 @@ impl SourceManager {
             .await?;
             let status = std::str::from_utf8(&output.stdout)
                 .map_err(|_| SourceError::SubmodulesIncomplete)?;
-            if output.stdout.len() >= SUBMODULE_STATUS_LIMIT
-                || !environment_engine::git_source::submodules_complete(status)
-            {
-                return Err(SourceError::SubmodulesIncomplete);
-            }
+            let incomplete_submodules =
+                environment_engine::git_source::IncompleteSubmodules::inspect(&repository, status)
+                    .filter(|_| output.stdout.len() < SUBMODULE_STATUS_LIMIT)
+                    .ok_or(SourceError::SubmodulesIncomplete)?;
             let managed_bytes = environment_engine::directory::size_no_follow(&managed_root)?;
             if cancelled.load(Ordering::Acquire) {
                 return Err(SourceError::Cancelled);
@@ -282,10 +282,10 @@ impl SourceManager {
             if started.elapsed() >= deadline {
                 return Err(SourceError::DeadlineExceeded);
             }
-            Ok((revision, resolved_ref, managed_bytes))
+            Ok((revision, resolved_ref, managed_bytes, incomplete_submodules))
         }
         .await;
-        let (revision, resolved_ref, managed_bytes) = match acquired {
+        let (revision, resolved_ref, managed_bytes, incomplete_submodules) = match acquired {
             Ok(result) => result,
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&managed_root);
@@ -303,6 +303,7 @@ impl SourceManager {
             id,
             SourceRecord {
                 root: repository,
+                incomplete_submodules,
                 cleanup_root: Some(managed_root),
                 revision: Some(revision),
             },
@@ -371,6 +372,23 @@ impl SourceManager {
         Ok(self.root(source_id)?.join(relative_path))
     }
 
+    /// 发现和指纹查询只读取元数据。提取完整内容时才按所选目录检查子模块。
+    pub fn payload_root(
+        &self,
+        source_id: u64,
+        relative_path: &Path,
+    ) -> Result<PathBuf, SourceError> {
+        let directory = self.resolve(source_id, relative_path)?;
+        let source = self
+            .sources
+            .get(&source_id)
+            .ok_or(SourceError::MissingSource)?;
+        if source.incomplete_submodules.affects(&directory) {
+            return Err(SourceError::SubmodulesIncomplete);
+        }
+        Ok(directory)
+    }
+
     pub fn release(&mut self, source_id: u64) -> Result<(), SourceError> {
         let source = self
             .sources
@@ -399,6 +417,7 @@ impl SourceManager {
             id,
             SourceRecord {
                 root: root.clone(),
+                incomplete_submodules: Default::default(),
                 cleanup_root,
                 revision: revision.clone(),
             },

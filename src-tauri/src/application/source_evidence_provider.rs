@@ -5,8 +5,8 @@ use crate::application::git_transport::GitSourceTransport;
 use crate::application::github_access::GithubTreeAccess;
 use crate::application::payload_session::PayloadSessionManager;
 use crate::application::source_acquisition::{
-    AcquireSelectedPayloadsRequest, GitSourceDiscovery, InternalSkillVisibility,
-    SelectedPayloadAcquisitionService, SourceDiscoveryPolicy,
+    GitSourceDiscovery, InternalSkillVisibility, SelectedPayloadAcquisitionService,
+    SourceDiscoveryPolicy,
 };
 use crate::application::source_evidence::{
     EvidenceDetectionFailure, EvidenceDetectionOutcome, EvidenceDetectionRequest,
@@ -482,15 +482,7 @@ impl RuntimeSourceEvidenceDetector {
             let mut skill_revisions = BTreeMap::new();
             for (skill_path, relative_path) in selected_paths {
                 let acquired = async {
-                    let handle = selected
-                        .acquire(AcquireSelectedPayloadsRequest {
-                            discovery_session: discovery_session.clone(),
-                            skill_paths: vec![relative_path],
-                        })
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or(AppError::StalePayload)?;
+                    let handle = selected.acquire_path(&discovery_session, &relative_path).await?;
                     self.payloads.pin_verified(&handle).await
                 }
                 .await;

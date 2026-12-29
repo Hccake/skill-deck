@@ -213,7 +213,9 @@ fn map_git_error(
 ) -> AppError {
     if matches!(
         code,
-        "gitSourceUrlInvalid" | "gitSourceRefInvalid" | "sourceSubmodulesIncomplete"
+        "gitSourceUrlInvalid"
+            | "gitSourceRefInvalid"
+            | environment_protocol::SOURCE_SUBMODULES_INCOMPLETE
     ) {
         return AppError::CapabilityUnavailable {
             capability: code.into(),
@@ -365,6 +367,8 @@ git -C "$root" config user.email test@example.com
 git -C "$root" config user.name 'Skill Deck Test'
 git -C "$root" config commit.gpgsign false
 printf '%s\n' '---' 'name: submodule-test' 'description: Test' '---' > "$root/SKILL.md"
+mkdir -p "$root/sibling"
+printf '%s\n' '---' 'name: sibling' 'description: Healthy' '---' > "$root/sibling/SKILL.md"
 git -C "$root" add .
 git -C "$root" commit -m initial
 revision=$(git -C "$root" rev-parse HEAD)
@@ -412,13 +416,52 @@ git -C "$root" commit -m submodule
                 CancellationSignal::default(),
             )
             .await;
-            assert_eq!(
-                result.err(),
-                Some(crate::error::AppError::CapabilityUnavailable {
-                    capability: "sourceSubmodulesIncomplete".into(),
-                    path: None
-                })
+            let source = result.unwrap();
+            let root = source.native_root();
+            let storage = WslPayloadSessionStorage::for_source(workspace.clone(), &source);
+            let response = scan(
+                &workspace,
+                &source,
+                ScanRequest {
+                    roots: vec![root.to_string()],
+                    stat_only_root_indexes: Default::default(),
+                    recursive: true,
+                    per_file_limit: 256 * 1024,
+                    aggregate_limit: 16 * 1024 * 1024,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(response
+                .entries
+                .iter()
+                .any(|entry| entry.relative_path == "sibling/SKILL.md"));
+            let sibling = format!("{root}/sibling");
+            for path in [root, sibling.as_str()] {
+                storage.source_metadata_fingerprint(path).await.unwrap();
+            }
+            let session_id = uuid::Uuid::new_v4().simple().to_string();
+            let blocked = PayloadStorageKey::new(&session_id, "SKILL.md");
+            let result = storage.acquire_from_source_path(&blocked, root, None).await;
+            assert!(
+                matches!(result, Err(ref error) if crate::error::SkillBlockReason::IncompleteSubmodules.matches(error)),
+                "{:?}",
+                result.err()
             );
+            let healthy = PayloadStorageKey::new(&session_id, "sibling/SKILL.md");
+            let ready = storage
+                .acquire_from_source_path(&healthy, &sibling, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.verify(&healthy).await.unwrap().unwrap(),
+                ready.manifest
+            );
+            storage.remove_session(&session_id).await.unwrap();
+            crate::application::payload_session::RetainedSourceCleanup::remove(&storage)
+                .await
+                .unwrap();
         }
         let local = super::acquire_wsl_source_native(
             workspace,

@@ -69,6 +69,7 @@ pub struct DiscoverySkillSnapshot {
 
 #[derive(Clone)]
 pub struct RetainedDiscoverySource {
+    pub(crate) incomplete_submodules: environment_engine::git_source::IncompleteSubmodules,
     location_catalog: Option<crate::core::update_locations::UpdateLocationCatalog>,
     location: DiscoverySourceLocation,
     descriptor: DiscoverySourceDescriptor,
@@ -103,6 +104,7 @@ impl RetainedDiscoverySource {
             location,
             descriptor,
             skills,
+            incomplete_submodules: Default::default(),
             location_catalog: None,
             well_known_metadata: HashMap::new(),
             member_failures: BTreeMap::new(),

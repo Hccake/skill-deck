@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_submodules_block_content_but_allow_revision_probes() {
+    fn incomplete_submodules_only_affect_intersecting_skills_and_allow_revision_probes() {
         let remote = BareSkillRepo::new(&["alpha"]);
         let child = BareSkillRepo::new(&["dependency"]);
         remote.add_submodule(&child.local_source(), "vendor/dependency");
@@ -232,29 +232,18 @@ mod tests {
                     .unwrap(),
                 revision
             );
-            let phases = std::sync::Mutex::new(Vec::new());
-            let result = transport.clone_source(
-                &url,
-                Some(&reference),
-                &|progress| phases.lock().unwrap().push(progress.phase),
-                CancellationSignal::default(),
-            );
-            assert_eq!(
-                result.err(),
-                Some(AppError::CapabilityUnavailable {
-                    capability: "sourceSubmodulesIncomplete".into(),
-                    path: None
-                }),
-                "{reference}"
-            );
-            let phases = phases.into_inner().unwrap();
-            assert!(!phases
-                .iter()
-                .any(|phase| matches!(phase, crate::core::ClonePhase::Done)));
-            assert!(matches!(
-                phases.last(),
-                Some(crate::core::ClonePhase::Error)
-            ));
+            let cloned = transport
+                .clone_source(
+                    &url,
+                    Some(&reference),
+                    &|_| {},
+                    CancellationSignal::default(),
+                )
+                .unwrap();
+            assert!(cloned.incomplete_submodules.affects(&cloned.repo_path));
+            assert!(!cloned
+                .incomplete_submodules
+                .affects(&cloned.repo_path.join("skills/alpha")));
         }
     }
 

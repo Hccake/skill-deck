@@ -12,8 +12,8 @@ describe('Git source error guidance', () => {
     ['en', 'gitSourceUrlInvalid', 'repository address is invalid'],
     ['zh-CN', 'gitSourceRefInvalid', '分支、标签或提交信息无效'],
     ['en', 'gitSourceRefInvalid', 'branch, tag, or commit is invalid'],
-    ['zh-CN', 'sourceSubmodulesIncomplete', '子模块内容尚未完整获取'],
-    ['en', 'sourceSubmodulesIncomplete', 'submodule content is incomplete'],
+    ['zh-CN', 'sourceSubmodulesIncomplete', '请在本地获取完整仓库'],
+    ['en', 'sourceSubmodulesIncomplete', 'Fetch the complete repository locally'],
   ])('explains %s %s without exposing credentials', async (language, capability, guidance) => {
     const i18n = createInstance();
     await i18n.init({ lng: language, interpolation: { escapeValue: false }, resources: { 'zh-CN': { translation: zh }, en: { translation: en } } });

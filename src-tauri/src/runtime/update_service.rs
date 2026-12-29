@@ -11,9 +11,9 @@ use crate::application::payload_session::{
 use crate::application::skill_libraries::SkillLibraryRepository;
 use crate::application::skill_source::SkillSourceModule;
 use crate::application::source_acquisition::{
-    retain_discovered_source, AcquireSelectedPayloadsRequest, GitSourceDiscovery,
-    InternalSkillVisibility, ManagedDownloadedDirectory, RetainedSourceOptions,
-    SelectedPayloadAcquisitionService, SourceDiscoveryPolicy,
+    retain_discovered_source, GitSourceDiscovery, InternalSkillVisibility,
+    ManagedDownloadedDirectory, RetainedSourceOptions, SelectedPayloadAcquisitionService,
+    SourceDiscoveryPolicy,
 };
 use crate::application::source_evidence::{
     RemoteSnapshotId, SkillRevision, SourceEvidenceCoordinator,
@@ -36,9 +36,9 @@ use crate::application::wellknown_access::WellKnownAccess;
 #[cfg(test)]
 use crate::application::wsl_source_access::UnavailableWslSourceAccess;
 use crate::application::wsl_source_access::WslSourceAccess;
-use crate::core::compute_local_ref_revision;
 use crate::core::skill_paths::normalize_skill_folder_path;
 use crate::core::source_identity::{NormalizedRef, SourceProvider};
+use crate::core::{local_git_revision, LOCAL_GIT_TIMEOUT};
 use crate::environment::planning::RuntimeTargetFactResolver;
 use crate::environment::types::EnvironmentRef;
 use crate::environment::wsl::WslRuntime;
@@ -290,15 +290,7 @@ impl RuntimeSkillSourceModule {
             let mut github_content = BTreeMap::new();
             for (locked, path) in selected_skills.into_iter().zip(selected_paths) {
                 let acquired = async {
-                    let handle = SelectedPayloadAcquisitionService::new(self.payloads.clone())
-                        .acquire(AcquireSelectedPayloadsRequest {
-                            discovery_session: discovery_session.clone(),
-                            skill_paths: vec![path],
-                        })
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or(AppError::StalePayload)?;
+                    let handle = selected.acquire_path(&discovery_session, &path).await?;
                     let lease = self.payloads.pin_verified(&handle).await?;
                     let revision = acquisition_skill_revision(provider, lease.planning_metadata())?;
                     Ok::<_, AppError>((handle, lease, revision))
@@ -340,7 +332,12 @@ impl RuntimeSkillSourceModule {
             let ref_revision = if provider == &SourceProvider::WellKnown {
                 crate::application::mutation::plan::stable_digest(&skill_revisions)?
             } else {
-                source_ref_revision(self.payloads.as_ref(), &discovery_session).await?
+                source_ref_revision(
+                    self.payloads.as_ref(),
+                    &discovery_session,
+                    cancellation.clone(),
+                )
+                .await?
             };
             let snapshot_id = RemoteSnapshotId::new(
                 group.key.normalized_ref.clone(),
@@ -623,23 +620,25 @@ impl SkillSourceModule for RuntimeSkillSourceModule {
 async fn source_ref_revision(
     payloads: &PayloadSessionManager,
     discovery: &DiscoverySessionHandle,
+    cancellation: crate::core::mutation::CancellationSignal,
 ) -> Result<String, AppError> {
     let retained = payloads.source_snapshot(discovery)?;
-    match retained.location() {
-        DiscoverySourceLocation::Native { root, ref_revision } => ref_revision
-            .clone()
-            .or_else(|| compute_local_ref_revision(root))
-            .ok_or_else(|| AppError::GitCloneFailed {
-                message: "acquired source has no resolvable HEAD revision".to_string(),
-            }),
-        DiscoverySourceLocation::WslNative { ref_revision, .. } => {
-            ref_revision
-                .clone()
-                .ok_or_else(|| AppError::GitCloneFailed {
-                    message: "acquired WSL source has no captured HEAD revision".to_string(),
-                })
-        }
+    if let Some(revision) = retained.location().ref_revision() {
+        return Ok(revision.to_owned());
     }
+    let missing_head = || AppError::GitCloneFailed {
+        message: "acquired source has no resolvable HEAD revision".into(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let DiscoverySourceLocation::Native { root, .. } = retained.location() else {
+            return Err(missing_head());
+        };
+        local_git_revision(root, "HEAD", LOCAL_GIT_TIMEOUT, &cancellation)?.ok_or_else(missing_head)
+    })
+    .await
+    .map_err(|error| AppError::ExecutionFailed {
+        message: error.to_string(),
+    })?
 }
 
 fn resolved_ref(normalized_ref: &NormalizedRef) -> String {

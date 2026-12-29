@@ -1727,7 +1727,7 @@
         "acquisitionReason": {
           "gitSourceUrlInvalid": "The repository address is invalid.",
           "gitSourceRefInvalid": "The branch, tag, or commit is invalid.",
-          "sourceSubmodulesIncomplete": "The repository's submodule content is incomplete, so this source cannot be read. Fetch the complete repository locally, then import it from the local directory.",
+          "sourceSubmodulesIncomplete": "Required Git submodules are incomplete or could not be verified. Fetch the complete repository locally, then import it from the local directory.",
           "notFound": "not found",
           "authenticationRequired": "authentication required",
           "timeout": "request timed out",

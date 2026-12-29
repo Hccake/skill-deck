@@ -1140,7 +1140,7 @@ async fn execute_business_request(
             let relative_path = posix_path(intent.relative_path);
             let mut task = tokio::task::spawn_blocking(move || {
                 let sources = source_manager.blocking_lock();
-                let source_root = sources.resolve(intent.source_id, &relative_path)?;
+                let source_root = sources.payload_root(intent.source_id, &relative_path)?;
                 payload_manager
                     .blocking_lock()
                     .acquire_from_source_with_cancel(
@@ -2179,6 +2179,10 @@ async fn send_payload_error(
 ) -> Result<(), String> {
     let (code, phase) = match error {
         SourcePayloadError::Source(SourceError::MissingSource) => ("staleSource", "payload"),
+        SourcePayloadError::Source(SourceError::SubmodulesIncomplete) => (
+            environment_protocol::SOURCE_SUBMODULES_INCOMPLETE,
+            "payload",
+        ),
         SourcePayloadError::Source(_) => ("invalidSource", "payload"),
         SourcePayloadError::Payload(PayloadError::MissingPayload)
         | SourcePayloadError::MissingPayload => ("missingPayload", "payload"),
@@ -2254,7 +2258,11 @@ async fn send_source_error(
         SourceError::Cancelled => ("cancelled", "source", Vec::new()),
         SourceError::MissingSource => ("staleSource", "source", Vec::new()),
         SourceError::DirectoryLinksUnsupported => ("sourceDirectoryLinks", "source", Vec::new()),
-        SourceError::SubmodulesIncomplete => ("sourceSubmodulesIncomplete", "source", Vec::new()),
+        SourceError::SubmodulesIncomplete => (
+            environment_protocol::SOURCE_SUBMODULES_INCOMPLETE,
+            "source",
+            Vec::new(),
+        ),
         SourceError::InvalidLocalSource
         | SourceError::InvalidRelativePath
         | SourceError::InvalidInventory => ("invalidSource", "source", Vec::new()),

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
-use crate::error::{AppError, LockConflictTarget};
+use crate::error::{AppError, LockConflictTarget, SkillBlockReason};
 
 pub use environment_engine::lock::LockSchema;
 
@@ -132,10 +132,7 @@ impl LosslessLockDocument {
         if self.skills().get(key).is_some_and(|record| {
             !environment_engine::lock::can_replace_content(key, record, replacement)
         }) {
-            return Err(AppError::CapabilityUnavailable {
-                capability: "installedSkillContentWrite".into(),
-                path: None,
-            });
+            return Err(SkillBlockReason::ProtectedInstallRecord.error());
         }
         Ok(())
     }

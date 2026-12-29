@@ -66,11 +66,11 @@ Rust 单元测试使用 `MockRuntime` 构建 Tauri 应用时，测试夹具只�
 
 `core::source_parser` 通过实际输入验证自建 GitLab、镜像站点、查询参数、fragment、编码引用及仓库相对路径；预期结果分别断言实际仓库地址、引用、目录和 Skill 选择。路径用例同时覆盖解码一次、归一化前的父目录跳转、反斜杠与混合分隔符、Windows 盘符与 UNC 形式，协议路径按相同规则在各平台运行。
 
-`environment-engine` 的 `git_source` 测试维护共享参数和子模块状态规则。`runtime::git_source` 与 Worker 的 `tests/source.rs` 使用真实离线 Git 仓库，验证普通分支、固定提交、SHA 回退、引用查询、未初始化子模块、无对应 gitlink 的 `.gitmodules` 和失败清理。子模块状态检查复用已有有界输出、超时和取消执行器；输出截断及异常状态不能作为完整内容。
+`environment-engine` 的 `git_source` 测试维护共享参数和子模块状态规则。`runtime::git_source` 与 Worker 的 `tests/source.rs` 使用真实离线 Git 仓库，验证普通分支、固定提交、SHA 回退、引用查询、未初始化子模块、无对应 gitlink 的 `.gitmodules` 和失败清理。子模块状态检查复用已有有界输出、超时和取消执行器；输出截断及异常状态不能作为完整内容。 `native_submodule` 验证无关子模块不影响安装，以及同一仓库的更新能够单独保留内容不完整的 Skill。
 
 Worker 的 `tests/stdio.rs` 通过真实协议与受控 Git 进程验证输出超限、异常状态、超时和取消，同时覆盖主进程仍在运行，以及主进程已经退出、后代仍持有 stdout 或 stderr 的情形。用例在 Worker 退出之前核对相关进程已停止、失败或取消的临时来源已清理。
 
-Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` 与 `real_wsl2_submodules_block_content_but_allow_probes_and_local_sources` 的 `--ignored` 用例，使用当前源码对应的 Worker 验证参数拒绝、子模块错误传递、独立提交查询及本地目录读取。
+Windows 显式运行 `real_wsl2_worker_completes_git_scan_payload_and_release` 与 `real_wsl2_submodules_block_content_but_allow_probes_and_local_sources` 的 `--ignored` 用例，使用当前源码对应的 Worker 验证参数拒绝、子模块错误传递、独立提交查询及本地目录读取。子模块用例从真实仓库扫描开始，检查候选指纹、受影响目录的内容获取失败和健康目录的内容获取成功。
 
 来源工作流另验证 Git、Local、Well-known 和下载来源对字符串内部标记的筛选，已安装列表保留内部 Skill。直接安装和库更新的保存路径回归包含同名根目录与镜像目录、深层路径、迁移、歧义、名称变化、读取失败、目录链接和取消；独立来源组失败时，其他来源仍可准备，失败项的文件和记录保持原样。
 

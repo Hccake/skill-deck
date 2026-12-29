@@ -26,7 +26,7 @@ use crate::core::skill_payload::compute_cli_project_hash_from_payload;
 use crate::core::skill_payload::{build_skill_payload, compute_cli_project_hash};
 use crate::core::{compute_local_tree_sha, get_owner_repo, CloneProgress, DiscoverOptions};
 use crate::environment::types::EnvironmentRef;
-use crate::error::{AppError, SourceAcquisitionFailureReason};
+use crate::error::{AppError, SkillBlockReason, SourceAcquisitionFailureReason};
 use crate::models::{AvailableSkill, ParsedSource, SourceType};
 use environment_engine::source_hash::ContentHashProfile;
 
@@ -35,6 +35,19 @@ use environment_engine::source_hash::ContentHashProfile;
 pub struct AcquireSelectedPayloadsRequest {
     pub discovery_session: DiscoverySessionHandle,
     pub skill_paths: Vec<String>,
+}
+
+/// 选择结果按请求路径排序。缺少子模块只影响对应的 Skill。
+#[derive(Debug, Serialize, Type)]
+#[serde(untagged)]
+pub enum SelectedPayload {
+    Ready(AcquiredPayloadHandle),
+    Blocked {
+        #[serde(rename = "skillPath")]
+        #[specta(rename = "skillPath")]
+        skill_path: String,
+        error: AppError,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
@@ -226,7 +239,7 @@ impl GitSourceDiscovery {
                 let git_transport = Arc::clone(&self.git_transport);
                 let clone_progress = on_progress.clone();
                 let _clone_permit = shared_source_clone_gate().acquire(&cancellation).await?;
-                let cloned = tokio::task::spawn_blocking(move || {
+                let mut cloned = tokio::task::spawn_blocking(move || {
                     git_transport.clone_source(
                         &clone_url,
                         clone_ref.as_deref(),
@@ -239,6 +252,7 @@ impl GitSourceDiscovery {
                     message: format!("native Git clone task failed: {error}"),
                 })??;
                 let root = cloned.repo_path.clone();
+                let incomplete_submodules = std::mem::take(&mut cloned.incomplete_submodules);
                 let ref_revision = cloned.ref_revision.clone();
                 parsed.apply_resolved_ref(cloned.resolved_ref.as_deref());
                 retain_discovered_source(
@@ -253,6 +267,7 @@ impl GitSourceDiscovery {
                     root,
                     cloned,
                     RetainedSourceOptions {
+                        incomplete_submodules,
                         allow_empty_catalog: policy.allow_empty_catalog,
                         full_depth: policy.full_depth,
                         internal_skill_visibility: policy.internal_skill_visibility,
@@ -363,6 +378,7 @@ pub(crate) fn source_acquisition_failure_reason(
 
 #[derive(Default)]
 pub(crate) struct RetainedSourceOptions {
+    pub(crate) incomplete_submodules: environment_engine::git_source::IncompleteSubmodules,
     pub(crate) allow_empty_catalog: bool,
     pub(crate) storage: Option<Arc<dyn PayloadSessionStorage>>,
     pub(crate) trust_metadata: Option<std::collections::HashMap<String, WellKnownTrustMetadata>>,
@@ -389,6 +405,7 @@ where
     O: Send + Sync + 'static,
 {
     let RetainedSourceOptions {
+        incomplete_submodules,
         allow_empty_catalog,
         storage,
         trust_metadata,
@@ -438,6 +455,7 @@ where
     let mut retained = RetainedDiscoverySource::new(location, descriptor, catalog, owner)
         .with_well_known_metadata(trust_metadata.clone().unwrap_or_default())
         .with_source_outcomes(member_failures, redirected_download_hosts);
+    retained.incomplete_submodules = incomplete_submodules;
     if managed_source {
         retained = retained
             .with_managed_storage(managed_bytes, Arc::new(NativeSourceCleanup(cleanup_root)));
@@ -926,171 +944,201 @@ impl SelectedPayloadAcquisitionService {
         &self,
         request: AcquireSelectedPayloadsRequest,
     ) -> Result<Vec<AcquiredPayloadHandle>, AppError> {
-        let source = self.sessions.source_snapshot(&request.discovery_session)?;
-        validate_selected_paths(&request.skill_paths)?;
-        let mut handles = Vec::with_capacity(request.skill_paths.len());
+        self.acquire_selection(request)
+            .await?
+            .into_iter()
+            .map(|item| match item {
+                SelectedPayload::Ready(handle) => Ok(handle),
+                SelectedPayload::Blocked { error, .. } => Err(error),
+            })
+            .collect()
+    }
 
-        match source.location() {
-            DiscoverySourceLocation::Native { root, .. } => {
-                for skill_path in &request.skill_paths {
-                    let skill = source
-                        .skill(skill_path)
-                        .ok_or(AppError::StalePayload)?
-                        .clone();
-                    let root = root.clone();
-                    if let Some(existing) = self
-                        .sessions
-                        .existing_payload_handle(&request.discovery_session, &skill.relative_path)?
-                    {
-                        let source_owner = source.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _source = source_owner;
-                            verified_native_skill_root(&root, &skill).map(|_| ())
-                        })
-                        .await
-                        .map_err(|error| {
-                            AppError::ExecutionFailed {
-                                message: format!("native source verification task failed: {error}"),
-                            }
-                        })??;
-                        handles.push(existing);
-                        continue;
-                    }
-                    let source = source.clone();
-                    handles.push(
-                        self.sessions
-                            .prepare_payload(
-                                &request.discovery_session,
-                                skill.relative_path.clone(),
-                                move |storage, key| async move {
-                                    let prepared = tokio::task::spawn_blocking(move || {
-                                        prepare_native_payload(&source, &root, &skill)
-                                    })
-                                    .await
-                                    .map_err(|error| AppError::ExecutionFailed {
-                                        message: format!(
-                                            "native selected payload task failed: {error}"
-                                        ),
-                                    })??;
-                                    let manifest = prepared.payload.manifest();
-                                    let total_bytes = storage.store(&key, prepared.payload).await?;
-                                    Ok(StoredPayload {
-                                        manifest,
-                                        total_bytes,
-                                        planning_metadata: prepared.metadata,
-                                    })
-                                },
-                            )
-                            .await?,
-                    );
+    pub async fn acquire_selection(
+        &self,
+        request: AcquireSelectedPayloadsRequest,
+    ) -> Result<Vec<SelectedPayload>, AppError> {
+        let source = self.selected_source(&request.discovery_session)?;
+        validate_selected_paths(&request.skill_paths)?;
+        let mut items = Vec::with_capacity(request.skill_paths.len());
+        for skill_path in request.skill_paths {
+            let skill = source
+                .skill(&skill_path)
+                .ok_or(AppError::StalePayload)?
+                .clone();
+            let item = match self
+                .acquire_one(&request.discovery_session, &source, skill)
+                .await
+            {
+                Ok(handle) => SelectedPayload::Ready(handle),
+                Err(error) if SkillBlockReason::IncompleteSubmodules.matches(&error) => {
+                    SelectedPayload::Blocked { skill_path, error }
                 }
-            }
-            DiscoverySourceLocation::WslNative {
-                distro_name,
-                linux_root,
-                ..
-            } => {
-                let expected_distro = match &request.discovery_session.environment {
-                    crate::environment::types::EnvironmentRef::Wsl { distro_name } => distro_name,
-                    crate::environment::types::EnvironmentRef::Native => {
-                        return Err(AppError::StaleEnvironment)
-                    }
-                };
-                if crate::environment::types::EnvironmentKey::wsl(distro_name)
-                    != crate::environment::types::EnvironmentKey::wsl(expected_distro)
-                {
-                    return Err(AppError::StaleEnvironment);
+                Err(error) => return Err(error),
+            };
+            items.push(item);
+        }
+        Ok(items)
+    }
+
+    pub(crate) async fn acquire_path(
+        &self,
+        discovery: &DiscoverySessionHandle,
+        path: &str,
+    ) -> Result<AcquiredPayloadHandle, AppError> {
+        let source = self.selected_source(discovery)?;
+        let skill = source.skill(path).ok_or(AppError::StalePayload)?.clone();
+        self.acquire_one(discovery, &source, skill).await
+    }
+
+    fn selected_source(
+        &self,
+        discovery: &DiscoverySessionHandle,
+    ) -> Result<RetainedDiscoverySource, AppError> {
+        let source = self.sessions.source_snapshot(discovery)?;
+        if let DiscoverySourceLocation::WslNative { distro_name, .. } = source.location() {
+            let expected_distro = match &discovery.environment {
+                crate::environment::types::EnvironmentRef::Wsl { distro_name } => distro_name,
+                crate::environment::types::EnvironmentRef::Native => {
+                    return Err(AppError::StaleEnvironment)
                 }
-                for skill_path in &request.skill_paths {
-                    let skill = source
-                        .skill(skill_path)
-                        .ok_or(AppError::StalePayload)?
-                        .clone();
-                    let linux_skill_root = format!(
-                        "{}/{}",
-                        linux_root.trim_end_matches('/'),
-                        normalize_skill_folder_path(&skill.relative_path),
-                    );
-                    if let Some(existing) = self
-                        .sessions
-                        .existing_payload_handle(&request.discovery_session, &skill.relative_path)?
-                    {
-                        let storage = self
-                            .sessions
-                            .storage_for_discovery(&request.discovery_session)?;
-                        if storage
-                            .source_metadata_fingerprint(&linux_skill_root)
-                            .await?
-                            != skill.source_metadata_fingerprint
-                        {
-                            return Err(AppError::StalePayload);
-                        }
-                        handles.push(existing);
-                        continue;
-                    }
-                    let source = source.clone();
-                    let linux_root = linux_root.clone();
-                    handles.push(
-                        self.sessions
-                            .prepare_payload(
-                                &request.discovery_session,
-                                skill.relative_path.clone(),
-                                move |storage, key| async move {
-                                    if storage
-                                        .source_metadata_fingerprint(&linux_skill_root)
-                                        .await?
-                                        != skill.source_metadata_fingerprint
-                                    {
-                                        return Err(AppError::StalePayload);
-                                    }
-                                    let upstream_revision = if requires_git_tree_revision(
-                                        &source.descriptor().source_type,
-                                    ) {
-                                        storage
-                                            .source_upstream_revision(
-                                                &linux_root,
-                                                &skill.relative_path,
-                                            )
-                                            .await?
-                                    } else {
-                                        None
-                                    };
-                                    let acquired = storage
-                                        .acquire_from_source_path(
-                                            &key,
-                                            &linux_skill_root,
-                                            Some(CancellationSignal::default()),
-                                        )
-                                        .await?;
-                                    if storage
-                                        .source_metadata_fingerprint(&linux_skill_root)
-                                        .await?
-                                        != skill.source_metadata_fingerprint
-                                    {
-                                        return Err(AppError::StalePayload);
-                                    }
-                                    let metadata = planning_metadata(
-                                        source.descriptor(),
-                                        &skill,
-                                        acquired.computed_hash,
-                                        acquired.portable_hash,
-                                        upstream_revision,
-                                        source.well_known_metadata(&skill.skill_name),
-                                    );
-                                    metadata.validate()?;
-                                    Ok(StoredPayload {
-                                        manifest: acquired.manifest,
-                                        total_bytes: acquired.total_bytes,
-                                        planning_metadata: metadata,
-                                    })
-                                },
-                            )
-                            .await?,
-                    );
-                }
+            };
+            if crate::environment::types::EnvironmentKey::wsl(distro_name)
+                != crate::environment::types::EnvironmentKey::wsl(expected_distro)
+            {
+                return Err(AppError::StaleEnvironment);
             }
         }
-        Ok(handles)
+        Ok(source)
+    }
+
+    async fn acquire_one(
+        &self,
+        discovery: &DiscoverySessionHandle,
+        source: &RetainedDiscoverySource,
+        skill: DiscoverySkillSnapshot,
+    ) -> Result<AcquiredPayloadHandle, AppError> {
+        match source.location() {
+            DiscoverySourceLocation::Native { root, .. } => {
+                let root = root.clone();
+                if let Some(existing) = self
+                    .sessions
+                    .existing_payload_handle(discovery, &skill.relative_path)?
+                {
+                    let source_owner = source.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _source = source_owner;
+                        verified_native_skill_root(&root, &skill).map(|_| ())
+                    })
+                    .await
+                    .map_err(|error| AppError::ExecutionFailed {
+                        message: format!("native source verification task failed: {error}"),
+                    })??;
+                    return Ok(existing);
+                }
+                let source = source.clone();
+                self.sessions
+                    .prepare_payload(
+                        discovery,
+                        skill.relative_path.clone(),
+                        move |storage, key| async move {
+                            let prepared = tokio::task::spawn_blocking(move || {
+                                prepare_native_payload(&source, &root, &skill)
+                            })
+                            .await
+                            .map_err(|error| {
+                                AppError::ExecutionFailed {
+                                    message: format!(
+                                        "native selected payload task failed: {error}"
+                                    ),
+                                }
+                            })??;
+                            let manifest = prepared.payload.manifest();
+                            let total_bytes = storage.store(&key, prepared.payload).await?;
+                            Ok(StoredPayload {
+                                manifest,
+                                total_bytes,
+                                planning_metadata: prepared.metadata,
+                            })
+                        },
+                    )
+                    .await
+            }
+            DiscoverySourceLocation::WslNative { linux_root, .. } => {
+                let linux_skill_root = format!(
+                    "{}/{}",
+                    linux_root.trim_end_matches('/'),
+                    normalize_skill_folder_path(&skill.relative_path),
+                );
+                if let Some(existing) = self
+                    .sessions
+                    .existing_payload_handle(discovery, &skill.relative_path)?
+                {
+                    let storage = self.sessions.storage_for_discovery(discovery)?;
+                    if storage
+                        .source_metadata_fingerprint(&linux_skill_root)
+                        .await?
+                        != skill.source_metadata_fingerprint
+                    {
+                        return Err(AppError::StalePayload);
+                    }
+                    return Ok(existing);
+                }
+                let source = source.clone();
+                let linux_root = linux_root.clone();
+                self.sessions
+                    .prepare_payload(
+                        discovery,
+                        skill.relative_path.clone(),
+                        move |storage, key| async move {
+                            if storage
+                                .source_metadata_fingerprint(&linux_skill_root)
+                                .await?
+                                != skill.source_metadata_fingerprint
+                            {
+                                return Err(AppError::StalePayload);
+                            }
+                            let upstream_revision =
+                                if requires_git_tree_revision(&source.descriptor().source_type) {
+                                    storage
+                                        .source_upstream_revision(&linux_root, &skill.relative_path)
+                                        .await?
+                                } else {
+                                    None
+                                };
+                            let acquired = storage
+                                .acquire_from_source_path(
+                                    &key,
+                                    &linux_skill_root,
+                                    Some(CancellationSignal::default()),
+                                )
+                                .await?;
+                            if storage
+                                .source_metadata_fingerprint(&linux_skill_root)
+                                .await?
+                                != skill.source_metadata_fingerprint
+                            {
+                                return Err(AppError::StalePayload);
+                            }
+                            let metadata = planning_metadata(
+                                source.descriptor(),
+                                &skill,
+                                acquired.computed_hash,
+                                acquired.portable_hash,
+                                upstream_revision,
+                                source.well_known_metadata(&skill.skill_name),
+                            );
+                            metadata.validate()?;
+                            Ok(StoredPayload {
+                                manifest: acquired.manifest,
+                                total_bytes: acquired.total_bytes,
+                                planning_metadata: metadata,
+                            })
+                        },
+                    )
+                    .await
+            }
+        }
     }
 }
 
@@ -1110,9 +1158,13 @@ fn prepare_native_payload(
     skill: &DiscoverySkillSnapshot,
 ) -> Result<PreparedNativePayload, AppError> {
     let (physical_root, source_root) = verified_native_skill_root(root, skill)?;
+    if source.incomplete_submodules.affects(&source_root) {
+        return Err(SkillBlockReason::IncompleteSubmodules.error());
+    }
     let payload = build_skill_payload(&source_root)?;
     let upstream_revision = requires_git_tree_revision(&source.descriptor().source_type)
         .then(|| compute_local_tree_sha(&physical_root, &skill.relative_path))
+        .transpose()?
         .flatten();
     let metadata = planning_metadata(
         source.descriptor(),

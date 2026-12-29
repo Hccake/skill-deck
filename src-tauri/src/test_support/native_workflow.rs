@@ -6512,23 +6512,68 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
-    async fn native_submodule_failure_preserves_installation_and_allows_an_independent_source() {
+    async fn native_selected_payloads_isolate_an_incomplete_submodule() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let child = FileBareSkillRepo::new(&["example"]);
+        fixture
+            .remote
+            .add_submodule(&child.local_source(), "skills/alpha/vendor");
+        let discovery = fixture.discover_install_source("main").await;
+        let service = SelectedPayloadAcquisitionService::new(fixture.payloads.clone());
+        for names in [["alpha", "beta"], ["beta", "alpha"]] {
+            let items = service
+                .acquire_selection(AcquireSelectedPayloadsRequest {
+                    discovery_session: discovery.discovery_session.clone(),
+                    skill_paths: names
+                        .iter()
+                        .map(|name| format!("skills/{name}/SKILL.md"))
+                        .collect(),
+                })
+                .await
+                .unwrap();
+            let items = serde_json::to_value(items).unwrap();
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(items[i]["skillPath"], format!("skills/{name}/SKILL.md"));
+                if *name == "alpha" {
+                    assert_eq!(
+                        items[i]["error"]["data"]["capability"],
+                        "sourceSubmodulesIncomplete"
+                    );
+                } else {
+                    assert!(items[i]["payloadId"].is_string());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_submodule_outside_selected_skill_does_not_block_installation() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        let child = FileBareSkillRepo::new(&["example"]);
+        fixture
+            .remote
+            .add_submodule(&child.local_source(), "examples/vendor library");
+        fixture.install_names("main", &["alpha"], false).await;
+        assert!(fixture
+            .project_path
+            .join(".agents/skills/alpha/SKILL.md")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn native_submodule_failure_preserves_installation_and_allows_a_sibling_skill() {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
         fixture.install().await;
         let healthy = FileBareSkillRepo::new(&["beta"]);
         fixture.remote.publish_change("beta");
-        let healthy_commit = crate::core::compute_local_ref_revision(&fixture.remote.work).unwrap();
         let lock_path = fixture.project_path.join("skills-lock.json");
-        let mut before = read_json(&lock_path).unwrap();
-        before["skills"]["beta"]["ref"] = json!(healthy_commit);
-        before["skills"]["beta"]["refKind"] = json!("commit");
-        fs::write(&lock_path, serde_json::to_vec(&before).unwrap()).unwrap();
+        let before = read_json(&lock_path).unwrap();
         let before_bytes = fs::read(&lock_path).unwrap();
         let alpha_path = fixture.project_path.join(".custom/skills/alpha/SKILL.md");
         let alpha_before = fs::read(&alpha_path).unwrap();
         fixture
             .remote
-            .add_submodule(&healthy.local_source(), "vendor/dependency");
+            .add_submodule(&healthy.local_source(), "skills/alpha/vendor/dependency");
         let checked = fixture
             .check_service()
             .check(&UpdateCheckRequest {
