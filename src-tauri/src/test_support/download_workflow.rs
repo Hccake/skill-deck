@@ -119,9 +119,17 @@ async fn native_download_install_check_preview_and_update_preserve_scope_and_sou
     for global in [true, false] {
         for archive in [false, true] {
             for redirected in [false, true] {
-                verify_download_workflow(global, archive, redirected).await?;
+                verify_download_workflow(global, archive, redirected, false).await?;
             }
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_time_download_cannot_inherit_an_orphan_git_record() -> Result<(), AppError> {
+    for global in [true, false] {
+        verify_download_workflow(global, false, false, true).await?;
     }
     Ok(())
 }
@@ -130,6 +138,7 @@ async fn verify_download_workflow(
     global: bool,
     archive: bool,
     redirected: bool,
+    orphan_record: bool,
 ) -> Result<(), AppError> {
     let temp = tempfile::tempdir()?;
     let project_path = temp.path().join("project");
@@ -173,7 +182,10 @@ async fn verify_download_workflow(
     ));
     let execution =
         RuntimeExecutionDependencies::new(environment.clone(), temp.path().join("recovery"))?;
-    let remote = DownloadFixture::new(archive, redirected);
+    let mut remote = DownloadFixture::new(archive, redirected);
+    if orphan_record {
+        remote.url.push_str("?token=temporary");
+    }
     let transport: Arc<dyn crate::application::git_transport::GitSourceTransport> =
         Arc::new(UnavailableGitSourceTransport);
     let fetched = SourceDiscoveryService::new(
@@ -232,6 +244,37 @@ async fn verify_download_workflow(
         agent_selection: selection,
         acknowledge_redirect: redirected,
     };
+    if orphan_record {
+        let mut entry = json!({"source":"old/repo","sourceType":"github","skillPath":"skills/demo/SKILL.md","commit":"a".repeat(40)});
+        if global {
+            entry["skillFolderHash"] = json!("b".repeat(40));
+        } else {
+            entry["computedHash"] = json!("b".repeat(64));
+        }
+        let original = json!({"version":if global {3} else {2}, "skills":{"demo":entry}});
+        write_json(&lock_path, &original)?;
+        let InstallPreviewOutcome::Ready { preview } = installer.preview(&install_request).await?
+        else {
+            panic!("expected a blocked download preview");
+        };
+        assert!(!preview.skills[0].blocking_reasons.is_empty());
+        assert!(matches!(
+            installer
+                .execute(
+                    &install_request,
+                    preview.token,
+                    CancellationSignal::default()
+                )
+                .await,
+            Err(AppError::DirectDownloadConflict { .. })
+        ));
+        assert!(!root.join("demo").exists());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(lock_path)?)?,
+            original
+        );
+        return Ok(());
+    }
     let InstallPreviewOutcome::Ready { preview } = installer.preview(&install_request).await?
     else {
         panic!("ready download installation");

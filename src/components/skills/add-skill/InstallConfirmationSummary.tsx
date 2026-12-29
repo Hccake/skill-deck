@@ -60,14 +60,16 @@ export function InstallConfirmationSummary({state,isPreparing,blockedSkills,over
         <h2 data-skill-list-heading>{t('addSkill.confirm.itemsTitle')}</h2>
         <span data-install-skill-total>{t('addSkill.confirm.overview.skillCount',{count:state.selectedSkills.length})}</span>
       </div>
+      {blockedSkills.size>0?<p className="install-summary-note" role="status">{t('addSkill.confirm.partial',{ready:state.selectedSkills.length-blockedSkills.size,skipped:blockedSkills.size})}</p>:null}
       {overwriteCount>0?<p className="install-summary-note">{t('addSkill.confirm.overwriteSkills',{count:overwriteCount})}</p>:null}
       <ul ref={skillsRef} id={`${id}-skills`} className="install-skill-list" data-columns={skillColumns} style={{gridTemplateColumns:`repeat(${skillColumns},minmax(0,1fr))`}}>
         {visibleSkills.map(name=>{
           const candidate=candidates.get(name),prepared=preparedByName.get(name);
+          const blockedReason=!prepared?'missingSubmodule':prepared.blockingReasons?.includes('capabilityUnavailable')?'protectedSource':'directDownloadConflict';
           return <li key={name} data-install-skill={name} className={attentionNames.has(name)?'install-skill-attention':undefined}>
             <Package className="size-4 shrink-0 text-muted-foreground" aria-hidden="true"/>
             {isPreparing?<Skeleton className="h-4 w-32"/>:<OverflowTooltip content={name}><span className="install-item-name truncate" tabIndex={0} translate="no">{name}</span></OverflowTooltip>}
-            {blockedSkills.has(name)?<Badge variant="destructive">{t('addSkill.confirm.directDownloadConflict')}</Badge>
+            {blockedSkills.has(name)?<Badge variant="destructive">{t(`addSkill.confirm.${blockedReason}`)}</Badge>
               :prepared?.overridesLibrary?<Badge variant="outline">{t('addSkill.confirm.libraryOverrideBadge')}</Badge>
               :prepared?.replacesDependency?<Badge variant="outline">{t('addSkill.confirm.dependencyOverrideTitle')}</Badge>
               :(state.overwrites[name]??[]).length>0?<Badge variant="outline">{t('addSkill.confirm.overwriteGroup')}</Badge>:null}

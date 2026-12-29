@@ -125,9 +125,7 @@ export function canProceedForStep(state: WizardState): boolean {
       return true;
     case 'confirm':
       return state.preparation.status === 'ready'
-        && (state.preparation.prepared.preview.skills?.every(
-          (skill) => (skill.blockingReasons?.length ?? 0) === 0,
-        ) ?? true)
+        && state.preparation.prepared.preview.skills.some(skill => !skill.blockingReasons?.length)
         && (!state.redirectedDownloadHost || state.redirectAcknowledged === true);
     default:
       return false;

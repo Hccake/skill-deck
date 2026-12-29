@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use crate::application::agent_selection::{
 use crate::application::mutation::executor::MutationPlanExecutor;
 use crate::application::mutation::plan::{MutationPlan, PreviewToken};
 use crate::application::mutation::planning::validate_exact_preview;
-use crate::application::mutation::result::{MutationUnitResult, OperationErrorCode};
+use crate::application::mutation::result::{
+    ErrorReport, MutationUnitResult, MutationUnitStatus, OperationErrorCode,
+};
 use crate::application::payload_session::{
     AcquiredPayloadHandle, DiscoverySessionHandle, PayloadSessionManager, PinnedPayloadLease,
 };
@@ -84,6 +86,12 @@ pub struct InstallResponse {
 
 pub type InstallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub struct RebuiltInstall {
+    pub token: PreviewToken,
+    pub plan: MutationPlan,
+    pub blocked: BTreeMap<usize, (String, AppError)>,
+}
+
 pub trait InstallPlanner: Send + Sync {
     fn preview<'a>(
         &'a self,
@@ -95,7 +103,7 @@ pub trait InstallPlanner: Send + Sync {
         &'a self,
         request: &'a InstallRequest,
         payloads: Vec<PinnedPayloadLease>,
-    ) -> InstallFuture<'a, Result<(PreviewToken, MutationPlan), AppError>>;
+    ) -> InstallFuture<'a, Result<RebuiltInstall, AppError>>;
 }
 
 type SourceSuppressionClearer =
@@ -149,10 +157,24 @@ where
         let payloads = self
             .pin_request_payloads(request, Some(cancellation.clone()))
             .await?;
-        let (actual_token, plan) = self.planner.rebuild(request, payloads).await?;
-        validate_exact_preview(&expected_token, &actual_token)?;
+        let rebuilt = self.planner.rebuild(request, payloads).await?;
+        validate_exact_preview(&expected_token, &rebuilt.token)?;
+        let executed = self.executor.execute(rebuilt.plan, cancellation).await;
+        let units = if rebuilt.blocked.is_empty() {
+            executed
+        } else {
+            // 执行器按计划顺序返回结果。被跳过的项仍占用原请求中的位置。
+            let mut pending = executed.into_iter();
+            let mut blocked = rebuilt.blocked;
+            (0..request.skills.len())
+                .filter_map(|index| match blocked.remove(&index) {
+                    Some((name, error)) => Some(skipped_install(request, name, error)),
+                    None => pending.next(),
+                })
+                .collect()
+        };
         let mut response = InstallResponse {
-            units: self.executor.execute(plan, cancellation).await,
+            units,
             warnings: Vec::new(),
         };
         if self.clear_source_suppression_after_success(request, &response) {
@@ -201,6 +223,31 @@ where
             payloads.push(lease);
         }
         Ok(payloads)
+    }
+}
+
+fn skipped_install(
+    request: &InstallRequest,
+    skill_name: String,
+    error: AppError,
+) -> MutationUnitResult {
+    MutationUnitResult {
+        unit_id: format!("skipped:{skill_name}"),
+        skill_name,
+        target: request.context.clone(),
+        status: MutationUnitStatus::Skipped,
+        source: None,
+        retryable: false,
+        lock_committed: false,
+        actual_mode: None,
+        fallback_reason: None,
+        agent_targets: Vec::new(),
+        warnings: Vec::new(),
+        error: Some(ErrorReport::from_app_error(
+            error,
+            Some(request.context.clone()),
+        )),
+        recovery: None,
     }
 }
 
@@ -379,12 +426,13 @@ mod tests {
             &'a self,
             _request: &'a InstallRequest,
             payloads: Vec<PinnedPayloadLease>,
-        ) -> InstallFuture<'a, Result<(PreviewToken, MutationPlan), AppError>> {
+        ) -> InstallFuture<'a, Result<RebuiltInstall, AppError>> {
             self.rebuilds.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                Ok((
-                    self.preview.token.clone(),
-                    MutationPlan {
+                Ok(RebuiltInstall {
+                    token: self.preview.token.clone(),
+                    blocked: BTreeMap::new(),
+                    plan: MutationPlan {
                         kind: crate::core::mutation::MutationKind::Install,
                         operation_id: "operation-1".to_string(),
                         payloads: payloads
@@ -393,7 +441,7 @@ mod tests {
                             .collect(),
                         units: Vec::new(),
                     },
-                ))
+                })
             })
         }
     }

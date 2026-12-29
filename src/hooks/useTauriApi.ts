@@ -24,7 +24,7 @@ import type {
   ManageAgentsPreviewOutcome, ManageAgentsRequest, ManageAgentsResponse,
   CopyAgentSelectionSnapshot, CopyRequest, CopyPreviewOutcome, CopyExecutionRequest, CopyResponse,
   ConfigResourceKind,
-  AcquireSelectedPayloadsRequest, AcquiredPayloadHandle,
+  AcquireSelectedPayloadsRequest, AcquiredPayloadHandle, SelectedPayload,
   RecoveryResourceId, RecoveryResourceStatus,
   ApplicationUpdateInfo, ApplicationUpdateProgress, ApplicationUpdateResult,
   GithubCredentialClearResult, GithubCredentialSaveResult, GithubCredentialStatus,
@@ -423,7 +423,7 @@ export async function clearGithubCredential(): Promise<GithubCredentialClearResu
 
 export async function acquireSelectedPayloads(
   request: AcquireSelectedPayloadsRequest,
-): Promise<AcquiredPayloadHandle[]> {
+): Promise<SelectedPayload[]> {
   return unwrap(await commands.acquireSelectedPayloads(request));
 }
 

@@ -70,7 +70,7 @@ vi.mock('@/components/skills/add-skill/ConfirmStep', () => ({
       <button type="button" onClick={() => updateState({
         preparation: {
           status: 'ready',
-          prepared: { request: {} as never, preview: {} as never },
+          prepared: { request: {} as never, preview: { skills: [{ skillName: 'demo', blockingReasons: [] }] } as never },
         },
       })}>
         prepare-install

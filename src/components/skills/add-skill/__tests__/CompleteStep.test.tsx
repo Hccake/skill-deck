@@ -75,6 +75,28 @@ function state(response: InstallResponse): WizardState {
 }
 
 describe('CompleteStep', () => {
+  it('names the unavailable Skill separately from successful writes', () => {
+    const current = state({ warnings: [], units: [unit('succeeded')] });
+    current.preparation = { status: 'ready', prepared: {
+      request: {} as never, preview: {} as never,
+      unavailable: [{ skillName: 'broken', error: { kind: 'capabilityUnavailable', data: {
+        capability: 'sourceSubmodulesIncomplete', path: null,
+      } } }],
+    } };
+    render(<CompleteStep state={current} />);
+    expect(screen.getByText('addSkill.complete.withSkipped:{"installed":1,"skipped":1}')).toBeDefined();
+    expect(screen.getByText('broken')).toBeDefined();
+    expect(screen.queryByText('crossStorage.failureGuidance')).toBeNull();
+  });
+
+  it('counts planned skips separately from failed writes', () => {
+    render(<CompleteStep state={state({ warnings: [], units: [
+      unit('succeeded'), unit('skipped', { skillName: 'protected', unitId: 'skipped:protected' }),
+    ] })} />);
+    expect(screen.getByText('addSkill.complete.withSkipped:{"installed":1,"skipped":1}')).toBeDefined();
+    expect(screen.queryByText('crossStorage.failureGuidance')).toBeNull();
+  });
+
   it('renders authoritative succeeded and failed mutation units', () => {
     render(
       <CompleteStep

@@ -3324,6 +3324,34 @@ mod update_lifecycle {
     }
 
     #[tokio::test]
+    async fn native_batch_install_reports_protected_git_record_and_installs_other_skill() {
+        let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
+        fixture.install_names("main", &["alpha"], false).await;
+        let path = fixture.project_path.join("skills-lock.json");
+        let mut lock = read_json(&path).unwrap();
+        let alpha = &mut lock["skills"]["alpha"];
+        alpha["source"] = json!("https://example.invalid/other.git");
+        alpha["sourceUrl"] = alpha["source"].clone();
+        write_json(&path, &lock).unwrap();
+        let local = fixture.project_path.join(".agents/skills/alpha/SKILL.md");
+        fs::write(&local, "local edits").unwrap();
+        let units = fixture
+            .install_units("main", &["alpha", "beta"], true)
+            .await
+            .unwrap();
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].skill_name, "alpha");
+        assert_eq!(units[0].status, MutationUnitStatus::Skipped);
+        assert!(!units[0].lock_committed);
+        assert_eq!(units[1].skill_name, "beta");
+        assert_eq!(units[1].status, MutationUnitStatus::Succeeded);
+        let after = read_json(&path).unwrap();
+        assert_eq!(after["skills"]["alpha"], lock["skills"]["alpha"]);
+        assert!(after["skills"]["beta"]["commit"].is_string());
+        assert_eq!(fs::read_to_string(local).unwrap(), "local edits");
+    }
+
+    #[tokio::test]
     async fn native_git_reinstall_advances_commit_and_pins_new_batch_members() {
         let fixture = UpdateLifecycleFixture::new(["alpha", "beta"]).await;
         let path = fixture.project_path.join("skills-lock.json");

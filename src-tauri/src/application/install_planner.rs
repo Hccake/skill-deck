@@ -4,11 +4,11 @@ use std::sync::Arc;
 use crate::application::agent_selection::{
     build_agent_selection_catalog, resolve_agent_selection_submission, AgentSelectionCatalog,
     AgentSelectionResolution, DirectoryContentKind, DirectoryPlacementId,
-    InstallAgentSelectionSnapshot,
+    InstallAgentSelectionSnapshot, ResolvedAgentSelection,
 };
 use crate::application::install::{
     InstallFuture, InstallPlanner, InstallPreview, InstallPreviewOutcome, InstallRequest,
-    InstallSkillPreview,
+    InstallSkillPreview, RebuiltInstall,
 };
 use crate::application::installed_skill_resolver::{
     InstalledSkillResolver, ResolvedInstalledSkill, SkillDirectoryName,
@@ -16,13 +16,12 @@ use crate::application::installed_skill_resolver::{
 #[cfg(test)]
 use crate::application::library_candidates::EmptyLibraryCandidateSource;
 use crate::application::library_candidates::{LibraryCandidateSnapshot, LibraryCandidateSource};
-use crate::application::mutation::plan::{
-    stable_digest, MutationPlan, PreparedEntryAction, PreviewToken,
-};
+use crate::application::mutation::plan::{stable_digest, PreparedEntryAction, PreviewToken};
 use crate::application::mutation::planning::{
     assemble_plan, issue_preview_token, MutationPlanDraft, MutationUnitDraft,
     PreparedMutationEntries, PreviewTokenDraft,
 };
+use crate::application::mutation::result::OperationErrorCode;
 use crate::application::payload_session::{PayloadSessionManager, PinnedPayloadLease};
 use crate::application::planning_facts::{ScopePlanningSnapshot, ScopePlanningSnapshotSource};
 use crate::application::scope_skill_planning::{
@@ -32,12 +31,12 @@ use crate::application::scope_skill_planning::{
 use crate::application::skill_changes::ValidatedSkillPayload;
 use crate::application::skill_paths::SkillPathObserver;
 use crate::core::lossless_lock::LockSchema;
-use crate::core::skill_payload::{validate_manifest_for_target, PayloadId, TargetPathProfile};
+use crate::core::skill_payload::{validate_manifest_for_target, TargetPathProfile};
 use crate::environment::content_manifest::ContentManifestReader;
 use crate::environment::planning::{ResolvedTargetFact, TargetEntryKind, TargetFactResolver};
 use crate::environment::runtime::ExecutionBackend;
 use crate::environment::types::same_environment_identity;
-use crate::error::AppError;
+use crate::error::{AppError, SkillBlockReason};
 use crate::models::InstallMode;
 #[cfg(test)]
 use crate::models::InstallTargetInfo;
@@ -81,9 +80,10 @@ where
         payloads: Vec<PinnedPayloadLease>,
     ) -> InstallFuture<'a, Result<InstallPreviewOutcome, AppError>> {
         Box::pin(async move {
-            match self.build(request, payloads, false).await? {
+            let (facts, payloads) = self.validate_inputs(request, payloads).await?;
+            match self.plan(request, facts, payloads).await? {
                 BuiltInstallOutcome::Ready(built) => Ok(InstallPreviewOutcome::Ready {
-                    preview: built.preview,
+                    preview: built.into_preview(),
                 }),
                 BuiltInstallOutcome::SelectionStale(snapshot) => {
                     Ok(InstallPreviewOutcome::SelectionStale { snapshot })
@@ -96,23 +96,71 @@ where
         &'a self,
         request: &'a InstallRequest,
         payloads: Vec<PinnedPayloadLease>,
-    ) -> InstallFuture<'a, Result<(PreviewToken, MutationPlan), AppError>> {
+    ) -> InstallFuture<'a, Result<RebuiltInstall, AppError>> {
         Box::pin(async move {
-            let BuiltInstallOutcome::Ready(built) = self.build(request, payloads, true).await?
-            else {
-                return Err(AppError::StaleTarget);
-            };
-            Ok((
-                built.preview.token,
-                built.plan.expect("execute build produces a plan"),
-            ))
+            let (facts, payloads) = self.validate_inputs(request, payloads).await?;
+            self.require_redirect_confirmation(request, &payloads)?;
+            match self.plan(request, facts, payloads).await? {
+                BuiltInstallOutcome::Ready(built) => built.into_execution(),
+                BuiltInstallOutcome::SelectionStale(_) => Err(AppError::StaleTarget),
+            }
         })
     }
 }
 
 struct BuiltInstall {
-    preview: InstallPreview,
-    plan: Option<MutationPlan>,
+    token: PreviewToken,
+    items: Vec<InstallDecision>,
+}
+
+struct InstallDecision {
+    preview: InstallSkillPreview,
+    task: Result<MutationUnitDraft, AppError>,
+    payload: PinnedPayloadLease,
+    eve_payload: Option<PinnedPayloadLease>,
+}
+
+impl BuiltInstall {
+    fn into_preview(self) -> InstallPreview {
+        InstallPreview {
+            token: self.token,
+            skills: self.items.into_iter().map(|item| item.preview).collect(),
+        }
+    }
+
+    fn into_execution(self) -> Result<RebuiltInstall, AppError> {
+        let mut blocked = BTreeMap::new();
+        let mut units = Vec::new();
+        let mut payloads = BTreeMap::new();
+        for (index, item) in self.items.into_iter().enumerate() {
+            match item.task {
+                Ok(unit) => {
+                    units.push(unit);
+                    for lease in std::iter::once(item.payload).chain(item.eve_payload) {
+                        payloads.insert(lease.manifest().payload_id().clone(), lease);
+                    }
+                }
+                Err(error) => {
+                    blocked.insert(index, (item.preview.skill_name, error));
+                }
+            }
+        }
+        if units.is_empty() {
+            return Err(blocked
+                .into_values()
+                .next()
+                .map_or(AppError::StaleTarget, |(_, error)| error));
+        }
+        Ok(RebuiltInstall {
+            token: self.token,
+            plan: assemble_plan(MutationPlanDraft {
+                kind: crate::core::mutation::MutationKind::Install,
+                payloads,
+                units,
+            }),
+            blocked,
+        })
+    }
 }
 
 enum BuiltInstallOutcome {
@@ -121,8 +169,8 @@ enum BuiltInstallOutcome {
 }
 
 struct SkillSeed {
-    original_payload_index: usize,
-    eve_payload_index: Option<usize>,
+    payload: ValidatedSkillPayload,
+    eve_payload: Option<PinnedPayloadLease>,
     placements: Vec<InstallSkillPlacement>,
     other_legacy_owner: Option<String>,
 }
@@ -145,19 +193,26 @@ where
     F: ScopePlanningSnapshotSource,
     T: TargetFactResolver + ContentManifestReader,
 {
-    async fn build(
+    async fn validate_inputs(
         &self,
         request: &InstallRequest,
         payloads: Vec<PinnedPayloadLease>,
-        include_plan: bool,
-    ) -> Result<BuiltInstallOutcome, AppError> {
+    ) -> Result<(ScopePlanningSnapshot, Vec<ValidatedSkillPayload>), AppError> {
         let facts = self.facts.snapshot(&request.context).await?;
         let payloads = validate_install_payloads(request, payloads).await?;
         validate_facts(request, &facts, &payloads)?;
+        Ok((facts, payloads))
+    }
+
+    fn require_redirect_confirmation(
+        &self,
+        request: &InstallRequest,
+        payloads: &[ValidatedSkillPayload],
+    ) -> Result<(), AppError> {
         let uses_direct_download = payloads
             .iter()
             .any(|payload| payload.source().update.source_type == "download");
-        if include_plan && uses_direct_download && !request.acknowledge_redirect {
+        if uses_direct_download && !request.acknowledge_redirect {
             let redirected_download_host = self
                 .payloads
                 .source_snapshot(&request.discovery_session)?
@@ -168,6 +223,15 @@ where
                 return Err(AppError::DirectDownloadRedirectConfirmationRequired { host });
             }
         }
+        Ok(())
+    }
+
+    async fn plan(
+        &self,
+        request: &InstallRequest,
+        facts: ScopePlanningSnapshot,
+        payloads: Vec<ValidatedSkillPayload>,
+    ) -> Result<BuiltInstallOutcome, AppError> {
         let catalog = build_agent_selection_catalog(
             &request.context,
             &facts.agent_runtime,
@@ -188,80 +252,10 @@ where
                     ));
                 }
             };
-        let selected = selection
-            .selected_options()
+        let mut seeds = self.prepare_skills(&facts, payloads, &selection).await?;
+        let directory_names = seeds
             .iter()
-            .map(|option| &option.public.id)
-            .collect::<BTreeSet<_>>();
-        let has_eve_targets = selection
-            .selected_options()
-            .iter()
-            .any(|option| option.placement.content.uses_eve_payload());
-
-        let original_payload_count = payloads.len();
-        let collection = SkillPathObserver::resolve_installed_collection(
-            &facts.resolved_context,
-            &facts.revisions.environment,
-        )?;
-        let mut derived_payloads = Vec::new();
-        let mut validated_payloads = Vec::with_capacity(original_payload_count);
-        let mut seeds = Vec::with_capacity(original_payload_count);
-        for (original_payload_index, payload) in payloads.into_iter().enumerate() {
-            let eve_payload_index = if has_eve_targets {
-                let derived = crate::core::eve::derive_eve_skill_payload(payload.payload())?;
-                let derived = self
-                    .payloads
-                    .pin_derived_payload(payload.lease(), "eve", derived)
-                    .await?;
-                let index = derived_payloads.len();
-                derived_payloads.push(derived);
-                Some(index)
-            } else {
-                None
-            };
-            validated_payloads.push(payload);
-            seeds.push(SkillSeed {
-                original_payload_index,
-                eve_payload_index,
-                placements: Vec::new(),
-                other_legacy_owner: None,
-            });
-        }
-        let prepared_targets = SkillPathObserver::resolve_install_targets(
-            &self.targets,
-            &collection,
-            validated_payloads
-                .iter()
-                .map(|payload| payload.name().to_string())
-                .collect(),
-            facts.lock_document.skills().keys().cloned(),
-            None,
-        )
-        .await?;
-        if prepared_targets.len() != seeds.len() {
-            return Err(AppError::StaleTarget);
-        }
-        let mut payloads = Vec::with_capacity(original_payload_count);
-        let mut canonical_skills = Vec::with_capacity(original_payload_count);
-        for ((seed, payload), target) in seeds
-            .iter_mut()
-            .zip(validated_payloads)
-            .zip(prepared_targets)
-        {
-            seed.other_legacy_owner = target.other_legacy_owner;
-            seed.placements.push(InstallSkillPlacement {
-                id: DirectoryPlacementId::Standard,
-                fact: target.target,
-                content: DirectoryContentKind::Original,
-                direct: true,
-            });
-            canonical_skills.push(target.skill_name);
-            payloads.push(payload);
-        }
-
-        let directory_names = canonical_skills
-            .iter()
-            .map(|skill| SkillDirectoryName::try_from(skill.as_str()))
+            .map(|seed| SkillDirectoryName::try_from(seed.payload.name()))
             .collect::<Result<Vec<_>, _>>()?;
         let library_candidate_sets = self
             .library_candidates
@@ -270,12 +264,170 @@ where
         if library_candidate_sets.len() != seeds.len() {
             return Err(AppError::StaleTarget);
         }
+        self.observe_placements(
+            request,
+            &facts,
+            &catalog,
+            &selection,
+            &mut seeds,
+            &directory_names,
+        )
+        .await?;
+        self.verify_directories(&facts, &catalog, &seeds, &library_candidate_sets)
+            .await?;
+        validate_payload_targets(&seeds).await?;
+        let installed = seeds
+            .iter()
+            .zip(&library_candidate_sets)
+            .map(|(seed, libraries)| {
+                let name = seed.payload.name();
+                InstalledSkillResolver::resolve(name, &facts.lock_document)?.at_observed_targets(
+                    &facts.lock_document,
+                    seed.placements.iter().map(|entry| &entry.fact),
+                    seed.other_legacy_owner.as_ref(),
+                    |fact| {
+                        libraries
+                            .candidates()
+                            .recognized()
+                            .iter()
+                            .any(|candidate| candidate.matches_target(fact))
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let candidate_digests = library_candidate_sets
+            .iter()
+            .map(library_snapshot_digest)
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let observed_state_digest = stable_digest(&(
+            facts.lock_document.version()?,
+            installed
+                .iter()
+                .map(|skill| skill.records(&facts.lock_document))
+                .collect::<Vec<_>>(),
+            seeds
+                .iter()
+                .flat_map(|seed| {
+                    seed.placements
+                        .iter()
+                        .map(|entry| (&entry.fact.key, &entry.fact.fingerprint))
+                })
+                .collect::<Vec<_>>(),
+            candidate_digests,
+        ))?;
 
+        let mut items = Vec::with_capacity(seeds.len());
+        for ((seed, libraries), installed) in seeds
+            .into_iter()
+            .zip(&library_candidate_sets)
+            .zip(installed)
+        {
+            items.push(
+                self.decide(request, &facts, &catalog, seed, libraries, installed)
+                    .await?,
+            );
+        }
+        let blocked = items
+            .iter()
+            .filter_map(|item| {
+                item.task
+                    .as_ref()
+                    .err()
+                    .map(|e| (&item.preview.skill_name, e))
+            })
+            .collect::<Vec<_>>();
+        let token = issue_preview_token(PreviewTokenDraft {
+            kind: crate::core::mutation::MutationKind::Install,
+            request,
+            revisions: facts.revisions,
+            observed_state_digest: stable_digest(&(observed_state_digest, blocked))?,
+            planner_contract_version: 4,
+        })?;
+        Ok(BuiltInstallOutcome::Ready(BuiltInstall { token, items }))
+    }
+
+    async fn prepare_skills(
+        &self,
+        facts: &ScopePlanningSnapshot,
+        payloads: Vec<ValidatedSkillPayload>,
+        selection: &ResolvedAgentSelection,
+    ) -> Result<Vec<SkillSeed>, AppError> {
+        let has_eve_targets = selection
+            .selected_options()
+            .iter()
+            .any(|option| option.placement.content.uses_eve_payload());
+        let collection = SkillPathObserver::resolve_installed_collection(
+            &facts.resolved_context,
+            &facts.revisions.environment,
+        )?;
+        let mut seeds = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let eve_payload = if has_eve_targets {
+                let derived = crate::core::eve::derive_eve_skill_payload(payload.payload())?;
+                Some(
+                    self.payloads
+                        .pin_derived_payload(payload.lease(), "eve", derived)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            seeds.push(SkillSeed {
+                payload,
+                eve_payload,
+                placements: Vec::new(),
+                other_legacy_owner: None,
+            });
+        }
+        let prepared_targets = SkillPathObserver::resolve_install_targets(
+            &self.targets,
+            &collection,
+            seeds
+                .iter()
+                .map(|seed| seed.payload.name().to_string())
+                .collect(),
+            facts.lock_document.skills().keys().cloned(),
+            None,
+        )
+        .await?;
+        if prepared_targets.len() != seeds.len() {
+            return Err(AppError::StaleTarget);
+        }
+        for (seed, target) in seeds.iter_mut().zip(prepared_targets) {
+            if target.skill_name != seed.payload.name() {
+                return Err(AppError::StaleTarget);
+            }
+            seed.other_legacy_owner = target.other_legacy_owner;
+            seed.placements.push(InstallSkillPlacement {
+                id: DirectoryPlacementId::Standard,
+                fact: target.target,
+                content: DirectoryContentKind::Original,
+                direct: true,
+            });
+        }
+        Ok(seeds)
+    }
+
+    async fn observe_placements(
+        &self,
+        request: &InstallRequest,
+        facts: &ScopePlanningSnapshot,
+        catalog: &AgentSelectionCatalog,
+        selection: &ResolvedAgentSelection,
+        seeds: &mut [SkillSeed],
+        directory_names: &[SkillDirectoryName],
+    ) -> Result<(), AppError> {
+        let selected = selection
+            .selected_options()
+            .iter()
+            .map(|option| &option.public.id)
+            .collect::<BTreeSet<_>>();
         let mut option_batches = Vec::with_capacity(seeds.len());
         let mut option_destinations = Vec::new();
         let mut single_files = Vec::new();
         let mut legacy = crate::application::skill_paths::LegacyDirectories::default();
-        for (name, install_dir_name) in canonical_skills.iter().zip(&directory_names) {
+        for (seed, install_dir_name) in seeds.iter().zip(directory_names) {
+            let name = seed.payload.name();
             let options = catalog
                 .options()
                 .map(|option| {
@@ -295,7 +447,7 @@ where
                     let owner = crate::application::scope_skill_placements::legacy_owner(
                         name,
                         &option.placement.id,
-                        &catalog,
+                        catalog,
                         &facts.lock_document,
                     )?;
                     legacy.add(
@@ -335,6 +487,9 @@ where
             .await?;
         let mut option_facts = option_facts.into_iter();
         for (seed, options) in seeds.iter_mut().zip(option_batches) {
+            if seed.other_legacy_owner.is_none() {
+                seed.other_legacy_owner = legacy.other_owners.get(seed.payload.name()).cloned();
+            }
             seed.placements.extend(options.into_iter().map(|option| {
                 InstallSkillPlacement {
                     id: option.id,
@@ -346,16 +501,25 @@ where
                 }
             }));
         }
+        Ok(())
+    }
+
+    async fn verify_directories(
+        &self,
+        facts: &ScopePlanningSnapshot,
+        catalog: &AgentSelectionCatalog,
+        seeds: &[SkillSeed],
+        libraries: &[LibraryCandidateSnapshot],
+    ) -> Result<(), AppError> {
         crate::application::scope_skill_placements::verify_skill_directories(
             &self.targets,
-            &catalog,
+            catalog,
             &facts.lock_document,
             crate::application::scope_skill_placements::NameCheck::Exact,
-            canonical_skills
+            seeds
                 .iter()
-                .zip(&seeds)
-                .zip(&library_candidate_sets)
-                .flat_map(|((name, seed), libraries)| {
+                .zip(libraries)
+                .flat_map(|(seed, libraries)| {
                     seed.placements
                         .iter()
                         .filter(move |placement| {
@@ -365,110 +529,50 @@ where
                                 .iter()
                                 .any(|candidate| candidate.matches_target(&placement.fact))
                         })
-                        .map(move |placement| (name.as_str(), &placement.id, &placement.fact))
+                        .map(move |placement| (seed.payload.name(), &placement.id, &placement.fact))
                 })
                 .collect::<Vec<_>>(),
         )
-        .await?;
-        validate_payload_targets(&payloads, &derived_payloads, &seeds).await?;
+        .await
+        .map(|_| ())
+    }
 
-        let installed = seeds
+    async fn decide(
+        &self,
+        request: &InstallRequest,
+        facts: &ScopePlanningSnapshot,
+        catalog: &AgentSelectionCatalog,
+        seed: SkillSeed,
+        libraries: &LibraryCandidateSnapshot,
+        installed: ResolvedInstalledSkill,
+    ) -> Result<InstallDecision, AppError> {
+        let payload = &seed.payload;
+        let metadata = payload.planning_metadata();
+        let overwrite_targets = seed
+            .placements
             .iter()
-            .zip(&library_candidate_sets)
-            .map(|(seed, libraries)| {
-                let name = payloads[seed.original_payload_index].name();
-                InstalledSkillResolver::resolve(name, &facts.lock_document)?.at_observed_targets(
-                    &facts.lock_document,
-                    seed.placements.iter().map(|entry| &entry.fact),
-                    seed.other_legacy_owner
-                        .as_ref()
-                        .or_else(|| legacy.other_owners.get(name)),
-                    |fact| {
-                        libraries
-                            .candidates()
-                            .recognized()
-                            .iter()
-                            .any(|candidate| candidate.matches_target(fact))
-                    },
-                )
+            .filter(|placement| {
+                placement.direct && placement.fact.entry_kind != TargetEntryKind::Missing
             })
-            .collect::<Result<Vec<_>, AppError>>()?;
-        let candidate_digests = library_candidate_sets
-            .iter()
-            .map(library_snapshot_digest)
-            .collect::<Result<Vec<_>, AppError>>()?;
-        let observed_state_digest = stable_digest(&(
-            facts.lock_document.version()?,
-            installed
-                .iter()
-                .map(|skill| skill.records(&facts.lock_document))
-                .collect::<Vec<_>>(),
-            seeds
-                .iter()
-                .flat_map(|seed| {
-                    seed.placements
-                        .iter()
-                        .map(|entry| (&entry.fact.key, &entry.fact.fingerprint))
-                })
-                .collect::<Vec<_>>(),
-            candidate_digests,
-        ))?;
-        let token = issue_preview_token(PreviewTokenDraft {
-            kind: crate::core::mutation::MutationKind::Install,
-            request,
-            revisions: facts.revisions.clone(),
-            observed_state_digest,
-            planner_contract_version: 3,
-        })?;
-        let mut preview_skills = Vec::with_capacity(seeds.len());
-        let mut units = Vec::with_capacity(seeds.len());
-        for ((seed, library_candidates), installed) in
-            seeds.iter().zip(&library_candidate_sets).zip(installed)
-        {
-            let payload = &payloads[seed.original_payload_index];
-            let metadata = payload.planning_metadata();
-            let direct_facts = seed
-                .placements
-                .iter()
-                .filter(|placement| placement.direct)
-                .map(|placement| placement.fact.clone())
-                .collect::<Vec<_>>();
-            let direct_download_conflict = direct_download_conflict(payload, &direct_facts);
-            if metadata.source_type == "download" {
-                facts
-                    .lock_document
-                    .require_content_writable(&installed.lock_key, None)?;
-            }
-            let replaces_dependency = facts
-                .lock_document
-                .entry_snapshot(&installed.lock_key)
-                .value()
-                .is_some_and(|record| {
-                    record["sourceType"] == "node_modules" || record.get("via").is_some()
-                });
-            preview_skills.push(InstallSkillPreview {
-                replaces_dependency,
-                skill_name: metadata.skill_name.clone(),
-                payload: payload.handle().clone(),
-                overwrite_targets: direct_facts
-                    .iter()
-                    .filter(|fact| fact.fingerprint.0 != "entry-v1-missing")
-                    .map(|fact| fact.destination.native_path.clone())
-                    .collect(),
-                blocking_reasons: direct_download_conflict
-                    .is_some()
-                    .then_some(crate::application::mutation::result::OperationErrorCode::Validation)
-                    .into_iter()
-                    .collect(),
-                fallback_forecasts: Vec::new(),
-                overrides_library: !library_candidates.candidates().ordered().is_empty(),
+            .map(|placement| placement.fact.destination.native_path.clone())
+            .collect::<Vec<_>>();
+        let replaces_dependency = facts
+            .lock_document
+            .entry_snapshot(&installed.lock_key)
+            .value()
+            .is_some_and(|record| {
+                record["sourceType"] == "node_modules" || record.get("via").is_some()
             });
-            if let Some(target) = direct_download_conflict {
-                if include_plan {
-                    return Err(AppError::DirectDownloadConflict { target });
-                }
-                continue;
-            }
+        let conflict = overwrite_targets.first().or_else(|| {
+            installed
+                .lock_entry_exists
+                .then_some(&facts.resolved_context.lock.native_path)
+        });
+        let task = if let Some(target) = conflict.filter(|_| metadata.source_type == "download") {
+            Err(AppError::DirectDownloadConflict {
+                target: target.clone(),
+            })
+        } else {
             let placements = ScopeSkillPlacementSet::new(
                 request.context.clone(),
                 seed.placements
@@ -476,17 +580,10 @@ where
                     .map(|placement| (placement.id.clone(), placement.fact.clone()))
                     .collect(),
             )
-            .protect_dependency_content(&metadata.skill_name, &facts, &self.targets)
+            .protect_dependency_content(&metadata.skill_name, facts, &self.targets)
             .await?;
-            let (entries, install_mode) = plan_install_entries(
-                request,
-                &catalog,
-                seed,
-                placements,
-                library_candidates,
-                payload,
-                seed.eve_payload_index.map(|index| &derived_payloads[index]),
-            )?;
+            let (entries, install_mode) =
+                plan_install_entries(request, catalog, &seed, placements, libraries)?;
             // 未勾选的已有副本会原位保留，记录也要保留其子 Agent。
             let eve_subagents = seed
                 .placements
@@ -497,36 +594,38 @@ where
                 .filter_map(|placement| placement.content.eve_subagent())
                 .map(crate::core::eve::lock_subagent_value)
                 .collect();
-            let unit = build_unit(
+            build_unit(
                 request,
-                &facts,
+                facts,
                 (payload, installed),
                 &eve_subagents,
                 entries,
                 install_mode.unwrap_or_else(|| request.agent_selection.requested_mode.clone()),
                 (self.now)(),
-            )?;
-            if include_plan {
-                units.push(unit);
-            }
-        }
-        let preview = InstallPreview {
-            token,
-            skills: preview_skills,
+            )
         };
-        let plan = include_plan.then(|| {
-            assemble_plan(MutationPlanDraft {
-                kind: crate::core::mutation::MutationKind::Install,
-                payloads: payloads
-                    .into_iter()
-                    .map(ValidatedSkillPayload::into_lease)
-                    .chain(derived_payloads)
-                    .map(|lease| (lease.manifest().payload_id().clone(), lease))
-                    .collect::<BTreeMap<PayloadId, PinnedPayloadLease>>(),
-                units,
-            })
-        });
-        Ok(BuiltInstallOutcome::Ready(BuiltInstall { preview, plan }))
+        let blocking_reasons = match &task {
+            Ok(_) => vec![],
+            Err(AppError::DirectDownloadConflict { .. }) => vec![OperationErrorCode::Validation],
+            Err(error) if SkillBlockReason::ProtectedInstallRecord.matches(error) => {
+                vec![OperationErrorCode::CapabilityUnavailable]
+            }
+            Err(error) => return Err(error.clone()),
+        };
+        Ok(InstallDecision {
+            preview: InstallSkillPreview {
+                replaces_dependency,
+                skill_name: metadata.skill_name.clone(),
+                payload: payload.handle().clone(),
+                overwrite_targets,
+                blocking_reasons,
+                fallback_forecasts: Vec::new(),
+                overrides_library: !libraries.candidates().ordered().is_empty(),
+            },
+            task,
+            payload: seed.payload.into_lease(),
+            eve_payload: seed.eve_payload,
+        })
     }
 }
 
@@ -569,16 +668,16 @@ fn plan_install_entries(
     seed: &SkillSeed,
     placements: ScopeSkillPlacementSet,
     snapshot: &LibraryCandidateSnapshot,
-    payload: &ValidatedSkillPayload,
-    eve_payload: Option<&PinnedPayloadLease>,
 ) -> Result<(PreparedMutationEntries, Option<InstallMode>), AppError> {
+    let payload = &seed.payload;
     let original_payload_id = payload.manifest().payload_id().clone();
     let mut direct_changes = BTreeMap::new();
     for placement in &seed.placements {
         let change = if placement.direct {
             let payload_id = if placement.content.uses_eve_payload() {
-                eve_payload
-                    .expect("Eve target planning pins a derived payload")
+                seed.eve_payload
+                    .as_ref()
+                    .ok_or(AppError::StalePayload)?
                     .manifest()
                     .payload_id()
                     .clone()
@@ -616,19 +715,6 @@ fn plan_install_entries(
     })
     .map_err(|error| error.into_app_error())?;
     Ok((plan.compile_entries(), plan.ordinary_install_mode(catalog)?))
-}
-
-fn direct_download_conflict(
-    payload: &ValidatedSkillPayload,
-    facts: &[ResolvedTargetFact],
-) -> Option<String> {
-    if payload.source().update.source_type != "download" {
-        return None;
-    }
-    facts
-        .iter()
-        .find(|fact| fact.fingerprint.0 != "entry-v1-missing")
-        .map(|fact| fact.destination.native_path.clone())
 }
 
 async fn validate_install_payloads(
@@ -679,15 +765,11 @@ fn validate_facts(
     Ok(())
 }
 
-async fn validate_payload_targets(
-    payloads: &[ValidatedSkillPayload],
-    derived_payloads: &[PinnedPayloadLease],
-    seeds: &[SkillSeed],
-) -> Result<(), AppError> {
+async fn validate_payload_targets(seeds: &[SkillSeed]) -> Result<(), AppError> {
     for seed in seeds {
-        let canonical = payloads[seed.original_payload_index].payload();
-        let eve = match seed.eve_payload_index {
-            Some(index) => Some(derived_payloads[index].load_payload().await?),
+        let canonical = seed.payload.payload();
+        let eve = match &seed.eve_payload {
+            Some(payload) => Some(payload.load_payload().await?),
             None => None,
         };
         for placement in seed.placements.iter().filter(|placement| placement.direct) {
@@ -1163,7 +1245,7 @@ mod tests {
         for mode in [InstallMode::Copy, InstallMode::Symlink] {
             let mut fixture = MultiSkillInstallFixture::new().await;
             fixture.request.agent_selection.requested_mode = mode.clone();
-            let (_, plan) = fixture
+            let RebuiltInstall { plan, .. } = fixture
                 .planner
                 .rebuild(&fixture.request, fixture.leases().await)
                 .await
@@ -1183,6 +1265,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clearing_a_record_conflict_requires_a_new_batch_confirmation() {
+        let mut fixture = MultiSkillInstallFixture::new().await;
+        fixture.planner.facts.0.lock_document = LosslessLockDocument::parse(
+            br#"{"version":3,"skills":{"demo":{"source":"old/repo","sourceType":"github","computedHashScope":"skill-file"}}}"#,
+        ).unwrap();
+        let InstallPreviewOutcome::Ready { preview } = fixture
+            .planner
+            .preview(&fixture.request, fixture.leases().await)
+            .await
+            .unwrap()
+        else {
+            panic!("expected mixed preview")
+        };
+        assert!(!preview.skills[0].blocking_reasons.is_empty());
+        assert!(preview.skills[1].blocking_reasons.is_empty());
+        let mixed = fixture
+            .planner
+            .rebuild(&fixture.request, fixture.leases().await)
+            .await
+            .unwrap();
+        assert_eq!(mixed.token, preview.token);
+        assert_eq!(mixed.plan.units.len(), 1);
+        assert_eq!(mixed.plan.units[0].skill_name, "other");
+        assert_eq!(mixed.plan.payloads.len(), 1);
+        fixture.planner.facts.0.lock_document = LosslessLockDocument::empty(LockSchema::Global);
+        let rebuilt = fixture
+            .planner
+            .rebuild(&fixture.request, fixture.leases().await)
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.plan.units.len(), 2);
+        assert!(matches!(
+            crate::application::mutation::planning::validate_exact_preview(
+                &preview.token,
+                &rebuilt.token
+            ),
+            Err(AppError::StaleContext)
+        ));
+    }
+
+    #[tokio::test]
     async fn planner_builds_canonical_private_and_lock_as_one_unit() {
         let fixture = MultiSkillInstallFixture::new().await;
         let preview = fixture
@@ -1190,7 +1313,7 @@ mod tests {
             .preview(&fixture.request, fixture.leases().await)
             .await
             .unwrap();
-        let (token, plan) = fixture
+        let RebuiltInstall { token, plan, .. } = fixture
             .planner
             .rebuild(&fixture.request, fixture.leases().await)
             .await
@@ -1570,7 +1693,7 @@ mod tests {
             ..request
         };
 
-        let (_, plan) = planner
+        let RebuiltInstall { plan, .. } = planner
             .rebuild(&request, vec![manager.pin_verified(&handle).await.unwrap()])
             .await
             .unwrap();
@@ -1730,7 +1853,7 @@ mod tests {
             .preview(&request, vec![manager.pin_verified(&handle).await.unwrap()])
             .await
             .unwrap();
-        let (token, plan) = planner
+        let RebuiltInstall { token, plan, .. } = planner
             .rebuild(&request, vec![manager.pin_verified(&handle).await.unwrap()])
             .await
             .unwrap();
@@ -2006,7 +2129,7 @@ mod tests {
             acknowledge_redirect: true,
         };
 
-        let (_, plan) = planner
+        let RebuiltInstall { plan, .. } = planner
             .rebuild(&request, vec![manager.pin_verified(&handle).await.unwrap()])
             .await
             .unwrap();

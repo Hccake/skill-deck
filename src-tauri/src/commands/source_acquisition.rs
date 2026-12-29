@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use tauri::{Emitter, State, WebviewWindow};
 
-use crate::application::payload_session::AcquiredPayloadHandle;
 use crate::application::source_acquisition::{
-    AcquireSelectedPayloadsRequest, FetchResult, SelectedPayloadAcquisitionService,
-    SourceSelectionIntent,
+    AcquireSelectedPayloadsRequest, FetchResult, SelectedPayload,
+    SelectedPayloadAcquisitionService, SourceSelectionIntent,
 };
 use crate::core::CloneProgress;
 use crate::environment::types::EnvironmentRef;
@@ -49,8 +48,8 @@ pub async fn discover_skill_source(
 pub async fn acquire_selected_payloads(
     request: AcquireSelectedPayloadsRequest,
     runtime: State<'_, RuntimeServiceGraph>,
-) -> Result<Vec<AcquiredPayloadHandle>, AppError> {
+) -> Result<Vec<SelectedPayload>, AppError> {
     SelectedPayloadAcquisitionService::new(Arc::new(runtime.payloads().clone()))
-        .acquire(request)
+        .acquire_selection(request)
         .await
 }

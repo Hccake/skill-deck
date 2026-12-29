@@ -13,7 +13,7 @@ import {
   previewInstall,
 } from '@/hooks/useTauriApi';
 import { makeAgentSelectionSnapshot } from '@/test-utils';
-import type { WizardState } from '../types';
+import { canProceedForStep, type WizardState } from '../types';
 import { ConfirmStep } from '../ConfirmStep';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
@@ -156,8 +156,8 @@ function renderConfirm(
   return { updateState };
 }
 
-function StatefulConfirmHarness() {
-  const [current, setCurrent] = useState(state());
+function StatefulConfirmHarness({ initial = state() }: { initial?: WizardState }) {
+  const [current, setCurrent] = useState(initial);
   return (
     <ConfirmHarness
       current={current}
@@ -169,7 +169,9 @@ function StatefulConfirmHarness() {
 describe('ConfirmStep', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    acquirePayloads.mockResolvedValue([]);
+    acquirePayloads.mockImplementation(async ({ skillPaths }) =>
+      skillPaths.map(skillPath => ({ skillPath } as never)),
+    );
     preview.mockResolvedValue(readyPreview());
     audit.mockReset();
   });
@@ -253,6 +255,41 @@ describe('ConfirmStep', () => {
 
     expect(await screen.findByText('addSkill.confirm.libraryOverrideTitle')).toBeDefined();
     expect(screen.getByText('addSkill.confirm.libraryOverrideBadge')).toBeDefined();
+  });
+
+  it('keeps confirmation available only when at least one item is installable', async () => {
+    const outcome = readyPreview(['/protected'], ['capabilityUnavailable']);
+    if (outcome.status !== 'ready') throw new Error('missing preview');
+    const initial = state({ step: 'confirm' });
+    const prepared = { preview: outcome.preview, request: {} as never };
+    const check = () => canProceedForStep({ ...initial, preparation: { status: 'ready', prepared } });
+    expect(check()).toBe(false);
+    outcome.preview.skills.push({ skillName: 'other', overwriteTargets: [], blockingReasons: [] } as never);
+    expect(check()).toBe(true);
+    initial.selectedSkills = ['demo', 'other'];
+    initial.availableSkills.push({ ...initial.availableSkills[0], name: 'other', relativePath: 'skills/other/SKILL.md' });
+    preview.mockResolvedValue(outcome);
+    render(<StatefulConfirmHarness initial={initial} />);
+    expect(await screen.findByText('addSkill.confirm.protectedSource')).toBeDefined();
+    expect(screen.getByText('addSkill.confirm.partial:{"ready":1,"skipped":1}')).toBeDefined();
+    expect(screen.queryByText(/addSkill.confirm.overwriteSkills/)).toBeNull();
+  });
+
+  it('keeps the unavailable Skill visible when only its sibling has a payload', async () => {
+    const initial = state();
+    const broken = { ...initial.availableSkills[0], name: 'broken', relativePath: 'skills/broken/SKILL.md' };
+    initial.availableSkills.push(broken);
+    initial.selectedSkills.push(broken.name);
+    acquirePayloads.mockResolvedValue([
+      { skillPath: initial.availableSkills[0].relativePath } as never,
+      { skillPath: broken.relativePath, error: { kind: 'capabilityUnavailable', data: {
+        capability: 'sourceSubmodulesIncomplete', path: null,
+      } } },
+    ]);
+    render(<StatefulConfirmHarness initial={initial} />);
+    expect(await screen.findByText('addSkill.confirm.missingSubmodule')).toBeDefined();
+    expect(screen.getByText('addSkill.confirm.partial:{"ready":1,"skipped":1}')).toBeDefined();
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ skills: ['demo'] }));
   });
 
   it('shows a direct-download conflict on the affected Skill row', async () => {

@@ -49,6 +49,37 @@ function api(overrides: Partial<InstallPreparationApi> = {}): InstallPreparation
 }
 
 describe('prepareInstall', () => {
+  it('previews only complete payloads and retains the reason for the missing item', async () => {
+    const error = { kind: 'capabilityUnavailable', data: { capability: 'sourceSubmodulesIncomplete', path: null } };
+    const complete = { sessionId: 'discovery-1', skillPath: 'skills/demo/SKILL.md' };
+    const service = api({ acquireSelectedPayloads: vi.fn().mockResolvedValue([
+      { skillPath: 'skills/broken/SKILL.md', error }, complete,
+    ]) });
+    const outcome = await prepareInstall({
+      ...input, skills: ['broken', 'demo'], skillPaths: ['skills/broken/SKILL.md', complete.skillPath],
+    }, service);
+    expect(service.previewInstall).toHaveBeenCalledWith(expect.objectContaining({
+      skills: ['demo'], payloads: [complete],
+    }));
+    expect(outcome).toMatchObject({ status: 'ready', prepared: {
+      unavailable: [{ skillName: 'broken', error }], request: { skills: ['demo'], payloads: [complete] },
+    } });
+  });
+
+  it('does not shift the remaining names if a chosen Skill disappeared before acquisition', async () => {
+    const service = api();
+    const outcome = await prepareInstall({ ...input, skills: ['missing', 'demo'] }, service);
+    expect(outcome).toMatchObject({ status: 'failed', stage: 'payload', error: { kind: 'stalePayload' } });
+    expect(service.previewInstall).not.toHaveBeenCalled();
+  });
+
+  it('stops before preview if every selected payload is unavailable', async () => {
+    const error = { kind: 'capabilityUnavailable', data: { capability: 'sourceSubmodulesIncomplete', path: null } };
+    const service = api({ acquireSelectedPayloads: vi.fn().mockResolvedValue([{ skillPath: input.skillPaths[0], error }]) });
+    expect(await prepareInstall(input, service)).toMatchObject({ status: 'failed', stage: 'payload', error });
+    expect(service.previewInstall).not.toHaveBeenCalled();
+  });
+
   it('stops before preview when the caller cancels while waiting for content', async () => {
     const controller = new AbortController();
     let finishAcquisition!: () => void;
@@ -125,6 +156,7 @@ describe('prepareInstall', () => {
           acknowledgeRedirect: true,
         }),
         preview,
+        unavailable: [],
       },
     });
     expect(preparationApi.acquireSelectedPayloads).toHaveBeenCalledOnce();

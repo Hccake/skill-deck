@@ -29,6 +29,7 @@ export interface InstallPreparationInput {
 export interface PreparedInstall {
   request: InstallRequest;
   preview: InstallPreview;
+  unavailable?: { skillName: string; error: AppError }[];
 }
 
 export interface InstallPreparationApi {
@@ -58,9 +59,12 @@ export async function prepareInstall(
   api: InstallPreparationApi = defaultApi,
 ): Promise<InstallPreparationOutcome> {
   if (input.signal?.aborted) return { status: 'cancelled' };
-  let payloads;
+  if (input.skills.length !== input.skillPaths.length) {
+    return { status: 'failed', stage: 'payload', error: { kind: 'stalePayload' } };
+  }
+  let items;
   try {
-    payloads = await api.acquireSelectedPayloads({
+    items = await api.acquireSelectedPayloads({
       discoverySession: input.discoverySession,
       skillPaths: input.skillPaths,
     });
@@ -70,12 +74,27 @@ export async function prepareInstall(
   }
   if (input.signal?.aborted) return { status: 'cancelled' };
 
+  const unavailable: NonNullable<PreparedInstall['unavailable']> = [];
+  const payloads: InstallRequest['payloads'] = [];
+  const skills: string[] = [];
+  for (const [index, item] of items.entries()) {
+    const skillName = input.skills[index];
+    if ('error' in item) {
+      unavailable.push({ skillName, error: item.error });
+    } else {
+      skills.push(skillName);
+      payloads.push(item);
+    }
+  }
+  if (unavailable.length > 0 && payloads.length === 0) {
+    return { status: 'failed', stage: 'payload', error: unavailable[0].error };
+  }
   const request: InstallRequest = {
     context: input.context,
     source: input.source,
     discoverySession: input.discoverySession,
     payloads,
-    skills: input.skills,
+    skills,
     agentSelection: input.agentSelection,
     acknowledgeRedirect: input.acknowledgeRedirect,
   };
@@ -88,7 +107,7 @@ export async function prepareInstall(
       if (input.signal?.aborted) return { status: 'cancelled' };
       return { status: 'selectionStale', snapshot };
     }
-    return { status: 'ready', prepared: { request, preview: outcome.preview } };
+    return { status: 'ready', prepared: { request, preview: outcome.preview, unavailable } };
   } catch (error) {
     if (input.signal?.aborted) return { status: 'cancelled' };
     return { status: 'failed', stage: 'preview', error: toAppError(error) };

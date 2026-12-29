@@ -73,7 +73,11 @@ export async function acquireAddRequest(
     environment,
     libraryId,
     discoverySession: discovery.discoverySession,
-    skills: selected.map((skill, index) => ({ skillName: skill.name, payload: payloads[index] })),
+    skills: selected.map((skill, index) => {
+      const payload = payloads[index];
+      if ('error' in payload) throw payload.error;
+      return { skillName: skill.name, payload };
+    }),
   };
 }
 

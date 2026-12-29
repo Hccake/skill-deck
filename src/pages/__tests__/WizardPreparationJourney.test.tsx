@@ -83,7 +83,7 @@ describe('Wizard preparation recovery', () => {
     api.acquireSelectedPayloads.mockImplementation((request: AcquireSelectedPayloadsRequest) => (
       request.discoverySession.sessionId === 'expired'
         ? Promise.reject({ kind: 'payloadSessionExpired', data: { sessionId: 'expired' } })
-        : Promise.resolve([])
+        : Promise.resolve(request.skillPaths.map(skillPath => ({ skillPath })))
     ));
     render(
       <StrictMode>

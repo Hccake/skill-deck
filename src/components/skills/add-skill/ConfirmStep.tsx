@@ -72,7 +72,7 @@ export function ConfirmStep({ state, agentSelection, updateState, scope }: Confi
       }
       const overwrites = Object.fromEntries(
         outcome.prepared.preview.skills
-          .filter((skill) => skill.overwriteTargets.length > 0)
+          .filter((skill) => !skill.blockingReasons?.length && skill.overwriteTargets.length > 0)
           .map((skill) => [skill.skillName, skill.overwriteTargets]),
       );
       updateStateRef.current({ preparation: outcome, overwrites });
@@ -82,7 +82,7 @@ export function ConfirmStep({ state, agentSelection, updateState, scope }: Confi
 
   const overwriteCount = state.selectedSkills.filter((name) => (state.overwrites[name] ?? []).length > 0).length;
   const libraryOverrideCount = state.preparation.status === 'ready'
-    ? state.preparation.prepared.preview.skills.filter((skill) => skill.overridesLibrary).length
+    ? state.preparation.prepared.preview.skills.filter((skill) => !skill.blockingReasons?.length && skill.overridesLibrary).length
     : 0;
   const blockedSkills = new Set(
     state.preparation.status === 'ready'
@@ -91,6 +91,9 @@ export function ConfirmStep({ state, agentSelection, updateState, scope }: Confi
         .map((skill) => skill.skillName)
       : [],
   );
+  if (state.preparation.status === 'ready') {
+    for (const item of state.preparation.prepared.unavailable ?? []) blockedSkills.add(item.skillName);
+  }
   const dependencyOverrides = state.preparation.status === 'ready'
     ? state.preparation.prepared.preview.skills.filter((skill) => skill.replacesDependency && !blockedSkills.has(skill.skillName)).map((skill) => skill.skillName)
     : [];

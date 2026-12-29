@@ -940,6 +940,7 @@ impl SelectedPayloadAcquisitionService {
         )
     }
 
+    #[cfg(test)]
     pub async fn acquire(
         &self,
         request: AcquireSelectedPayloadsRequest,

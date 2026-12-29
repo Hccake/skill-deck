@@ -82,7 +82,7 @@ vi.mock('@/components/skills/add-skill/SourceStep', () => ({
         selectedSkills: ['demo'],
         preparation: {
           status: 'ready',
-          prepared: { request: {} as never, preview: {} as never },
+          prepared: { request: {} as never, preview: { skills: [{ skillName: 'demo', blockingReasons: [] }] } as never },
         },
       })}
     >

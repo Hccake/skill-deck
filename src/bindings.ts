@@ -86,7 +86,7 @@ async getInstallAgentSelection(context: SkillLocationRef, agentSelectionIntent: 
     else return { status: "error", error: e  as any };
 }
 },
-async acquireSelectedPayloads(request: AcquireSelectedPayloadsRequest) : Promise<Result<AcquiredPayloadHandle[], AppError>> {
+async acquireSelectedPayloads(request: AcquireSelectedPayloadsRequest) : Promise<Result<SelectedPayload[], AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("acquire_selected_payloads", { request }) };
 } catch (e) {
@@ -1188,6 +1188,10 @@ export type ScopeLocation = "standard" | "private" | "both"
  * 仅供界面缩短安装路径；执行仍使用原有目标标识与物理身份。
  */
 export type ScopePathBase = { logicalRoot: ResourceLocator; physicalRoot: ResourceLocator | null; pathStyle: DisplayPathStyle }
+/**
+ * 选择结果按请求路径排序。缺少子模块只影响对应的 Skill。
+ */
+export type SelectedPayload = AcquiredPayloadHandle | { skillPath: string; error: AppError }
 /**
  * Skill Deck 应用配置
  * 持久化到 ~/.skill-deck/config.json

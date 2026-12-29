@@ -9,5 +9,5 @@ export interface AdapterTargetSelection {
 }
 
 export function hasFailedMutationUnits(response: InstallResponse): boolean {
-  return response.units.some((unit) => unit.status !== 'succeeded');
+  return response.units.some((unit) => unit.status !== 'succeeded' && unit.status !== 'skipped');
 }
