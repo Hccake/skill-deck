@@ -60,11 +60,11 @@ node scripts/prepare-wsl-worker.mjs
 
 ## 定向测试
 
-前端使用 `pnpm test:focused`，每次指定一个完整文件路径，可用 `-t` 按名称正则筛选。Rust 使用 Cargo 的名称过滤器。
+从[文档目录](./docs/README.md#按用户操作查找实现和测试)找到测试文件或用例名称。前端使用 `pnpm test:focused`，每次指定一个完整文件路径，可用 `-t` 按名称正则筛选。Rust 使用 Cargo 的名称过滤器。
 
 ```bash
-pnpm test:focused src/components/skills/add-skill/__tests__/SourceStep.test.tsx
-cargo test --locked --manifest-path src-tauri/Cargo.toml --lib skill_paths
+pnpm test:focused src/components/skills/add-skill/__tests__/SourceStep.test.tsx -t "clear=true"
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_remove_rechecks_lost_name_after_preview
 ```
 
 确认目标用例实际通过。前端定向命令在文件不存在、全部跳过或报告无法核实时返回非零退出码。每次运行的报告与日志保存在终端提示的 `logs/focused-*` 目录。Cargo 和普通 `pnpm test` 可能在零命中时正常退出，需核对用例数。
