@@ -26,8 +26,7 @@ import { skillStatusPresentation } from '@/lib/skill-status-presentation';
 
 interface LibrarySkillDetailPanelProps {
   skill: LibrarySkillSummary;
-  documentKey?: string;
-  returnPath?: string;
+  viewKey?: string;
   check?: SkillUpdateInfo;
   result?: LibraryUpdateSkillResult;
   content: string | null;
@@ -48,8 +47,7 @@ interface LibrarySkillDetailPanelProps {
  */
 export const LibrarySkillDetailPanel = memo(function LibrarySkillDetailPanel({
   skill,
-  documentKey,
-  returnPath,
+  viewKey,
   check,
   result,
   content,
@@ -84,7 +82,11 @@ export const LibrarySkillDetailPanel = memo(function LibrarySkillDetailPanel({
   const hasMetadata = Boolean(presentation.local || sourceLabel || canReacquire || skill.updatedAt || skill.pluginName || skill.refName);
 
   return (
-    <DetailTranslationProvider returnPath={returnPath} key={documentKey ?? skill.name} documentKey={JSON.stringify([documentKey ?? skill.name, skill.description, content])} context={`${skill.name} ${skill.description ?? ''}`}>
+    <DetailTranslationProvider
+      libraryMember={viewKey ? { viewKey, name: skill.name } : undefined}
+      documentKey={JSON.stringify([viewKey, skill.name, skill.description, content])}
+      context={`${skill.name} ${skill.description ?? ''}`}
+    >
     <div className="skill-detail-layout flex h-full flex-col overflow-hidden bg-surface">
       <DetailHeader name={skill.name} contentState={content ? loading ? 'refreshing' : contentError ? 'stale' : undefined : undefined}>
         {canUpdate && onUpdate ? (

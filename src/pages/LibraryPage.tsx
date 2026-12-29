@@ -47,6 +47,7 @@ import { useBusinessWriteBlocked } from '@/hooks/useBusinessWriteBlocked';
 import { useWorkspaceContextStore } from '@/stores/workspace-context';
 import { useEnvironmentStore } from '@/stores/environment';
 import { environmentKey } from '@/lib/context';
+import { getReadingReturn } from '@/lib/translation/navigation';
 import { environmentDisplayName } from '@/lib/environments/presentation';
 import { cn } from '@/lib/utils';
 import { formatAppError } from '@/utils/format-app-error';
@@ -102,10 +103,11 @@ function useLibraryContent(
 ) {
   const detailOpen = useLayoutStore((state) => state.libraryDetailOpen);
   const setDetailOpen = useLayoutStore((state) => state.setLibraryDetailOpen);
-  const [selectedSkillName, setSelectedSkillName] = useLibraryViewState<string | null>(
-    localViewKey,
-    null,
-  );
+  const [member, setMember] = useState(() => getReadingReturn()?.libraryMember);
+  const selectedSkillName = member?.viewKey === localViewKey ? member.name : null;
+  const setSelectedSkillName = useCallback((name: string | null) => {
+    setMember(name === null ? undefined : { viewKey: localViewKey, name });
+  }, [localViewKey]);
   const [document, setDocument] = useLibraryViewState<{
     name: string;
     hash: string | null;
@@ -566,8 +568,7 @@ export function LibraryPage() {
         detail={selectedSkill ? (
           <LibrarySkillDetailPanel
             key={`${localViewKey}:${selectedSkill.name}`}
-            documentKey={`${localViewKey}:${selectedSkill.name}`}
-            returnPath={`/libraries?${new URLSearchParams({ library: workspace.selectedLibraryId ?? '', skill: selectedSkill.name }).toString()}`}
+            viewKey={localViewKey}
             skill={selectedSkill}
             check={checks[selectedSkill.name]}
             result={lastResults[selectedSkill.name]}

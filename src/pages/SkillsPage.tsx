@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useWorkspaceContextStore } from '@/stores/workspace-context';
-import { contextKey, globalContext } from '@/lib/context';
+import { contextKey, globalContext, sameContext } from '@/lib/context';
 import { useProjectWorkspace } from '@/hooks/useProjectWorkspace';
 import {
   useSkillsDataStore,
@@ -63,6 +63,7 @@ export function SkillsPage() {
   const globalSkills = globalSnapshot.skills;
   const projectSkills = projectSnapshot.skills;
   const selectedSkillRef = useSkillDetailStore((s) => s.selectedSkillRef);
+  const contentContext = useSkillDetailStore((s) => s.selectedContext);
   const skillContent = useSkillDetailStore((s) => s.skillContent);
   const loadingContent = useSkillDetailStore((s) => s.loadingContent);
   const contentError = useSkillDetailStore((s) => s.contentError);
@@ -85,10 +86,12 @@ export function SkillsPage() {
   const openCopyToProject = useSkillDialogStore((s) => s.openCopyToProject);
   const previousContextRef = useRef(selectedContextKey);
 
-  const selectedSkill = useMemo(
-    () => findSkillByIdentity(selectedSkillRef, globalSkills, projectSkills, selectedProjectPath),
-    [globalSkills, projectSkills, selectedProjectPath, selectedSkillRef]
-  );
+  // 页面卸载期间也能切换环境。项目视图里的全局条目仍使用全局位置。
+  const detailContext = selectedSkillRef?.scope === 'project' ? selectedContext : selectedGlobalContext;
+  const selectedSkill = useMemo(() => {
+    if (!contentContext || !sameContext(contentContext, detailContext)) return null;
+    return findSkillByIdentity(selectedSkillRef, globalSkills, projectSkills, selectedProjectPath);
+  }, [contentContext, detailContext, globalSkills, projectSkills, selectedProjectPath, selectedSkillRef]);
 
   const agentDisplayNames = useMemo(
     () => new Map(allAgents.map((agent) => [agentId(agent), agentDisplayName(agent)])),
@@ -175,7 +178,7 @@ export function SkillsPage() {
             agentDisplayNames={agentDisplayNames}
             updateStatus={selectedSkillUpdateStatus}
             isCheckingUpdates={isCheckingSelectedSkillUpdates}
-            context={selectedSkill.scope === 'project' ? selectedContext : selectedGlobalContext}
+            context={detailContext}
             pathBase={(selectedSkill.scope === 'project' ? projectSnapshot : globalSnapshot).pathBase}
             onClose={closeDetail}
             onCheckUpdates={handleDetailCheckUpdates}

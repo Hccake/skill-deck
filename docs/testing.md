@@ -428,7 +428,7 @@ Remove-Item Env:SKILL_DECK_E2E_SPEC
 
 用例通过隔离目录中的 Skill 和真实 IPC，检查 Skills、库成员及发现页的名称、简介与正文翻译，覆盖微软翻译和 Google 服务、开关状态、代码保留及标题位置稳定。原生渲染检查译文没有新增背景、边框、内边距或阴影。分别记录 Windows WebView2、Linux WebKitGTK 和 macOS WKWebView 的结果；浏览器预览和其他平台通过不能替代目标平台验收。
 
-当前脚本的发现页返回步骤仍断言 `Return to skill details` 按钮，页面实际通过应用导航返回。该步骤与现有页面不一致，运行记录应单独标明，不能据此宣称返回路径已完成验收。
+从翻译设置返回时，测试通过主导航分别打开 Skills、库和发现页，核对原来阅读的对象。Google 翻译的真实请求单独运行和报告，便于区分服务限流与页面恢复失败。组件测试还覆盖了[切换环境后返回库页面](../src/pages/__tests__/LibraryPage.test.tsx)和[首次加载正文时的翻译请求](../src/components/skills/detail/__tests__/DetailTranslation.test.tsx)。
 
 ### 窗口状态恢复
 

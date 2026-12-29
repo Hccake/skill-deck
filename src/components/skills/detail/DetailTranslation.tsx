@@ -11,13 +11,15 @@ import { DocumentLink } from './DetailResources';
 import type { TranslationResult, TranslationUnit } from '@/bindings';
 import './SkillDetail.css';
 import { useNavigate } from 'react-router-dom';
-import { captureReading, restoreReading, saveReadingReturn, getReadingReturn, clearReadingReturn } from '@/lib/translation/navigation';
+import { captureReading, restoreReading, saveReadingReturn, getReadingReturn, clearReadingReturn, type ReadingReturn } from '@/lib/translation/navigation';
 import type { DiscoverSkillSummary } from '@/lib/discover/types';
 import { TranslationContext, TranslationLayoutContext, type ReadingTranslation } from '@/hooks/useDetailTranslation';
 
 
-export function DetailTranslationProvider({ documentKey, context, children, returnPath, discoverSkill }: {
-  documentKey: string; context: string; children: ReactNode; returnPath?: string; discoverSkill?: DiscoverSkillSummary;
+export function DetailTranslationProvider({ documentKey, context, children, libraryMember, discoverSkill }: {
+  documentKey: string; context: string; children: ReactNode;
+  libraryMember?: ReadingReturn['libraryMember'];
+  discoverSkill?: DiscoverSkillSummary;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const pendingScroll = useRef<ReturnType<typeof captureReading> | null>(null);
@@ -135,13 +137,13 @@ export function DetailTranslationProvider({ documentKey, context, children, retu
     setAttempt(value => value + 1);
   };
   const rememberReading = useCallback(() => {
-    if (root.current) saveReadingReturn({ route: returnPath ?? window.location.pathname + window.location.search, documentKey,
-      ...captureReading(root.current), discoverSkill,
+    if (root.current) saveReadingReturn({ route: window.location.pathname + window.location.search, documentKey,
+      ...captureReading(root.current), discoverSkill, libraryMember,
       translation: { serviceKey: previousService ?? serviceKey, results: [...results].flatMap(([id, result]) => {
         const unit = units.get(id);
         return unit ? [{ signature: JSON.stringify([unit.text, unit.protectedTokens]), result }] : [];
       }) } });
-  }, [returnPath, documentKey, discoverSkill, previousService, serviceKey, results, units]);
+  }, [libraryMember, documentKey, discoverSkill, previousService, serviceKey, results, units]);
   useEffect(() => {
     const captureSettingsNavigation = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

@@ -16,6 +16,7 @@ import type { EnvironmentRef, LibraryMembershipOutcome, UpdateCheckResponse } fr
 import { toast } from 'sonner';
 import i18n from '@/i18n';
 import { useLayoutStore } from '@/stores/layout';
+import { clearReadingReturn } from '@/lib/translation/navigation';
 import userEvent from '@testing-library/user-event';
 
 const execute = vi.hoisted(() => vi.fn());
@@ -257,6 +258,30 @@ describe('LibraryPage maintenance', () => {
     expect(useLayoutStore.getState().libraryDetailOpen).toBe(true);
   });
 
+  it.each([false, true])('从设置返回时只恢复原环境的库成员，切换环境为 %s', async switched => {
+    const view = render(<MemoryRouter>
+      <a href="/settings" onClick={event => event.preventDefault()}>Settings</a>
+      <LibraryPage />
+    </MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'api-design' }));
+    await screen.findByText('API design');
+    fireEvent.click(screen.getByRole('link', { name: 'Settings' }));
+    view.unmount();
+    vi.mocked(readLibrarySkillContent).mockClear();
+    if (switched) {
+      (contextState.selectedContext as { environment: EnvironmentRef }).environment = {
+        kind: 'wsl', distro_name: 'Ubuntu',
+      };
+    }
+    render(<MemoryRouter><LibraryPage /></MemoryRouter>);
+    if (switched) {
+      expect(await screen.findByText('skills.noSelection')).toBeTruthy();
+      expect(readLibrarySkillContent).not.toHaveBeenCalled();
+    } else {
+      expect(await screen.findByText('API design')).toBeTruthy();
+    }
+  });
+
   it('opens the library member requested by the Skills detail link', async () => {
     vi.mocked(readLibrarySkillContent).mockResolvedValue('Library content');
     render(<MemoryRouter initialEntries={['/libraries?library=lib-1&skill=api-design']}><LibraryPage /></MemoryRouter>);
@@ -265,6 +290,7 @@ describe('LibraryPage maintenance', () => {
   });
 
   beforeEach(() => {
+    clearReadingReturn();
     useLayoutStore.setState({ libraryDetailOpen: false });
     vi.clearAllMocks();
     addDialog.props = null;

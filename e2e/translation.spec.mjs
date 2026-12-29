@@ -94,9 +94,12 @@ describe('Skill detail translation', () => {
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     assert.ok((await $('.skill-markdown').getText()).includes('Read the guide'));
   });
-  it('uses the Google adapter and returns from translation settings to the selected detail', async () => {
+  it('translates the test phrase with the Google adapter', async () => {
     const result = await invoke('test_translation_service', { service: { kind: 'google' }, profile: null });
     assert.match(result, /[\u3400-\u9fff]/);
+  });
+
+  it('returns from translation settings to the selected detail', async () => {
     await $('header nav a[href="/settings"]').click();
     await $('button[aria-label="Translation settings"]').waitForDisplayed();
     await $('button[aria-label="Translation settings"]').click();
@@ -185,8 +188,8 @@ describe('Skill detail translation', () => {
       await $('header nav a[href="/settings"]').click();
       await $('button[aria-label="Translation settings"]').waitForDisplayed();
       await $('button[aria-label="Translation settings"]').click();
-      await $('button=Return to skill details').waitForDisplayed();
-      await $('button=Return to skill details').click();
+      await $('#translation-service').waitForDisplayed();
+      await $('header nav a[href="/discover"]').click();
       await $('.discover-rich-text').waitForDisplayed();
       assert.ok((await $('.discover-header-identity h2').getText()).includes('Translation guide'));
     } finally {

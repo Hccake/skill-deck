@@ -9,6 +9,7 @@ export interface ReadingReturn {
   offset: number;
   descriptionExpanded: boolean;
   discoverSkill?: DiscoverSkillSummary;
+  libraryMember?: { viewKey: string; name: string };
   translation?: { serviceKey: string; results: Array<{ signature: string; result: TranslationResult }> };
 }
 let saved: ReadingReturn | null = null;

@@ -52,6 +52,7 @@ const mocks = vi.hoisted(() => ({
   },
   skillDetailState: {
     detailOpen: false,
+    selectedContext: null as SkillLocationRef | null,
     selectedSkillRef: null as null | { name: string; scope: 'global' | 'project'; projectPath?: string | null },
     skillContent: null as string | null,
     loadingContent: false,
@@ -290,6 +291,7 @@ describe('SkillsPage', () => {
     mocks.updateWorkflowState.open.mockResolvedValue(true);
     mocks.updateWorkflowState.close.mockReset();
     mocks.skillDetailState.selectedSkillRef = null;
+    mocks.skillDetailState.selectedContext = nativeGlobal;
     mocks.skillDetailState.detailOpen = false;
     mocks.skillDetailState.closeDetail.mockReset();
     mocks.skillDetailState.skillContent = null;
@@ -526,12 +528,32 @@ describe('SkillsPage', () => {
     );
   });
 
+  it('返回 Skills 页时保留分栏，但不把上一个环境的正文交给同名 Skill', () => {
+    mocks.skillDetailState.selectedSkillRef = { name: 'toolkit', scope: 'global' };
+    mocks.skillDetailState.skillContent = '本机正文';
+    mocks.skillsDataState.snapshots = {
+      'native/global': snapshot([makeSkill('toolkit')]),
+      'wsl:ubuntu/global': snapshot([makeSkill('toolkit')]),
+    };
+    const original = render(<MemoryRouter><SkillsPage /></MemoryRouter>);
+    expect(original.getByText('skill-detail-panel')).toBeTruthy();
+    original.unmount();
+    mocks.workspaceContextState.selectedContext = {
+      environment: { kind: 'wsl', distro_name: 'Ubuntu' }, scope: { scope: 'global' },
+    };
+    const view = render(<MemoryRouter><SkillsPage /></MemoryRouter>);
+    expect(view.queryByText('skill-detail-panel')).toBeNull();
+    expect(view.getByText('skills.noSelection')).toBeTruthy();
+    expect(mocks.skillDetailState.deselectSkill).toHaveBeenCalledOnce();
+  });
+
   it('uses the explicit environment key for detail update progress', () => {
     const context: SkillLocationRef = {
       environment: { kind: 'wsl', distro_name: 'Ubuntu' },
       scope: { scope: 'global' },
     };
     mocks.workspaceContextState.selectedContext = context;
+    mocks.skillDetailState.selectedContext = context;
     mocks.skillDetailState.selectedSkillRef = {
       name: 'toolkit',
       scope: 'global',
