@@ -2090,16 +2090,16 @@ mod tests {
             InstallMode::Symlink,
         )
         .await;
+        let library = target_resolver
+            .resolve_environment(&EnvironmentRef::Native, &[locator(&library_target)], None)
+            .await
+            .unwrap()
+            .remove(0);
         let candidate = crate::application::library_candidates::LibraryVersionCandidate::new(
             crate::application::skill_libraries::LibraryId::parse("lib-1"),
             "demo",
-            locator(&library_target),
-            target_resolver
-                .resolve_environment(&EnvironmentRef::Native, &[locator(&library_target)], None)
-                .await
-                .unwrap()
-                .remove(0)
-                .key,
+            library.destination,
+            library.key,
         );
         let library_candidates =
             crate::application::library_candidates::LibraryCandidateSnapshot::new(

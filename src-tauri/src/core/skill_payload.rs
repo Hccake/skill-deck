@@ -612,7 +612,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // macOS 的文件系统在创建文件时就拒绝非法 UTF-8 文件名。
+    #[cfg(target_os = "linux")]
     #[test]
     fn payload_rejects_an_unrepresentable_filename_without_renaming_it() {
         use std::os::unix::ffi::OsStrExt;
@@ -623,7 +624,11 @@ mod tests {
             build_skill_payload(root.path()),
             Err(AppError::UnsafePath { .. })
         ));
-        fs::remove_file(root.path().join(name)).unwrap();
+    }
+
+    #[test]
+    fn payload_preserves_a_literal_unicode_replacement_character() {
+        let root = tempdir().unwrap();
         fs::write(root.path().join("notes-�.txt"), b"valid").unwrap();
         let payload = build_skill_payload(root.path()).unwrap();
         assert_eq!(payload.entries[0].relative_path, "notes-�.txt");

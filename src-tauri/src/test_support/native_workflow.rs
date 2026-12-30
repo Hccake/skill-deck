@@ -2747,7 +2747,15 @@ mod update_lifecycle {
                     discovery_session: discovery.discovery_session.clone(),
                     skill_paths: names
                         .iter()
-                        .map(|name| format!("skills/{name}/SKILL.md"))
+                        .map(|name| {
+                            discovery
+                                .skills
+                                .iter()
+                                .find(|skill| skill.name == *name)
+                                .unwrap_or_else(|| panic!("missing discovered Skill: {name}"))
+                                .relative_path
+                                .clone()
+                        })
                         .collect(),
                 })
                 .await
