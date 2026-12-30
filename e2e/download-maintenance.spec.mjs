@@ -96,12 +96,23 @@ describe('Download maintenance confirmation in the native desktop', () => {
     }
   });
 
-  it('keeps a final-list conflict visible and blocks installation', async () => {
+  it('keeps a final-list conflict visible and allows the remaining Skills after consent', async () => {
     await configure({ count: 20, conflict: true });
-    assert.ok(await $('li*=team-skill-20').isDisplayed());
+    const conflict = $('[data-install-skill="team-skill-20"]');
+    assert.ok(await conflict.isDisplayed());
+    assert.match(await conflict.getText(), /已存在同名安装或记录/);
+    assert.match(await $('.install-summary-note[role="status"]').getText(), /可安装 19 个 Skill.*1 个将跳过/);
+    assert.equal(await browser.execute(() => document.querySelectorAll('.install-target-list > li').length), 13);
+    const install = $('[data-e2e-wizard-footer]').$('button=安装');
+    assert.equal(await install.isEnabled(), false);
     await $('[role="checkbox"][aria-label="允许继续安装"]').click();
+    await browser.waitUntil(async () => install.isEnabled());
+  });
+
+  it('blocks installation when every Skill conflicts even without a redirect', async () => {
+    await configure({ count: 1, conflict: true, redirect: false });
+    assert.match(await $('.install-summary-note[role="status"]').getText(), /可安装 0 个 Skill.*1 个将跳过/);
     assert.equal(await $('[data-e2e-wizard-footer]').$('button=安装').isEnabled(), false);
-    assert.equal(await browser.execute(() => [...document.querySelectorAll('button')].some(button => button.textContent === '查看全部 13 个位置')), false);
   });
 
   it('shows the prepared source route inside the update dialog with initial focus on Cancel', async () => {

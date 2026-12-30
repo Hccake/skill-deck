@@ -42,7 +42,11 @@ commands.previewInstall = async request => {
   fixture.lastPrepared = [...request.skills];
   return { status: 'ok', data: { status: 'ready', preview: {
     token: { generation: 'fixture', registryRevision: 'fixture', environmentRevision: 'fixture', contextRevision: 'fixture' },
-    skills: request.skills.map((skillName, index) => ({ skillName, overwriteTargets: [], blockingReasons: config.conflict && index === request.skills.length - 1 ? ['directDownloadConflict'] : [], fallbackForecasts: [], overridesLibrary: false, replacesDependency: false })),
+    skills: request.skills.map((skillName, index) => ({
+      skillName, payload: request.payloads[index], overwriteTargets: [],
+      blockingReasons: config.conflict && index === request.skills.length - 1 ? ['validation'] : [],
+      fallbackForecasts: [], overridesLibrary: false, replacesDependency: false,
+    })),
   } } };
 };
 commands.discoverSkillSource = async () => ({ status: 'ok', data: { discoverySession: wizardState.discoverySession!, sourceType: 'download', sourceUrl: wizardState.source, skills: wizardState.availableSkills, gitRef: null, skillFilter: null, redirectedDownloadHost: wizardState.redirectedDownloadHost } });
