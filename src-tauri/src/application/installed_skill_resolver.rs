@@ -4,12 +4,20 @@ use crate::error::AppError;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SkillDirectoryName(String);
 
+impl std::str::FromStr for SkillDirectoryName {
+    type Err = AppError;
+
+    fn from_str(skill_name: &str) -> Result<Self, Self::Err> {
+        validate_skill_entry_name(skill_name)?;
+        Ok(Self(crate::core::skill::sanitize_name(skill_name)))
+    }
+}
+
 impl TryFrom<&str> for SkillDirectoryName {
     type Error = AppError;
 
     fn try_from(skill_name: &str) -> Result<Self, Self::Error> {
-        validate_skill_entry_name(skill_name)?;
-        Ok(Self(crate::core::skill::sanitize_name(skill_name)))
+        skill_name.parse()
     }
 }
 
@@ -214,7 +222,9 @@ mod tests {
 
     #[test]
     fn equivalent_raw_names_share_one_orderable_skill_directory_name() {
-        let first = SkillDirectoryName::try_from("CE:Review").expect("first directory name");
+        let first = "CE:Review"
+            .parse::<SkillDirectoryName>()
+            .expect("first directory name");
         let second = SkillDirectoryName::try_from("ce-review").expect("second directory name");
         let third = SkillDirectoryName::try_from("CE Review").expect("third directory name");
 
@@ -243,7 +253,7 @@ mod tests {
             "nul\0skill",
         ] {
             assert!(matches!(
-                SkillDirectoryName::try_from(invalid),
+                invalid.parse::<SkillDirectoryName>(),
                 Err(crate::error::AppError::UnsafePath { path, .. }) if path == invalid
             ));
         }
